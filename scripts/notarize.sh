@@ -2,7 +2,7 @@
 
 applemail=$APPLE_EMAIL # Email address used for Apple ID
 password=$APPLE_PASSWORD # See apps-specific password https://support.apple.com/en-us/HT204397
-teamid=$APPLE_TEAMID # Team idenitifer (if single developer, then set to developer identifier)
+teamid=$APPLE_TEAMID # Team identifier (if single developer, then set to developer identifier)
 # Name of the keychain profile to use. Must not contain spaces: APPLE_PERSONALID
 # holds the full codesign identity ("Developer ID Application: ..."), so use the
 # team ID instead.
