@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import plistlib
 import re
 import shutil
 import signal
@@ -44,7 +45,7 @@ import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 STANDARD_PORT = 5600
 RESEARCH_PORT = 5667
@@ -108,6 +109,27 @@ def _extract_zip(archive: Path, dest: Path) -> None:
                 os.chmod(dest / info.filename, stat.S_IMODE(mode))
 
 
+def _extract_dmg(image: Path, dest: Path) -> None:
+    """Copy the .app bundles out of a disk image, as a user dragging to Applications would."""
+    if sys.platform != "darwin":
+        raise SetupError(f"{image.name}: disk images can only be opened on macOS")
+    mount = Path(tempfile.mkdtemp(prefix="aw-bundle-e2e-dmg-"))
+    subprocess.run(
+        ["hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", str(mount), str(image)],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    try:
+        apps = sorted(mount.glob("*.app"))
+        if not apps:
+            raise SetupError(f"no .app bundle in {image.name}")
+        for bundle in apps:
+            # ditto keeps symlinks, exec bits and extended attributes, which frameworks need.
+            subprocess.run(["ditto", str(bundle), str(dest / bundle.name)], check=True)
+    finally:
+        subprocess.run(["hdiutil", "detach", str(mount), "-force"], check=False, stdout=subprocess.DEVNULL)
+
+
 def unpack(artifact: Path, dest: Path) -> Path:
     """Unpack `artifact` under `dest` and return the root to search."""
     name = artifact.name
@@ -121,6 +143,9 @@ def unpack(artifact: Path, dest: Path) -> Path:
         with tarfile.open(artifact) as tf:
             tf.extractall(dest)  # our own release artifact, not untrusted input
         return dest
+    if name.endswith(".dmg"):
+        _extract_dmg(artifact, dest)
+        return dest
     if name.endswith(".AppImage"):
         target = dest / name
         shutil.copy2(artifact, target)
@@ -129,11 +154,29 @@ def unpack(artifact: Path, dest: Path) -> Path:
     raise SetupError(f"unsupported artifact type: {name}")
 
 
+def app_bundle_executable(bundle: Path) -> Optional[Path]:
+    """The executable macOS launches for `bundle` (Info.plist CFBundleExecutable)."""
+    try:
+        with open(bundle / "Contents" / "Info.plist", "rb") as f:
+            name = plistlib.load(f).get("CFBundleExecutable")
+    except (OSError, plistlib.InvalidFileException, ValueError):
+        return None
+    exe = bundle / "Contents" / "MacOS" / str(name) if name else None
+    return exe if exe is not None and exe.is_file() else None
+
+
 def find_entrypoint(root: Path, app: str) -> Path:
-    """Return the shallowest executable named like the app's entry point."""
+    """Return the AppImage, the .app's bundle executable, or the shallowest
+    executable named like the app's entry point."""
     appimages = sorted(root.glob("*.AppImage"))
     if appimages:
         return appimages[0]
+    # A .app is launched through its bundle executable, which is how module
+    # discovery (Contents/Resources) and the bundle identity are resolved.
+    for bundle in sorted(root.glob("*.app")):
+        exe = app_bundle_executable(bundle)
+        if exe is not None:
+            return exe
     names = ENTRYPOINTS[app]
     candidates = [
         p
@@ -255,12 +298,38 @@ def bundle_contains(root: Path, needle: bytes) -> bool:
     )
 
 
-def http_status(url: str, timeout: float = 10.0) -> int:
+def http_status(url: str, timeout: float = 10.0) -> Tuple[int, str]:
+    """Return (status, content type) for a GET of `url`."""
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
-            return resp.status
+            return resp.status, resp.headers.get("Content-Type", "")
     except urllib.error.HTTPError as e:
-        return e.code
+        return e.code, e.headers.get("Content-Type", "") if e.headers else ""
+
+
+def serves_export(status: int, content_type: str) -> bool:
+    """A 2xx that is not the web UI's HTML fallback page is a served export."""
+    return 200 <= status < 300 and not content_type.lower().startswith("text/html")
+
+
+def files_under(dirs: Sequence[Path], limit: int = 20) -> List[str]:
+    """Up to `limit` files under `dirs`, so a report names what was written where."""
+    found: List[str] = []
+    for d in dirs:
+        for f in sorted(d.rglob("*")):
+            if f.is_file():
+                found.append(str(f))
+                if len(found) >= limit:
+                    return found
+    return found
+
+
+def output_tail(path: Path, lines: int = 40) -> List[str]:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return text.splitlines()[-lines:]
 
 
 def research_checks(base: str, root: Path, home: Path, buckets: Dict[str, List[str]]) -> Dict[str, object]:
@@ -282,16 +351,21 @@ def research_checks(base: str, root: Path, home: Path, buckets: Dict[str, List[s
         failures.append(f"/api/0/export contains the real hostname {hostname!r}")
     bucket = next((ids[0] for ids in buckets.values() if ids), None)
     if bucket:
-        status = http_status(f"{base}/buckets/{bucket}/export/csv")
+        status, content_type = http_status(f"{base}/buckets/{bucket}/export/csv")
         details["csv_export_status"] = status
-        if 200 <= status < 300:
-            failures.append(f"per-bucket CSV export of {bucket} returned {status}, expected refusal")
+        details["csv_export_content_type"] = content_type
+        if serves_export(status, content_type):
+            failures.append(
+                f"per-bucket CSV export of {bucket} returned {status} ({content_type or 'no content type'}), expected refusal"
+            )
 
     # Data, config and logs live under activitywatch-research, never under the
     # standard install's directories. Windows ignores the redirected env vars.
     if os.name != "nt":
-        standard = [str(p) for p in dirs_named(home, "activitywatch")]
+        standard_dirs = dirs_named(home, "activitywatch")
+        standard = [str(p) for p in standard_dirs]
         details["standard_dirs_written"] = standard
+        details["standard_dir_files"] = files_under(standard_dirs)
         if standard:
             failures.append(f"research run wrote under the standard dirs: {', '.join(standard)}")
         if not dirs_named(home, "activitywatch-research"):
@@ -473,13 +547,17 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
     if log_hits:
         failures.append(f"crash/missing-module lines in {len(log_hits)} log file(s)")
 
+    if failures:
+        # The entry point's own output usually names the cause (a missing
+        # shared library, a crash) when nothing else in the report does.
+        report["entrypoint_output_tail"] = output_tail(entry_log)
     report["passed"] = not failures
     return report
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("artifact", help="release zip, .tar.gz, .AppImage, or an unpacked directory")
+    p.add_argument("artifact", help="release zip, .tar.gz, .AppImage, .dmg (macOS only), or an unpacked directory")
     p.add_argument("--app", choices=sorted(ENTRYPOINTS), help="default: from the file name")
     p.add_argument("--edition", choices=["standard", "research"], help="default: from the file name")
     p.add_argument("--port", type=int, help="default: 5600 standard, 5667 research")
@@ -526,6 +604,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"  - {f}", file=sys.stderr)
     for w in report.get("warnings", []) or []:
         print(f"  warning: {w}", file=sys.stderr)
+    tail = report.get("entrypoint_output_tail") or []
+    if tail:
+        print("  entry point output (last lines):", file=sys.stderr)
+        for line in tail:
+            print(f"    | {line}", file=sys.stderr)
     return code
 
 

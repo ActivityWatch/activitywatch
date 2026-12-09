@@ -1802,6 +1802,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb libxcb-cursor0 libxkbcommon-x11-0 libegl1
+          # The Tauri AppImage leaves the display-server libs to the host, as
+          # every desktop install has them; the runner image does not.
+          if [[ "${{ matrix.app }}" == tauri ]]; then
+            sudo apt-get install -y libwayland-server0 libwayland-client0 libwayland-cursor0 libwayland-egl1 libgbm1
+          fi
 
       - name: Boot each bundle
         env:
@@ -1809,9 +1814,16 @@ jobs:
         run: |
           set -euo pipefail
           # The user-facing archive per platform: the zip, except Tauri on
-          # Linux, where the AppImage is the self-contained download.
+          # Linux, where the AppImage is the self-contained download, and
+          # macOS, where users install the .app from the .dmg (the macOS zips
+          # are a flat layout no user launches, and aw-tauri only finds its
+          # modules under the .app's Contents/Resources).
           if [[ "$APP" == tauri && "$RUNNER_OS" == Linux ]]; then
             pattern='activitywatch-tauri*-linux-x86_64.AppImage'
+          elif [[ "$RUNNER_OS" == macOS && "$APP" == tauri ]]; then
+            pattern='activitywatch-tauri*.dmg'
+          elif [[ "$RUNNER_OS" == macOS ]]; then
+            pattern='activitywatch-*.dmg'
           elif [[ "$APP" == tauri ]]; then
             pattern='activitywatch-tauri*.zip'
           else
@@ -1841,6 +1853,21 @@ jobs:
           done < e2e-artifacts.txt
           exit "$status"
 
+      - name: Show macOS crash reports
+        if: failure() && runner.os == 'macOS'
+        run: |
+          # A crashing entry point writes no log of its own; macOS keeps the
+          # report under the runner's real home, not the isolated one.
+          mkdir -p e2e/crash-reports
+          find ~/Library/Logs/DiagnosticReports -maxdepth 1 -type f -iname 'aw-*' \
+            -exec cp {} e2e/crash-reports/ \; 2>/dev/null || true
+          for f in e2e/crash-reports/*; do
+            [[ -f "$f" ]] || continue
+            echo "::group::$(basename "$f")"
+            head -c 20000 "$f"
+            echo "::endgroup::"
+          done
+
       - name: Upload E2E reports and logs
         if: always()
         uses: actions/upload-artifact@v7
@@ -1850,6 +1877,7 @@ jobs:
             e2e/*.json
             e2e/*/entrypoint-output.log
             e2e/*/home/**/*.log
+            e2e/crash-reports/*
           if-no-files-found: warn
 
   release-notes:
