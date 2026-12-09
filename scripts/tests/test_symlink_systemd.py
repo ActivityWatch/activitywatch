@@ -70,6 +70,19 @@ def test_existing_custom_unit_is_preserved(tmp_path, kind):
     assert "refusing" in res.stderr.lower()
 
 
+def test_systemd_mask_is_preserved(tmp_path):
+    repo = _fake_repo(tmp_path, ["aw-server", "aw-watcher-afk"])
+    home = tmp_path / "home"
+    units = home / ".config/systemd/user"
+    units.mkdir(parents=True)
+    link = units / "aw-server.service"
+    link.symlink_to("/dev/null")
+    res = _run(repo, home, tmp_path)
+    assert link.is_symlink() and link.readlink() == Path("/dev/null")
+    assert res.returncode != 0
+    assert "masked" in res.stderr
+
+
 def test_existing_dangling_symlink_is_refreshed(tmp_path):
     repo = _fake_repo(tmp_path, ["aw-server", "aw-watcher-afk"])
     home = tmp_path / "home"
