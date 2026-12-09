@@ -68,6 +68,7 @@ def test_existing_custom_unit_is_preserved(tmp_path, kind):
     assert not custom.is_symlink()
     assert res.returncode != 0
     assert "refusing" in res.stderr.lower()
+    assert (units / "aw-watcher-afk.service").resolve() == repo / "aw-watcher-afk/misc/aw-watcher-afk.service"
 
 
 @pytest.mark.parametrize("empty_file", [False, True])
@@ -85,6 +86,7 @@ def test_systemd_mask_is_preserved(tmp_path, empty_file):
     assert link.is_symlink() and link.readlink() == target
     assert res.returncode != 0
     assert "masked" in res.stderr
+    assert (units / "aw-watcher-afk.service").resolve() == repo / "aw-watcher-afk/misc/aw-watcher-afk.service"
 
 
 def test_custom_service_symlink_is_preserved(tmp_path):
@@ -101,6 +103,7 @@ def test_custom_service_symlink_is_preserved(tmp_path):
     assert target.read_text() == "[Service]\nEnvironment=CUSTOM=1\n"
     assert res.returncode != 0
     assert "refusing" in res.stderr
+    assert (units / "aw-watcher-afk.service").resolve() == repo / "aw-watcher-afk/misc/aw-watcher-afk.service"
 
 
 def test_existing_dangling_symlink_is_refreshed(tmp_path):

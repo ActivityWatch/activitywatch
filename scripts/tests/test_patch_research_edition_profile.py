@@ -238,8 +238,9 @@ def test_macos_bundle_dir_is_distinct_from_standard(tmp_path: Path, target: str)
     # Use the real notarization script: a fixture generated from patch.old
     # cannot detect drift between those patterns and the actual source.
     notarize = _patch_real_file(tmp_path, "scripts/notarize.sh", patcher.TARGETS[target])
-    assert 'app="dist/${APP_BUNDLE:-ActivityWatch}.app"' in notarize
-    assert 'dmg="dist/${APP_BUNDLE:-ActivityWatch}.dmg"' in notarize
+    assert 'APP_BUNDLE="${APP_BUNDLE:-' + stem + '}"' in notarize
+    assert 'app="dist/${APP_BUNDLE}.app"' in notarize
+    assert 'dmg="dist/${APP_BUNDLE}.dmg"' in notarize
 
 
 # --- Windows install identity -------------------------------------------------

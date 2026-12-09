@@ -1,8 +1,10 @@
 """scripts/notarize.sh must fail the build when notarization or stapling fails."""
 
+import importlib.util
 import os
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -20,6 +22,7 @@ def _run(
     tmp_path, *, tools=True, submit_output="status: Accepted",
     dmg_output="status: Accepted", stapler_rc=0, with_app=True, with_dmg=True,
     bundle="ActivityWatch", use_make=False, legacy_only=False,
+    script=SCRIPT, export_bundle=True,
 ):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -69,6 +72,8 @@ exit 0
         APP_BUNDLE=bundle,
         SUBMISSIONS=str(tmp_path / "submissions"),
     )
+    if not export_bundle:
+        env.pop("APP_BUNDLE")
     if use_make:
         (work / "scripts").mkdir()
         (work / "scripts/notarize.sh").symlink_to(SCRIPT)
@@ -76,7 +81,7 @@ exit 0
         env.pop("APP_BUNDLE")
         command = ["make", "-f", str(ROOT / "Makefile"), "dist/notarize", f"APP_BUNDLE={bundle}"]
     else:
-        command = ["bash", str(SCRIPT)]
+        command = ["bash", str(script)]
     return subprocess.run(command, cwd=work, env=env, capture_output=True, text=True, timeout=3)
 
 
@@ -127,6 +132,29 @@ def test_research_bundle_is_submitted(tmp_path, use_make):
     assert (tmp_path / "submissions").exists(), res.stdout
     assert (tmp_path / "submissions").read_text().splitlines() == [
         "dist/ActivityWatch-Research.app.zip", "dist/ActivityWatch-Research.dmg",
+    ]
+
+
+@pytest.mark.parametrize("target", ["qt", "tauri"])
+@pytest.mark.parametrize("export_bundle", [False, True])
+def test_patched_research_script_default_and_override(tmp_path, target, export_bundle):
+    spec = importlib.util.spec_from_file_location(
+        "research_notarize_patcher", ROOT / "scripts/patch_research_edition_profile.py",
+    )
+    patcher = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = patcher
+    spec.loader.exec_module(patcher)
+    root = tmp_path / "patched"
+    (root / "scripts").mkdir(parents=True)
+    script = root / "scripts/notarize.sh"
+    script.write_text(SCRIPT.read_text())
+    patches = [p for p in patcher.TARGETS[target] if p.path == "scripts/notarize.sh"]
+    patcher.apply_patches(root, patches, check=False)
+    bundle = "CustomBundle" if export_bundle else "ActivityWatch-Research"
+    res = _run(tmp_path, bundle=bundle, script=script, export_bundle=export_bundle)
+    assert res.returncode == 0, res.stderr
+    assert (tmp_path / "submissions").read_text().splitlines() == [
+        f"dist/{bundle}.app.zip", f"dist/{bundle}.dmg",
     ]
 
 

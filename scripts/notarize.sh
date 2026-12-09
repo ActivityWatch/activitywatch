@@ -9,8 +9,9 @@ teamid=$APPLE_TEAMID # Team idenitifer (if single developer, then set to develop
 # team ID instead.
 keychain_profile="activitywatch-$APPLE_TEAMID"
 bundleid=net.activitywatch.ActivityWatch # Match aw.spec
-app="dist/${APP_BUNDLE:-ActivityWatch}.app"
-dmg="dist/${APP_BUNDLE:-ActivityWatch}.dmg"
+APP_BUNDLE="${APP_BUNDLE:-ActivityWatch}"
+app="dist/${APP_BUNDLE}.app"
+dmg="dist/${APP_BUNDLE}.dmg"
 
 # A requested notarization must never silently skip the expected artifacts.
 if [ ! -d "$app" ]; then
