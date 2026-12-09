@@ -15,7 +15,8 @@ from bundle_version import cf_bundle_version, release_version  # noqa: E402
 
 def _git(repo, *args):
     env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@e")
-    subprocess.run(["git", *args], cwd=repo, check=True, env=env, capture_output=True)
+    # core.hooksPath=/dev/null: a contributor's global git hooks must not break the scratch repo
+    subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *args], cwd=repo, check=True, env=env, capture_output=True)
 
 
 @pytest.fixture
