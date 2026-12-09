@@ -510,13 +510,20 @@ def drive_windows_x11(titles: Sequence[str], dwell: float, rounds: int = 2) -> L
 
 
 def check_window_events(
-    events: Sequence[Dict[str, object]], driver_log: Sequence[Dict[str, object]], slack: float = 5.0
+    events: Sequence[Dict[str, object]],
+    driver_log: Sequence[Dict[str, object]],
+    slack: float = 2.0,
+    titles_recorded: bool = True,
 ) -> List[str]:
     """Compare window-bucket events with the driver log.
 
     Every focus interval [at, next at] must be covered by an event carrying that
     title, events must have non-negative durations, and no two events may
-    overlap (beyond `slack` of rounding).
+    overlap. `slack` covers the watcher's 1s poll plus rounding, nothing more.
+
+    Research builds discard raw titles (they record "excluded" or a study
+    category), so with `titles_recorded=False` any event covers an interval and
+    no event may carry one of the driven titles: that would be a privacy leak.
     """
     failures: List[str] = []
     spans = []
@@ -540,19 +547,34 @@ def check_window_events(
         title, lo, hi = step["title"], float(step["at"]), float(nxt["at"])  # type: ignore[arg-type]
         if title is None:
             continue
-        covered = any(t == title and s <= hi + slack and e >= lo - slack and e - s > 0 for s, e, t in spans)
+        covered = any(
+            (t == title or not titles_recorded) and s <= hi + slack and e >= lo - slack and e - s > 0
+            for s, e, t in spans
+        )
         if not covered:
-            failures.append(f"no {title!r} window event during its focus at {lo:.0f}-{hi:.0f}")
+            what = repr(title) if titles_recorded else "any"
+            failures.append(f"no {what} window event during the {title!r} focus at {lo:.0f}-{hi:.0f}")
+    if not titles_recorded:
+        driven = {step["title"] for step in driver_log if step["title"] is not None}
+        leaked = sorted({str(t) for _s, _e, t in spans if t in driven})
+        if leaked:
+            failures.append(f"research build recorded raw window titles: {', '.join(leaked)}")
     return failures
 
 
-def window_activity(base: str, buckets: Dict[str, List[str]], dwell: float) -> Dict[str, object]:
+def window_activity(
+    base: str, buckets: Dict[str, List[str]], dwell: float, edition: str = "standard"
+) -> Dict[str, object]:
     """Tier 1: drive window focus changes and check the window bucket saw them."""
     window_ids = buckets.get("aw-watcher-window_") or []
     if not window_ids:
         return {"failures": ["no window bucket to check simulated activity against"]}
     driver_log = drive_windows_x11(ACTIVITY_TITLES, dwell)
-    events, failures = poll_checked_events(base, window_ids[0], driver_log, check_window_events)
+
+    def check(events, log):
+        return check_window_events(events, log, titles_recorded=edition != "research")
+
+    events, failures = poll_checked_events(base, window_ids[0], driver_log, check)
     titles = sorted({str((e.get("data") or {}).get("title")) for e in events})
     return {
         "driver_log": driver_log,
@@ -824,7 +846,7 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
             report["down_polls"] = down_polls
             report["buckets"] = buckets
             if args.drive_windows and not down_polls and proc.poll() is None:
-                report["activity"] = window_activity(base, buckets, args.drive_windows)
+                report["activity"] = window_activity(base, buckets, args.drive_windows, edition)
                 failures.extend(report["activity"]["failures"])  # type: ignore[index]
             if args.drive_afk and not down_polls and proc.poll() is None:
                 report["afk_activity"] = afk_activity(base, buckets, args.drive_afk)

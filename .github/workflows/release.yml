@@ -1840,11 +1840,17 @@ jobs:
               && [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_REF" == refs/tags/* ]]; then
             tier1=(--drive-windows 10 --drive-afk 20)
           fi
+          # On a tag every bundled server must report the tagged version, so a
+          # stale server in the bundle fails here. Research tags share it.
+          version=()
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            version=(--expect-version "${GITHUB_REF_NAME%-research}")
+          fi
           status=0
           while IFS= read -r a; do
             name="$(basename "$a")"
             echo "::group::$name"
-            python3 scripts/e2e/bundle_e2e.py "$a" --app "$APP" ${tier1[@]+"${tier1[@]}"} \
+            python3 scripts/e2e/bundle_e2e.py "$a" --app "$APP" ${tier1[@]+"${tier1[@]}"} ${version[@]+"${version[@]}"} \
               --workdir "e2e/$name" --report "e2e/$name.json" < /dev/null || status=1
             echo "::endgroup::"
           done < e2e-artifacts.txt

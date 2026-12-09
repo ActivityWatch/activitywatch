@@ -416,6 +416,32 @@ def test_negative_and_overlapping_window_events_fail():
     assert any("overlap" in f for f in failures)
 
 
+def test_window_event_starting_well_after_its_focus_fails():
+    # 4s after the 'b' interval ends is a timing error, not poll rounding.
+    events = [_ev(T0 + 0.4, 9.5, "a"), _ev(T0 + 24, 5.0, "b")]
+    assert any("'b'" in f for f in e2e.check_window_events(events, DRIVER_LOG))
+
+
+def test_research_window_events_cover_focus_without_titles():
+    # Research builds record "excluded" in place of raw titles.
+    events = [_ev(T0 + 0.4, 9.5, "excluded"), _ev(T0 + 10.3, 9.0, "excluded")]
+    assert e2e.check_window_events(events, DRIVER_LOG, titles_recorded=False) == []
+    # The same events fail the standard check: they carry no driven title.
+    assert len(e2e.check_window_events(events, DRIVER_LOG)) == 2
+
+
+def test_research_window_events_with_raw_titles_leak():
+    events = [_ev(T0 + 0.4, 9.5, "a"), _ev(T0 + 10.3, 9.0, "excluded")]
+    failures = e2e.check_window_events(events, DRIVER_LOG, titles_recorded=False)
+    assert failures == ["research build recorded raw window titles: a"]
+
+
+def test_research_window_gap_still_fails():
+    events = [_ev(T0 + 0.4, 5.0, "excluded")]
+    failures = e2e.check_window_events(events, DRIVER_LOG, titles_recorded=False)
+    assert len(failures) == 1 and "'b' focus" in failures[0]
+
+
 def test_window_event_timestamps_with_nanoseconds_parse():
     assert e2e._iso_to_epoch("2026-12-09T15:00:00.123456789+00:00") == pytest.approx(
         e2e._iso_to_epoch("2026-12-09T15:00:00.123456Z")
