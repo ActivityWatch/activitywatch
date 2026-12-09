@@ -9,8 +9,18 @@ teamid=$APPLE_TEAMID # Team idenitifer (if single developer, then set to develop
 # team ID instead.
 keychain_profile="activitywatch-$APPLE_TEAMID"
 bundleid=net.activitywatch.ActivityWatch # Match aw.spec
-app=dist/ActivityWatch.app
-dmg=dist/ActivityWatch.dmg
+app="dist/${APP_BUNDLE:-ActivityWatch}.app"
+dmg="dist/${APP_BUNDLE:-ActivityWatch}.dmg"
+
+# A requested notarization must never silently skip the expected artifacts.
+if [ ! -d "$app" ]; then
+    echo "ERROR: $app not found (expected .app bundle directory)" >&2
+    exit 1
+fi
+if [ ! -f "$dmg" ]; then
+    echo "ERROR: $dmg not found (expected disk image)" >&2
+    exit 1
+fi
 
 # XCode >= 13
 run_notarytool() {

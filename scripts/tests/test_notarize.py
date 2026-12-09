@@ -16,11 +16,14 @@ def _stub(path: Path, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
-def _run(tmp_path, *, tools=True, submit_output="status: Accepted", stapler_rc=0, with_dmg=False):
+def _run(
+    tmp_path, *, tools=True, submit_output="status: Accepted",
+    dmg_output="status: Accepted", stapler_rc=0, with_app=True, with_dmg=True,
+    bundle="ActivityWatch", use_make=False,
+):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    # Stub `xcrun`: `xcrun notarytool` (availability probe) succeeds, `submit` prints the
-    # scripted result, `stapler` returns the scripted exit code.
+    # Stub `xcrun`: accept/reject each artifact independently and record submissions.
     _stub(
         bin_dir / "xcrun",
         f"""
@@ -28,7 +31,13 @@ if [ "{int(tools)}" = 0 ]; then exit 1; fi
 case "$1" in
   notarytool)
     case "$2" in
-      submit) echo "  id: 1234-abcd"; echo "{submit_output}" ;;
+      submit)
+        echo "$3" >> "$SUBMISSIONS"
+        echo "  id: 1234-abcd"
+        case "$3" in
+          *.dmg) echo "{dmg_output}" ;;
+          *) echo "{submit_output}" ;;
+        esac ;;
       log) echo "rejection log" ;;
     esac
     exit 0 ;;
@@ -40,23 +49,33 @@ exit 0
     )
     _stub(bin_dir / "ditto", "touch \"${@: -1}\"\n")  # create the zip
     work = tmp_path / "work"
-    (work / "dist" / "ActivityWatch.app").mkdir(parents=True)
+    (work / "dist").mkdir(parents=True)
+    if with_app:
+        (work / "dist" / f"{bundle}.app").mkdir()
     if with_dmg:
-        (work / "dist" / "ActivityWatch.dmg").write_text("dmg")
+        (work / "dist" / f"{bundle}.dmg").write_text("dmg")
     env = dict(
         os.environ,
         PATH=f"{bin_dir}:{os.environ['PATH']}",
         APPLE_EMAIL="a@example.com",
         APPLE_PASSWORD="pw",
         APPLE_TEAMID="TEAM",
+        APP_BUNDLE=bundle,
+        SUBMISSIONS=str(tmp_path / "submissions"),
     )
-    return subprocess.run(
-        ["bash", str(SCRIPT)], cwd=work, env=env, capture_output=True, text=True
-    )
+    if use_make:
+        (work / "scripts").mkdir()
+        (work / "scripts/notarize.sh").symlink_to(SCRIPT)
+        # Pass APP_BUNDLE as a make variable, not an already-exported environment variable.
+        env.pop("APP_BUNDLE")
+        command = ["make", "-f", str(ROOT / "Makefile"), "dist/notarize", f"APP_BUNDLE={bundle}"]
+    else:
+        command = ["bash", str(SCRIPT)]
+    return subprocess.run(command, cwd=work, env=env, capture_output=True, text=True)
 
 
 def test_accepted_notarization_succeeds(tmp_path):
-    assert _run(tmp_path, with_dmg=True).returncode == 0
+    assert _run(tmp_path).returncode == 0
 
 
 def test_rejected_notarization_fails_build(tmp_path):
@@ -65,7 +84,11 @@ def test_rejected_notarization_fails_build(tmp_path):
 
 
 def test_rejected_dmg_notarization_fails_build(tmp_path):
-    res = _run(tmp_path, submit_output="status: Invalid", with_dmg=True)
+    res = _run(tmp_path, dmg_output="status: Invalid")
+    assert (tmp_path / "submissions").read_text().splitlines() == [
+        "dist/ActivityWatch.app.zip", "dist/ActivityWatch.dmg",
+    ]
+    assert "Notarization failed for dist/ActivityWatch.dmg" in res.stderr
     assert res.returncode != 0, res.stdout
 
 
@@ -75,3 +98,27 @@ def test_stapler_failure_fails_build(tmp_path):
 
 def test_no_notarization_tool_fails_build(tmp_path):
     assert _run(tmp_path, tools=False).returncode != 0
+
+
+@pytest.mark.parametrize("missing", ["app", "dmg"])
+def test_missing_artifact_fails_build(tmp_path, missing):
+    res = _run(tmp_path, with_app=missing != "app", with_dmg=missing != "dmg")
+    assert res.returncode != 0, res.stdout
+    assert f"dist/ActivityWatch.{missing}" in res.stderr
+
+
+@pytest.mark.parametrize("use_make", [False, True])
+def test_research_bundle_is_submitted(tmp_path, use_make):
+    res = _run(tmp_path, bundle="ActivityWatch-Research", use_make=use_make)
+    assert res.returncode == 0, res.stderr
+    assert (tmp_path / "submissions").exists(), res.stdout
+    assert (tmp_path / "submissions").read_text().splitlines() == [
+        "dist/ActivityWatch-Research.app.zip", "dist/ActivityWatch-Research.dmg",
+    ]
+
+
+def test_release_workflow_passes_bundle_to_notarization():
+    workflow = (ROOT / ".github/workflows/release.yml").read_text()
+    calls = [line.strip() for line in workflow.splitlines() if "make dist/notarize" in line]
+    assert len(calls) == 2
+    assert all('APP_BUNDLE="${BUNDLE}"' in line for line in calls)

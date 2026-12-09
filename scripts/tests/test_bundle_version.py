@@ -21,6 +21,9 @@ def _git(repo, *args):
 
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
+    # Isolate both fixture commands and getversion.sh's git subprocesses.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     for var in ("GITHUB_REF", "GITHUB_REF_NAME", "TRAVIS_TAG", "APPVEYOR_REPO_TAG_NAME"):
         monkeypatch.delenv(var, raising=False)
     _git(tmp_path, "init", "-q")

@@ -834,7 +834,7 @@ jobs:
             xcnotary precheck "dist/${BUNDLE}.app"
             xcnotary precheck "dist/${BUNDLE}.dmg"
 
-            make dist/notarize
+            make dist/notarize APP_BUNDLE="${BUNDLE}"
           fi
           EDITION=""
           if [[ "$AW_RESEARCH_EDITION" == "true" ]]; then EDITION="-research"; fi
@@ -1622,7 +1622,7 @@ jobs:
             xcnotary precheck "dist/${BUNDLE}.app"
             xcnotary precheck "dist/${BUNDLE}.dmg"
 
-            make dist/notarize
+            make dist/notarize APP_BUNDLE="${BUNDLE}"
           fi
           EDITION=""
           if [[ "$AW_RESEARCH_EDITION" == "true" ]]; then EDITION="-research"; fi

@@ -13,6 +13,11 @@ for module in "aw-server" "aw-watcher-afk"; do
         echo "warning: $unit not found (is the $module submodule checked out?), skipping" >&2
         continue
     fi
-    ln -sfn "$unit" "$unit_dir/${module}.service"
-    echo "linked $unit_dir/${module}.service"
+    destination="$unit_dir/${module}.service"
+    if [ -e "$destination" ] && [ ! -L "$destination" ]; then
+        echo "error: refusing to replace $destination (not a symlink)" >&2
+        exit 1
+    fi
+    ln -sfn "$unit" "$destination"
+    echo "linked $destination"
 done

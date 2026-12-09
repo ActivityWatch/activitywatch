@@ -5,6 +5,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -46,6 +48,37 @@ def test_second_run_is_idempotent(tmp_path):
     home.mkdir()
     assert _run(repo, home, tmp_path).returncode == 0
     assert _run(repo, home, tmp_path).returncode == 0
+
+
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_existing_custom_unit_is_preserved(tmp_path, kind):
+    repo = _fake_repo(tmp_path, ["aw-server", "aw-watcher-afk"])
+    home = tmp_path / "home"
+    units = home / ".config/systemd/user"
+    units.mkdir(parents=True)
+    custom = units / "aw-server.service"
+    if kind == "directory":
+        custom.mkdir()
+        settings = custom / "custom.conf"
+    else:
+        settings = custom
+    settings.write_text("user settings\n")
+    res = _run(repo, home, tmp_path)
+    assert settings.read_text() == "user settings\n"
+    assert not custom.is_symlink()
+    assert res.returncode != 0
+    assert "refusing" in res.stderr.lower()
+
+
+def test_existing_dangling_symlink_is_refreshed(tmp_path):
+    repo = _fake_repo(tmp_path, ["aw-server", "aw-watcher-afk"])
+    home = tmp_path / "home"
+    units = home / ".config/systemd/user"
+    units.mkdir(parents=True)
+    link = units / "aw-server.service"
+    link.symlink_to(tmp_path / "old-checkout/aw-server.service")
+    assert _run(repo, home, tmp_path).returncode == 0
+    assert link.resolve() == repo / "aw-server/misc/aw-server.service"
 
 
 def test_missing_module_is_skipped_not_dangling(tmp_path):
