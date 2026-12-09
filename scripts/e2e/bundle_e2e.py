@@ -113,23 +113,13 @@ def _extract_zip(archive: Path, dest: Path) -> None:
 
 
 def _extract_tar(tf: tarfile.TarFile, dest: Path) -> None:
-    """Extract without letting a member land outside `dest`."""
-    if hasattr(tarfile, "data_filter"):  # 3.12, and 3.8.17+/3.9.17+ backports
-        try:
-            tf.extractall(dest, filter="data")
-        except tarfile.FilterError as e:
-            raise SetupError(f"unsafe member in archive: {e}") from e
-        return
-    root = dest.resolve()
-    for member in tf.getmembers():
-        target = (root / member.name).resolve()
-        link_ok = True
-        if member.issym() or member.islnk():
-            base = root if member.islnk() else target.parent  # hard links are archive-relative
-            link_ok = (base / member.linkname).resolve().is_relative_to(root)
-        if not target.is_relative_to(root) or not link_ok or member.isdev():
-            raise SetupError(f"unsafe path in archive: {member.name}")
-    tf.extractall(dest)  # every member validated above
+    """Extract without letting a member land outside `dest` (the stdlib "data" filter)."""
+    if not hasattr(tarfile, "data_filter"):  # 3.12, and 3.8.17+/3.9.17+ backports
+        raise SetupError("tar extraction needs Python with tarfile extraction filters (3.9.17+ or 3.12)")
+    try:
+        tf.extractall(dest, filter="data")
+    except tarfile.FilterError as e:
+        raise SetupError(f"unsafe member in archive: {e}") from e
 
 
 def _extract_dmg(image: Path, dest: Path) -> None:
