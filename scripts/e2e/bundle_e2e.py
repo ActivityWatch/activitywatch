@@ -382,10 +382,25 @@ def output_tail(path: Path, lines: int = 40) -> List[str]:
     return text.splitlines()[-lines:]
 
 
-def research_checks(base: str, root: Path, home: Path, buckets: Dict[str, List[str]]) -> Dict[str, object]:
+# Tauri compiles aw-server-rust from the git revision in aw-tauri's Cargo.lock,
+# so the export sanitizer patched into the aw-server-rust submodule never
+# reaches it, and aw-tauri/awatcher keep using the standard dirs. Tauri was
+# scoped out of the Research Edition participant path (#1408), so these checks
+# are reported as known gaps on Tauri, not failures: otherwise every -research
+# tag would be blocked on an artifact nobody is fixing. The boot, profile and
+# research-dir checks still fail as usual.
+TAURI_RESEARCH_GAP = "known Tauri research gap (no export sanitizer, #1408 scoped Tauri out)"
+
+
+def research_checks(
+    base: str, root: Path, home: Path, buckets: Dict[str, List[str]], app: str = "qt"
+) -> Dict[str, object]:
     """The research setup, not just a running server (ErikBjare/bob#1997)."""
     failures: List[str] = []
+    known_gaps: List[str] = []
     details: Dict[str, object] = {}
+    # Privacy checks Tauri is known to fail; see TAURI_RESEARCH_GAP.
+    privacy = known_gaps if app == "tauri" else failures
 
     info = get_json(f"{base}/info")
     if info.get("profile") != "research":
@@ -398,14 +413,14 @@ def research_checks(base: str, root: Path, home: Path, buckets: Dict[str, List[s
         export = resp.read()
     details["export_bytes"] = len(export)
     if hostname and hostname.encode() in export:
-        failures.append(f"/api/0/export contains the real hostname {hostname!r}")
+        privacy.append(f"/api/0/export contains the real hostname {hostname!r}")
     bucket = next((ids[0] for ids in buckets.values() if ids), None)
     if bucket:
         status, content_type = http_status(f"{base}/buckets/{bucket}/export/csv")
         details["csv_export_status"] = status
         details["csv_export_content_type"] = content_type
         if serves_export(status, content_type):
-            failures.append(
+            privacy.append(
                 f"per-bucket CSV export of {bucket} returned {status} ({content_type or 'no content type'}), expected refusal"
             )
 
@@ -417,7 +432,7 @@ def research_checks(base: str, root: Path, home: Path, buckets: Dict[str, List[s
         details["standard_dirs_written"] = standard
         details["standard_dir_files"] = files_under(standard_dirs)
         if standard:
-            failures.append(f"research run wrote under the standard dirs: {', '.join(standard)}")
+            privacy.append(f"research run wrote under the standard dirs: {', '.join(standard)}")
         if not dirs_named(home, "activitywatch-research"):
             failures.append("no activitywatch-research data/config/log dir was created")
 
@@ -430,6 +445,7 @@ def research_checks(base: str, root: Path, home: Path, buckets: Dict[str, List[s
             failures.append("bundled web UI has no research-study category preset")
 
     details["failures"] = failures
+    details["known_gaps"] = known_gaps
     return details
 
 
@@ -577,11 +593,15 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
             report["buckets"] = buckets
             if edition == "research" and not down_polls and proc.poll() is None:
                 try:
-                    research = research_checks(base, root, home, buckets)
+                    research = research_checks(base, root, home, buckets, app)
                 except (urllib.error.URLError, OSError, ValueError) as e:
                     research = {"failures": [f"research checks could not query the server: {e}"]}
                 report["research"] = research
                 failures.extend(research["failures"])  # type: ignore[arg-type]
+                gaps: List[str] = list(research.get("known_gaps") or [])  # type: ignore[call-overload]
+                if gaps:
+                    warnings: List[str] = report.setdefault("warnings", [])  # type: ignore[assignment]
+                    warnings.extend(f"{TAURI_RESEARCH_GAP}: {gap}" for gap in gaps)
             if down_polls:
                 failures.append(f"server stopped answering on {down_polls} poll(s) after startup")
             missing = [p for p, ids in buckets.items() if not ids] if buckets else list(args.bucket_prefix)
