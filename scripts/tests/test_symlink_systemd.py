@@ -70,15 +70,19 @@ def test_existing_custom_unit_is_preserved(tmp_path, kind):
     assert "refusing" in res.stderr.lower()
 
 
-def test_systemd_mask_is_preserved(tmp_path):
+@pytest.mark.parametrize("empty_file", [False, True])
+def test_systemd_mask_is_preserved(tmp_path, empty_file):
     repo = _fake_repo(tmp_path, ["aw-server", "aw-watcher-afk"])
     home = tmp_path / "home"
     units = home / ".config/systemd/user"
     units.mkdir(parents=True)
     link = units / "aw-server.service"
-    link.symlink_to("/dev/null")
+    target = tmp_path / "masked.service" if empty_file else Path("/dev/null")
+    if empty_file:
+        target.touch()
+    link.symlink_to(target)
     res = _run(repo, home, tmp_path)
-    assert link.is_symlink() and link.readlink() == Path("/dev/null")
+    assert link.is_symlink() and link.readlink() == target
     assert res.returncode != 0
     assert "masked" in res.stderr
 

@@ -14,7 +14,7 @@ for module in "aw-server" "aw-watcher-afk"; do
         continue
     fi
     destination="$unit_dir/${module}.service"
-    if [ -L "$destination" ] && [ "$(readlink "$destination")" = /dev/null ]; then
+    if [ -L "$destination" ] && { [ "$destination" -ef /dev/null ] || { [ -f "$destination" ] && [ ! -s "$destination" ]; }; }; then
         echo "error: refusing to replace $destination (service is masked)" >&2
         exit 1
     fi
