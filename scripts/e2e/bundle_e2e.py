@@ -10,7 +10,8 @@ aw-tauri, never the server directly), and asserts for a while that:
 - it reports the expected identity (version, testing=false) on the edition's port;
 - the entry point stays alive and the watchers create their buckets;
 - no crash/restart lines appear in the logs;
-- a SIGTERM to the entry point leaves no child process behind (POSIX);
+- a SIGTERM to the entry point leaves no child process behind (POSIX; for an
+  AppImage, the signal goes to the app the AppImage runtime started);
 - research builds run the research profile, sanitise exports, refuse the
   per-bucket CSV export, keep their files under activitywatch-research and
   ship the research-study category preset.
@@ -272,7 +273,10 @@ def matching_buckets(bucket_ids: Sequence[str], prefixes: Sequence[str]) -> Dict
 
 
 def parse_ps_groups(ps_output: str, pgid: int) -> List[int]:
-    """PIDs in process group `pgid` from `ps -A -o pid=,pgid=,stat=`, minus zombies."""
+    """PIDs in process group `pgid` from `ps -A -o pid=,pgid=,stat=`, minus zombies.
+
+    Also parses `pid=,ppid=,stat=` output, giving the live children of a PID.
+    """
     pids = []
     for line in ps_output.splitlines():
         parts = line.split()
@@ -288,6 +292,32 @@ def group_members(pgid: int) -> List[int]:
         ["ps", "-A", "-o", "pid=,pgid=,stat="], capture_output=True, text=True, check=True
     ).stdout
     return parse_ps_groups(out, pgid)
+
+
+def children_of(pid: int) -> List[int]:
+    out = subprocess.run(
+        ["ps", "-A", "-o", "pid=,ppid=,stat="], capture_output=True, text=True, check=True
+    ).stdout
+    return parse_ps_groups(out, pid)
+
+
+def parse_ps_names(ps_output: str) -> Dict[int, str]:
+    """`{pid: command}` from `ps -o pid=,args=` output."""
+    names: Dict[int, str] = {}
+    for line in ps_output.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            names[int(parts[0])] = parts[1]
+    return names
+
+
+def process_names(pids: Sequence[int]) -> Dict[int, str]:
+    if not pids:
+        return {}
+    out = subprocess.run(
+        ["ps", "-o", "pid=,args=", "-p", ",".join(map(str, pids))], capture_output=True, text=True
+    ).stdout
+    return parse_ps_names(out)
 
 
 RESEARCH_PRESET_ID = b"research-study"
@@ -421,11 +451,16 @@ def launch(entry: Path, app: str, env: Dict[str, str], log_path: Path, gui: bool
         )
 
 
-def shutdown(proc: subprocess.Popen, timeout: float) -> Dict[str, object]:
+def shutdown(proc: subprocess.Popen, timeout: float, appimage: bool = False) -> Dict[str, object]:
     """SIGTERM the entry point and report what is still running afterwards.
 
     Children left running (orphaned server or watchers) are a failure. An entry
     point that stopped its children but did not exit itself is only reported.
+
+    An AppImage's entry point is the AppImage runtime, which forks the app,
+    waits for it and dies on SIGTERM without passing it on, so signalling it
+    would orphan the app whatever the app does. For an AppImage the signal goes
+    to the app the runtime started; the runtime then exits when the app does.
     """
     result: Dict[str, object] = {"entry_exit_code": proc.poll()}
     if os.name == "nt":
@@ -435,8 +470,16 @@ def shutdown(proc: subprocess.Popen, timeout: float) -> Dict[str, object]:
         result["survivors_checked"] = False
         return result
     pgid = proc.pid  # start_new_session made the entry point its group leader
+    targets = [proc.pid]
+    if appimage and proc.poll() is None:
+        targets = children_of(proc.pid) or targets
+    result["signalled"] = process_names(targets) or {p: "?" for p in targets}
     if proc.poll() is None:
-        proc.send_signal(signal.SIGTERM)
+        for pid in targets:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass  # exited between the lookup and the signal
     deadline = time.monotonic() + timeout
     children: List[int] = []
     while time.monotonic() < deadline:
@@ -450,6 +493,7 @@ def shutdown(proc: subprocess.Popen, timeout: float) -> Dict[str, object]:
         entry_exited=proc.returncode is not None,
         survivors_checked=True,
         surviving_children=children,
+        surviving_commands=process_names(children),
     )
     try:
         os.killpg(pgid, signal.SIGKILL)
@@ -544,7 +588,7 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
             if missing:
                 failures.append(f"no bucket with prefix {', '.join(missing)} after {args.duration:.0f}s")
     finally:
-        report["shutdown"] = shutdown(proc, args.shutdown_timeout)
+        report["shutdown"] = shutdown(proc, args.shutdown_timeout, appimage=entry.name.endswith(".AppImage"))
 
     shut = report["shutdown"]
     if isinstance(shut, dict):
