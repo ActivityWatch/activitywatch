@@ -191,3 +191,18 @@ def test_entry_point_that_never_serves_fails(tmp_path, monkeypatch):
     assert code == 1
     assert "did not answer" in report
     assert "Module aw-server not found" in report
+
+
+def test_bundle_contains_finds_needle_across_chunk_boundary(tmp_path):
+    f = tmp_path / "aw-server-rust"
+    f.write_bytes(b"x" * 10 + b"research-study" + b"y" * 10)
+    assert e2e._file_contains(f, b"research-study", chunk=16)
+    assert e2e.bundle_contains(tmp_path, b"research-study")
+    assert not e2e.bundle_contains(tmp_path, b"missing-preset")
+
+
+def test_dirs_named_matches_exact_names_only(tmp_path):
+    (tmp_path / ".local" / "share" / "activitywatch-research").mkdir(parents=True)
+    assert e2e.dirs_named(tmp_path, "activitywatch") == []
+    (tmp_path / ".cache" / "activitywatch").mkdir(parents=True)
+    assert e2e.dirs_named(tmp_path, "activitywatch") == [tmp_path / ".cache" / "activitywatch"]
