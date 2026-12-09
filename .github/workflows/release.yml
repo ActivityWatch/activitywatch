@@ -1793,6 +1793,10 @@ jobs:
           pattern: ${{ matrix.artifacts }}
           path: dist
 
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
       - name: Install a virtual display
         if: runner.os == 'Linux'
         run: |
