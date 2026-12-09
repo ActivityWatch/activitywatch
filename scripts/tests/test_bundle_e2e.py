@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import os
 import plistlib
 import stat
@@ -270,11 +271,42 @@ def test_output_tail_returns_last_lines(tmp_path):
     assert e2e.output_tail(tmp_path / "missing.log") == []
 
 
-def test_files_under_names_written_files(tmp_path):
-    d = tmp_path / "activitywatch" / "aw-qt"
-    d.mkdir(parents=True)
-    (d / "aw-qt.toml").write_text("")
-    assert e2e.files_under([tmp_path / "activitywatch"]) == [str(d / "aw-qt.toml")]
+def test_untouched_standard_install_has_no_changes(tmp_path):
+    # The AFK driver config lands under the standard dirs before the snapshot.
+    e2e.write_afk_config(tmp_path, 20)
+    e2e.seed_standard_install(tmp_path, platform="linux")
+    before = e2e.snapshot_standard_dirs(tmp_path)
+    (tmp_path / ".local" / "share" / "activitywatch-research").mkdir()
+    assert e2e.snapshot_changes(before, e2e.snapshot_standard_dirs(tmp_path)) == []
+
+
+def test_standard_install_writes_are_reported(tmp_path):
+    e2e.seed_standard_install(tmp_path, platform="darwin")
+    server = tmp_path / "Library" / "Application Support" / "activitywatch" / "aw-server"
+    before = e2e.snapshot_standard_dirs(tmp_path)
+    db = server / "peewee-sqlite.v2.db"
+    db.write_bytes(db.read_bytes() + b"x")
+    (server / "new.db").write_bytes(b"")
+    (tmp_path / ".cache" / "activitywatch").mkdir(parents=True)
+    prefix = "Library/Application Support/activitywatch/aw-server"
+    assert e2e.snapshot_changes(before, e2e.snapshot_standard_dirs(tmp_path)) == [
+        "created .cache/activitywatch",
+        f"created {prefix}/new.db",
+        f"modified {prefix}/peewee-sqlite.v2.db",
+    ]
+
+
+def test_research_checks_report_an_imported_standard_bucket(tmp_path, monkeypatch):
+    responses = {
+        "base/info": {"profile": "research"},
+        "base/buckets/": {e2e.SENTINEL_BUCKET: {}},
+    }
+    monkeypatch.setattr(e2e, "get_json", lambda url: responses[url])
+    monkeypatch.setattr(e2e.urllib.request, "urlopen", lambda url, timeout: io.BytesIO(b"{}"))
+    (tmp_path / "home" / "activitywatch-research").mkdir(parents=True)
+    result = e2e.research_checks("base", tmp_path, tmp_path / "home", {})
+    imported = "research server imported the standard install's history"
+    assert (imported in result["failures"]) == (os.name != "nt")
 
 
 def test_failed_run_reports_entry_point_output(tmp_path, monkeypatch):

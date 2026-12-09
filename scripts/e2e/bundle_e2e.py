@@ -12,6 +12,8 @@ aw-tauri, never the server directly), and asserts for a while that:
 - no crash/restart lines appear in the logs;
 - a SIGTERM to the entry point leaves no child process behind (POSIX; for an
   AppImage, the signal goes to the app the AppImage runtime started);
+- research builds neither import nor change an existing standard install
+  (Linux and macOS);
 - research builds run the research profile, sanitise exports, refuse the
   per-bucket CSV export, keep their files under activitywatch-research and
   ship the research-study category preset.
@@ -29,6 +31,7 @@ Stdlib only, so it runs on any runner without installing the app's deps.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import plistlib
@@ -36,6 +39,7 @@ import re
 import shutil
 import signal
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -319,6 +323,65 @@ def dirs_named(root: Path, name: str) -> List[Path]:
     return sorted(p for p in root.rglob(name) if p.is_dir())
 
 
+# A research participant may already run ActivityWatch. The research build must
+# not import that history (it would end up in the study export) or touch it.
+SENTINEL_BUCKET = "aw-e2e-standard-sentinel"
+
+
+def seed_standard_install(home: Path, platform: str = sys.platform) -> None:
+    """Put a Python aw-server database with one event where a standard install has it.
+
+    This is the file aw-server-rust's legacy import reads.
+    """
+    if platform == "darwin":
+        data = home / "Library" / "Application Support"
+    else:
+        data = home / ".local" / "share"
+    server = data / "activitywatch" / "aw-server"
+    server.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(str(server / "peewee-sqlite.v2.db"))
+    try:
+        with db:
+            db.execute(
+                "CREATE TABLE bucketmodel (key INTEGER PRIMARY KEY, id TEXT, created TEXT,"
+                " name TEXT, type TEXT, client TEXT, hostname TEXT)"
+            )
+            db.execute(
+                "CREATE TABLE eventmodel (id INTEGER PRIMARY KEY, bucket_id INTEGER,"
+                " timestamp TEXT, duration REAL, datastr TEXT)"
+            )
+            db.execute(
+                "INSERT INTO bucketmodel VALUES (1, ?, '2026-01-01T00:00:00+00:00', NULL,"
+                " 'currentwindow', 'aw-e2e', 'aw-e2e-host')",
+                (SENTINEL_BUCKET,),
+            )
+            db.execute(
+                "INSERT INTO eventmodel VALUES (1, 1, '2026-01-01T00:00:00+00:00', 5.0, ?)",
+                (json.dumps({"app": "aw-e2e", "title": "private history"}),),
+            )
+    finally:
+        db.close()
+
+
+def snapshot_standard_dirs(home: Path) -> Dict[str, str]:
+    """Every dir and file under the standard install's dirs, with file hashes."""
+    snapshot: Dict[str, str] = {}
+    for top in dirs_named(home, "activitywatch"):
+        for path in [top, *top.rglob("*")]:
+            digest = "dir" if path.is_dir() else hashlib.sha256(path.read_bytes()).hexdigest()
+            snapshot[path.relative_to(home).as_posix()] = digest
+    return snapshot
+
+
+def snapshot_changes(before: Dict[str, str], after: Dict[str, str]) -> List[str]:
+    changes = []
+    for path in sorted(set(before) | set(after)):
+        if before.get(path) != after.get(path):
+            verb = "created" if path not in before else "removed" if path not in after else "modified"
+            changes.append(f"{verb} {path}")
+    return changes
+
+
 def _file_contains(path: Path, needle: bytes, chunk: int = 1 << 20) -> bool:
     tail = b""
     with open(path, "rb") as f:
@@ -352,18 +415,6 @@ def http_status(url: str, timeout: float = 10.0) -> Tuple[int, str]:
 def serves_export(status: int, content_type: str) -> bool:
     """A 2xx that is not the web UI's HTML fallback page is a served export."""
     return 200 <= status < 300 and not content_type.lower().startswith("text/html")
-
-
-def files_under(dirs: Sequence[Path], limit: int = 20) -> List[str]:
-    """Up to `limit` files under `dirs`, so a report names what was written where."""
-    found: List[str] = []
-    for d in dirs:
-        for f in sorted(d.rglob("*")):
-            if f.is_file():
-                found.append(str(f))
-                if len(found) >= limit:
-                    return found
-    return found
 
 
 def output_tail(path: Path, lines: int = 40) -> List[str]:
@@ -401,15 +452,12 @@ def research_checks(base: str, root: Path, home: Path, buckets: Dict[str, List[s
                 f"per-bucket CSV export of {bucket} returned {status} ({content_type or 'no content type'}), expected refusal"
             )
 
-    # Data, config and logs live under activitywatch-research, never under the
-    # standard install's directories. Windows ignores the redirected env vars.
+    # Data, config and logs live under activitywatch-research. The standard
+    # install's dirs are compared after shutdown, in run(). Windows ignores the
+    # redirected env vars.
     if os.name != "nt":
-        standard_dirs = dirs_named(home, "activitywatch")
-        standard = [str(p) for p in standard_dirs]
-        details["standard_dirs_written"] = standard
-        details["standard_dir_files"] = files_under(standard_dirs)
-        if standard:
-            failures.append(f"research run wrote under the standard dirs: {', '.join(standard)}")
+        if SENTINEL_BUCKET in get_json(f"{base}/buckets/"):
+            failures.append("research server imported the standard install's history")
         if not dirs_named(home, "activitywatch-research"):
             failures.append("no activitywatch-research data/config/log dir was created")
 
@@ -788,8 +836,15 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
     entry = find_entrypoint(root, app)
     home = workdir / "home"
     env = isolated_env(home)
+    # Windows' known folders ignore the redirected env, so there is no isolated
+    # standard install to seed there. Snapshot after write_afk_config, which
+    # also writes under the standard dirs.
+    standard_before: Optional[Dict[str, str]] = None
     if args.drive_afk:
         write_afk_config(home, args.drive_afk)
+    if edition == "research" and os.name != "nt":
+        seed_standard_install(home)
+        standard_before = snapshot_standard_dirs(home)
     entry_log = workdir / "entrypoint-output.log"
     report["entrypoint"] = str(entry)
 
@@ -855,6 +910,13 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
                 failures.append(f"no bucket with prefix {', '.join(missing)} after {args.duration:.0f}s")
     finally:
         report["shutdown"] = shutdown(proc, args.shutdown_timeout, appimage=entry.name.endswith(".AppImage"))
+
+    # Compared after shutdown so that writes on exit count too.
+    if standard_before is not None:
+        changes = snapshot_changes(standard_before, snapshot_standard_dirs(home))
+        report["standard_install_changes"] = changes
+        if changes:
+            failures.append(f"research run changed the standard install: {', '.join(changes[:10])}")
 
     shut = report["shutdown"]
     if isinstance(shut, dict):
