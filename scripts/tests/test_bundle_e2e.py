@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import plistlib
 import stat
 import sys
 import zipfile
@@ -206,3 +207,87 @@ def test_dirs_named_matches_exact_names_only(tmp_path):
     assert e2e.dirs_named(tmp_path, "activitywatch") == []
     (tmp_path / ".cache" / "activitywatch").mkdir(parents=True)
     assert e2e.dirs_named(tmp_path, "activitywatch") == [tmp_path / ".cache" / "activitywatch"]
+
+
+def _make_app(root: Path, bundle: str, exe: str) -> Path:
+    contents = root / bundle / "Contents"
+    (contents / "MacOS").mkdir(parents=True)
+    (contents / "Resources").mkdir()
+    with open(contents / "Info.plist", "wb") as f:
+        plistlib.dump({"CFBundleExecutable": exe}, f)
+    path = contents / "MacOS" / exe
+    path.write_text("#!/bin/sh\n")
+    path.chmod(0o755)
+    return path
+
+
+def test_app_bundle_is_launched_through_its_bundle_executable(tmp_path):
+    # A flat aw-tauri next to the .app is shallower, but the .app is what a
+    # user launches, and only it resolves modules from Contents/Resources.
+    flat = tmp_path / "aw-tauri"
+    flat.write_text("#!/bin/sh\n")
+    flat.chmod(0o755)
+    exe = _make_app(tmp_path, "ActivityWatch.app", "aw-tauri")
+    assert e2e.find_entrypoint(tmp_path, "tauri") == exe
+
+
+def test_app_bundle_without_info_plist_falls_back_to_name_search(tmp_path):
+    exe = tmp_path / "ActivityWatch.app" / "Contents" / "MacOS" / "aw-qt"
+    exe.parent.mkdir(parents=True)
+    exe.write_text("#!/bin/sh\n")
+    exe.chmod(0o755)
+    if os.name != "nt":
+        assert e2e.find_entrypoint(tmp_path, "qt") == exe
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="hdiutil exists on macOS")
+def test_dmg_outside_macos_is_a_setup_error(tmp_path):
+    f = tmp_path / "activitywatch-v0.14.3-macos-arm64.dmg"
+    f.write_bytes(b"")
+    with pytest.raises(e2e.SetupError, match="macOS"):
+        e2e.unpack(f, tmp_path / "out")
+
+
+@pytest.mark.parametrize(
+    "status,content_type,served",
+    [
+        (200, "text/csv; charset=utf-8", True),
+        (200, "", True),
+        (200, "text/html; charset=utf-8", False),  # web UI fallback page, not an export
+        (403, "text/plain", False),
+        (404, "application/json", False),
+    ],
+)
+def test_serves_export(status, content_type, served):
+    assert e2e.serves_export(status, content_type) is served
+
+
+def test_output_tail_returns_last_lines(tmp_path):
+    log = tmp_path / "out.log"
+    log.write_text("".join(f"line {i}\n" for i in range(100)))
+    assert e2e.output_tail(log, lines=2) == ["line 98", "line 99"]
+    assert e2e.output_tail(tmp_path / "missing.log") == []
+
+
+def test_files_under_names_written_files(tmp_path):
+    d = tmp_path / "activitywatch" / "aw-qt"
+    d.mkdir(parents=True)
+    (d / "aw-qt.toml").write_text("")
+    assert e2e.files_under([tmp_path / "activitywatch"]) == [str(d / "aw-qt.toml")]
+
+
+def test_failed_run_reports_entry_point_output(tmp_path, monkeypatch):
+    entry = tmp_path / "bundle" / "activitywatch" / "aw-qt"
+    entry.parent.mkdir(parents=True)
+    entry.write_text("#!/bin/sh\necho 'aw-qt: error while loading shared libraries: libfoo.so.0'\nexit 127\n")
+    entry.chmod(0o755)
+    if os.name == "nt":
+        pytest.skip("shell-script entry point")
+    monkeypatch.setattr(e2e, "port_in_use", lambda port: False)
+    args = e2e.parse_args(
+        [str(tmp_path / "bundle"), "--app", "qt", "--port", "5999", "--startup-timeout", "3",
+         "--workdir", str(tmp_path / "work"), "--shutdown-timeout", "2"]
+    )
+    report = e2e.run(args)
+    assert report["passed"] is False
+    assert any("libfoo.so.0" in line for line in report["entrypoint_output_tail"])
