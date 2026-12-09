@@ -176,6 +176,13 @@ PROFILE_PATCHES_QT: List[Patch] = [
         f'                }} else {{\n                    "{RESEARCH_PROFILE}".to_string()\n                }}\n',
         "aw-server-rust with no --profile and no AW_PROFILE runs the build profile",
     ),
+    Patch(
+        "aw-server-rust/aw-server/src/main.rs",
+        '    let auto_legacy_import = opts.dbpath.is_none() && profile == "default";\n',
+        '    // The research build imports only its own Python database.\n'
+        f'    let auto_legacy_import = opts.dbpath.is_none() && profile == "{RESEARCH_PROFILE}";\n',
+        "enable first-start legacy import for research, matching its redirected Python DB root",
+    ),
     # aw-server-rust imports the Python aw-server database once, on first
     # start, from a path hardcoded to the standard ``activitywatch`` root. In
     # the research build that would pull a participant's standard-install
