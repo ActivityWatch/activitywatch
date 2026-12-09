@@ -462,7 +462,13 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
                 f"entry point stopped its children but did not exit within {args.shutdown_timeout:.0f}s of SIGTERM"
             )
 
-    log_hits = scan_logs([entry_log, home, *[Path(p) for p in args.log_dir]])
+    log_dirs = [entry_log, home, *[Path(p) for p in args.log_dir]]
+    if os.name == "nt" and os.environ.get("LOCALAPPDATA"):
+        # Windows resolves user dirs through the known-folder API, not the
+        # redirected env vars, so the logs land in the runner's real profile.
+        log_dirs += sorted(Path(os.environ["LOCALAPPDATA"]).glob("activitywatch*"))
+    report["log_dirs_scanned"] = [str(p) for p in log_dirs]
+    log_hits = scan_logs(log_dirs)
     report["log_hits"] = log_hits
     if log_hits:
         failures.append(f"crash/missing-module lines in {len(log_hits)} log file(s)")
