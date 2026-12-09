@@ -1,4 +1,5 @@
 #!/bin/bash
+# Exit non-zero whenever notarization or stapling fails, so CI goes red (#1575 item 3).
 
 applemail=$APPLE_EMAIL # Email address used for Apple ID
 password=$APPLE_PASSWORD # See apps-specific password https://support.apple.com/en-us/HT204397
@@ -84,8 +85,8 @@ else
 fi
 
 if [ $notarization_method = "exit" ]; then
-    echo "- Found no tools, exiting"
-    $notarization_method
+    echo "- Found no tools, exiting" >&2
+    exit 1
 fi
 
 if test -d "$app"; then
@@ -93,16 +94,16 @@ if test -d "$app"; then
     zip=$app.zip
     # Turn the app into a zip file that notarization will accept
     ditto -c -k --keepParent "$app" "$zip"
-    $notarization_method "$zip"
-    run_stapler "$app"
+    $notarization_method "$zip" || { echo "Notarization failed for $zip" >&2; exit 1; }
+    run_stapler "$app" || { echo "Stapling failed for $app" >&2; exit 1; }
 else
     echo "Skipping: $app (expected .app bundle directory)"
 fi
 
 if test -f "$dmg"; then
     echo "Notarizing: $dmg"
-    $notarization_method "$dmg"
-    run_stapler "$dmg"
+    $notarization_method "$dmg" || { echo "Notarization failed for $dmg" >&2; exit 1; }
+    run_stapler "$dmg" || { echo "Stapling failed for $dmg" >&2; exit 1; }
 else
     echo "Skipping: $dmg"
 fi
