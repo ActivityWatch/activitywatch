@@ -1762,8 +1762,8 @@ jobs:
     # actually runs (scripts/e2e/bundle_e2e.py). Nothing else here executes a
     # bundle: v0.14.0b5-research shipped Linux/Windows zips without aw-server
     # and aw-qt crash-looped on a participant's machine. `release` needs this.
-    name: Bundle E2E Tier 0 (${{ matrix.os }}, ${{ matrix.app }})${{ needs.nightly-submodules.outputs.latest == 'true' && ' [latest submodules]' || '' }}
-    needs: [nightly-submodules, build-qt, build-tauri]
+    name: Bundle E2E Tier 0 (${{ matrix.leg || matrix.os }}, ${{ matrix.app }})${{ needs.nightly-submodules.outputs.latest == 'true' && ' [latest submodules]' || '' }}
+    needs: [nightly-submodules, build-qt, build-qt-manylinux-2-28, build-tauri]
     if: >-
       !cancelled()
       && (needs.build-qt.result == 'success' || needs.build-tauri.result == 'success')
@@ -1775,15 +1775,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # `artifacts` matches the standard and (when built) research upload
-          # of the same build leg; every zip found is booted in turn.
-          - {os: ubuntu-22.04, app: qt, artifacts: "builds-ubuntu-22.04-py*"}
-          - {os: windows-latest, app: qt, artifacts: "builds-windows-latest-py*"}
-          - {os: macos-latest, app: qt, artifacts: "builds-macos-latest-py*"}
-          - {os: ubuntu-24.04, app: tauri, artifacts: "builds-tauri-ubuntu-24.04-py*"}
-          - {os: windows-latest, app: tauri, artifacts: "builds-tauri-windows-latest-py*"}
-          - {os: macos-latest, app: tauri, artifacts: "builds-tauri-macos-latest-py*"}
+        # `artifacts` matches the standard and (when built) research upload
+        # of the same build leg; every bundle found is booted in turn. The
+        # Intel macOS, Linux ARM Tauri and manylinux legs are built only on the
+        # full matrix (not on PRs without `ci:full`), so they are booted only
+        # then. manylinux is `optional`: the nightly builds it only when a
+        # submodule moved, so off a tag a missing artifact is not a failure.
+        # windows-11-arm Tauri is experimental and not gated.
+        include: ${{ fromJSON((github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')) && '[{"os":"ubuntu-22.04","app":"qt","artifacts":"builds-ubuntu-22.04-py*"},{"os":"windows-latest","app":"qt","artifacts":"builds-windows-latest-py*"},{"os":"macos-latest","app":"qt","artifacts":"builds-macos-latest-py*"},{"os":"ubuntu-24.04","app":"tauri","artifacts":"builds-tauri-ubuntu-24.04-py*"},{"os":"windows-latest","app":"tauri","artifacts":"builds-tauri-windows-latest-py*"},{"os":"macos-latest","app":"tauri","artifacts":"builds-tauri-macos-latest-py*"}]' || '[{"os":"ubuntu-22.04","app":"qt","artifacts":"builds-ubuntu-22.04-py*"},{"os":"windows-latest","app":"qt","artifacts":"builds-windows-latest-py*"},{"os":"macos-latest","app":"qt","artifacts":"builds-macos-latest-py*"},{"os":"ubuntu-24.04","app":"tauri","artifacts":"builds-tauri-ubuntu-24.04-py*"},{"os":"windows-latest","app":"tauri","artifacts":"builds-tauri-windows-latest-py*"},{"os":"macos-latest","app":"tauri","artifacts":"builds-tauri-macos-latest-py*"},{"os":"macos-15-intel","app":"qt","artifacts":"builds-macos-15-intel-py*"},{"os":"ubuntu-22.04","app":"qt","artifacts":"builds-manylinux_2_28-qt-py*","optional":true,"leg":"manylinux_2_28"},{"os":"ubuntu-24.04-arm","app":"tauri","artifacts":"builds-tauri-ubuntu-24.04-arm-py*"},{"os":"macos-15-intel","app":"tauri","artifacts":"builds-tauri-macos-15-intel-py*"}]') }}
     steps:
       - uses: actions/checkout@v7
 
@@ -1811,6 +1810,7 @@ jobs:
       - name: Boot each bundle
         env:
           APP: ${{ matrix.app }}
+          OPTIONAL: ${{ matrix.optional || false }}
         run: |
           set -euo pipefail
           # The user-facing archive per platform: the zip, except Tauri on
@@ -1819,7 +1819,7 @@ jobs:
           # are a flat layout no user launches, and aw-tauri only finds its
           # modules under the .app's Contents/Resources).
           if [[ "$APP" == tauri && "$RUNNER_OS" == Linux ]]; then
-            pattern='activitywatch-tauri*-linux-x86_64.AppImage'
+            pattern='activitywatch-tauri*-linux-*.AppImage'
           elif [[ "$RUNNER_OS" == macOS && "$APP" == tauri ]]; then
             pattern='activitywatch-tauri*.dmg'
           elif [[ "$RUNNER_OS" == macOS ]]; then
@@ -1832,8 +1832,14 @@ jobs:
           # macOS ships bash 3.2: no mapfile, and empty arrays trip `set -u`.
           find dist -path '*/updater/*' -prune -o -type f -name "$pattern" -print | sort > e2e-artifacts.txt
           if [[ "$APP" == qt ]]; then
-            grep -v -e tauri -e manylinux e2e-artifacts.txt > e2e-qt.txt || true
+            # Each row downloads only its own build leg, so manylinux zips
+            # appear only in the manylinux row.
+            grep -v -e tauri e2e-artifacts.txt > e2e-qt.txt || true
             mv e2e-qt.txt e2e-artifacts.txt
+          fi
+          if [[ ! -s e2e-artifacts.txt && "$OPTIONAL" == true && "$GITHUB_REF" != refs/tags/* ]]; then
+            echo "::notice::no $APP artifact matching $pattern under dist/; this leg was not built on this run"
+            exit 0
           fi
           if [[ ! -s e2e-artifacts.txt ]]; then
             echo "::error::no $APP artifact matching $pattern under dist/"
@@ -1872,7 +1878,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: e2e-tier0-${{ matrix.os }}-${{ matrix.app }}
+          name: e2e-tier0-${{ matrix.leg || matrix.os }}-${{ matrix.app }}
           path: |
             e2e/*.json
             e2e/*/entrypoint-output.log
