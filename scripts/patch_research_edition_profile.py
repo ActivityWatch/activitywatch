@@ -176,6 +176,35 @@ PROFILE_PATCHES_QT: List[Patch] = [
         f'                }} else {{\n                    "{RESEARCH_PROFILE}".to_string()\n                }}\n',
         "aw-server-rust with no --profile and no AW_PROFILE runs the build profile",
     ),
+    # aw-server-rust imports the Python aw-server database once, on first
+    # start, from a path hardcoded to the standard ``activitywatch`` root. In
+    # the research build that would pull a participant's standard-install
+    # history (raw titles/URLs) into the research database, and would miss the
+    # research Python database (``activitywatch-research``, where aw-qt ran the
+    # Python server before it switched to aw-server-rust). Point it at the
+    # research root, matching aw-core's ``user_data_dir("activitywatch-<profile>")``.
+    Patch(
+        "aw-server-rust/aw-datastore/src/legacy_import.rs",
+        "        let root = dirs::data_local_dir()\n"
+        '            .expect("Unable to read user data dir")\n'
+        '            .join("activitywatch")\n'
+        '            .join("activitywatch");\n',
+        "        let root = dirs::data_local_dir()\n"
+        '            .expect("Unable to read user data dir")\n'
+        f'            .join("activitywatch-{RESEARCH_PROFILE}")\n'
+        f'            .join("activitywatch-{RESEARCH_PROFILE}");\n',
+        "aw-server-rust legacy import (Windows) reads the research Python DB, not the standard one",
+    ),
+    Patch(
+        "aw-server-rust/aw-datastore/src/legacy_import.rs",
+        "        let root = dirs::data_dir()\n"
+        '            .expect("Unable to read user data dir")\n'
+        '            .join("activitywatch");\n',
+        "        let root = dirs::data_dir()\n"
+        '            .expect("Unable to read user data dir")\n'
+        f'            .join("activitywatch-{RESEARCH_PROFILE}");\n',
+        "aw-server-rust legacy import (macOS/Linux) reads the research Python DB, not the standard one",
+    ),
 ]
 
 PROFILE_PATCHES_TAURI: List[Patch] = [
