@@ -476,7 +476,7 @@ jobs:
         run: python3 -m pytest scripts/tests/test_emit_research_category_preset.py -q
 
       - name: Test updater channel isolation and release versions
-        run: python3 -m pytest scripts/tests/test_generate_latest_json.py scripts/tests/test_configure_tauri_release.py scripts/tests/test_tauri_bundle_version.py -q
+        run: python3 -m pytest scripts/tests/test_generate_latest_json.py scripts/tests/test_configure_tauri_release.py scripts/tests/test_tauri_bundle_version.py scripts/tests/test_release_assets.py -q
 
       - name: Test host-ABI gate
         run: python3 -m pytest scripts/tests/test_host_abi_gate.py -q
@@ -2024,6 +2024,12 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: dist
+
+      # The step above also downloads the e2e-tier0 reports. They are named after
+      # the bundle they tested (activitywatch-*.dmg.json), so the release glob
+      # below would publish them as release downloads.
+      - name: Drop e2e test reports
+        run: rm -rf dist/e2e-*
 
       - name: Display structure of downloaded files
         run: ls -R
