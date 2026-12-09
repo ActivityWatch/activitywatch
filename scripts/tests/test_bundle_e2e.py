@@ -291,3 +291,51 @@ def test_failed_run_reports_entry_point_output(tmp_path, monkeypatch):
     report = e2e.run(args)
     assert report["passed"] is False
     assert any("libfoo.so.0" in line for line in report["entrypoint_output_tail"])
+
+
+def _tar_with(tmp_path, name, **attrs):
+    import io
+    import tarfile
+
+    archive = tmp_path / "a.tar.gz"
+    with tarfile.open(archive, "w:gz") as tf:
+        info = tarfile.TarInfo(name)
+        for k, v in attrs.items():
+            setattr(info, k, v)
+        data = b"x" if info.isfile() else b""
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+    return archive
+
+
+@pytest.mark.parametrize(
+    "name,attrs",
+    [
+        ("../escape.txt", {}),
+        ("link", {"type": __import__("tarfile").SYMTYPE, "linkname": "../../etc/passwd"}),
+    ],
+)
+def test_tar_members_outside_the_destination_are_refused(tmp_path, name, attrs):
+    archive = _tar_with(tmp_path, name, **attrs)
+    with pytest.raises(e2e.SetupError):
+        e2e.unpack(archive, tmp_path / "out")
+    assert not (tmp_path / "escape.txt").exists()
+
+
+def test_tar_members_inside_the_destination_extract(tmp_path):
+    archive = _tar_with(tmp_path, "activitywatch/aw-qt")
+    root = e2e.unpack(archive, tmp_path / "out")
+    assert (root / "activitywatch" / "aw-qt").read_bytes() == b"x"
+
+
+def test_tar_fallback_without_data_filter_also_refuses_escapes(tmp_path, monkeypatch):
+    import tarfile
+
+    monkeypatch.delattr(tarfile, "data_filter", raising=False)
+    archive = _tar_with(tmp_path, "../escape.txt")
+    with pytest.raises(e2e.SetupError):
+        e2e.unpack(archive, tmp_path / "out")
+    good = tmp_path / "good"
+    good.mkdir()
+    root = e2e.unpack(_tar_with(good, "activitywatch/aw-qt"), tmp_path / "out2")
+    assert (root / "activitywatch" / "aw-qt").exists()

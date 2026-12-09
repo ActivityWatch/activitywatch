@@ -109,6 +109,26 @@ def _extract_zip(archive: Path, dest: Path) -> None:
                 os.chmod(dest / info.filename, stat.S_IMODE(mode))
 
 
+def _extract_tar(tf: tarfile.TarFile, dest: Path) -> None:
+    """Extract without letting a member land outside `dest`."""
+    if hasattr(tarfile, "data_filter"):  # 3.12, and 3.8.17+/3.9.17+ backports
+        try:
+            tf.extractall(dest, filter="data")
+        except tarfile.FilterError as e:
+            raise SetupError(f"unsafe member in archive: {e}") from e
+        return
+    root = dest.resolve()
+    for member in tf.getmembers():
+        target = (root / member.name).resolve()
+        link_ok = True
+        if member.issym() or member.islnk():
+            base = root if member.islnk() else target.parent  # hard links are archive-relative
+            link_ok = (base / member.linkname).resolve().is_relative_to(root)
+        if not target.is_relative_to(root) or not link_ok or member.isdev():
+            raise SetupError(f"unsafe path in archive: {member.name}")
+    tf.extractall(dest)  # every member validated above
+
+
 def _extract_dmg(image: Path, dest: Path) -> None:
     """Copy the .app bundles out of a disk image, as a user dragging to Applications would."""
     if sys.platform != "darwin":
@@ -141,7 +161,7 @@ def unpack(artifact: Path, dest: Path) -> Path:
         return dest
     if name.endswith((".tar.gz", ".tgz")):
         with tarfile.open(artifact) as tf:
-            tf.extractall(dest)  # our own release artifact, not untrusted input
+            _extract_tar(tf, dest)
         return dest
     if name.endswith(".dmg"):
         _extract_dmg(artifact, dest)
@@ -389,15 +409,16 @@ def launch(entry: Path, app: str, env: Dict[str, str], log_path: Path, gui: bool
         args.append("--verbose")
         if not gui:
             args.append("--no-gui")
-    out = open(log_path, "wb")
     kwargs = {}
     if os.name == "nt":
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
-    return subprocess.Popen(
-        args, cwd=str(entry.parent), env=env, stdout=out, stderr=subprocess.STDOUT, **kwargs
-    )
+    # The child keeps its own copy of the descriptor; ours can close at once.
+    with open(log_path, "wb") as out:
+        return subprocess.Popen(
+            args, cwd=str(entry.parent), env=env, stdout=out, stderr=subprocess.STDOUT, **kwargs
+        )
 
 
 def shutdown(proc: subprocess.Popen, timeout: float) -> Dict[str, object]:
@@ -433,7 +454,7 @@ def shutdown(proc: subprocess.Popen, timeout: float) -> Dict[str, object]:
     try:
         os.killpg(pgid, signal.SIGKILL)
     except ProcessLookupError:
-        pass
+        pass  # the whole group already exited: nothing left to kill
     proc.wait(timeout=10)
     return result
 
