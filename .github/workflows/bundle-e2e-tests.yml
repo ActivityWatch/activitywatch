@@ -24,6 +24,6 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: '3.9'
+          python-version: '3.12'  # match the release E2E job; 3.9 resolves to 3.9.13 (no tarfile filters) on macOS/Windows
       - run: pip install pytest
       - run: python3 -m pytest scripts/tests/test_bundle_e2e.py -q
