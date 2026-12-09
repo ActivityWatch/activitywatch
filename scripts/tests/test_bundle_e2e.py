@@ -3,6 +3,7 @@ import os
 import plistlib
 import stat
 import sys
+import time
 import zipfile
 from pathlib import Path
 
@@ -339,3 +340,38 @@ def test_tar_fallback_without_data_filter_also_refuses_escapes(tmp_path, monkeyp
     good.mkdir()
     root = e2e.unpack(_tar_with(good, "activitywatch/aw-qt"), tmp_path / "out2")
     assert (root / "activitywatch" / "aw-qt").exists()
+
+
+def test_parse_ps_names_keeps_full_command_lines():
+    out = "  101 /tmp/x/aw-tauri --flag\n  102 aw-watcher-afk\n junk\n"
+    assert e2e.parse_ps_names(out) == {101: "/tmp/x/aw-tauri --flag", 102: "aw-watcher-afk"}
+
+
+def _runtime_like_entry(tmp_path):
+    # Stands in for the AppImage runtime under APPIMAGE_EXTRACT_AND_RUN: it forks
+    # the app, waits for it, and dies on SIGTERM without passing it on.
+    entry = tmp_path / "app.AppImage"
+    entry.write_text("#!/bin/sh\nsleep 60 &\nwait\n")
+    entry.chmod(0o755)
+    proc = e2e.launch(entry, "tauri", dict(os.environ), tmp_path / "out.log", gui=True)
+    deadline = time.monotonic() + 10
+    while not e2e.children_of(proc.pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert e2e.children_of(proc.pid), "the stand-in runtime never started its app"
+    return proc
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+def test_sigterm_to_appimage_runtime_orphans_the_app(tmp_path):
+    proc = _runtime_like_entry(tmp_path)
+    result = e2e.shutdown(proc, timeout=3)
+    assert result["entry_exited"] and len(result["surviving_children"]) == 1
+    assert "sleep" in next(iter(result["surviving_commands"].values()))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+def test_appimage_shutdown_signals_the_app_not_the_runtime(tmp_path):
+    proc = _runtime_like_entry(tmp_path)
+    result = e2e.shutdown(proc, timeout=5, appimage=True)
+    assert "sleep" in next(iter(result["signalled"].values()))
+    assert result["entry_exited"] and result["surviving_children"] == []
