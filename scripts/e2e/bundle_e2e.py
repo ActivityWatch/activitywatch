@@ -491,7 +491,10 @@ def drive_windows_x11(titles: Sequence[str], dwell: float, rounds: int = 2) -> L
             raise SetupError(f"windows never mapped: {sorted(set(titles) - set(wids))}")
         for _ in range(rounds):
             for t in titles:
-                subprocess.run(["xdotool", "windowactivate", "--sync", wids[t]], check=True, timeout=10)
+                try:
+                    subprocess.run(["xdotool", "windowactivate", "--sync", wids[t]], check=True, timeout=10)
+                except subprocess.TimeoutExpired as e:
+                    raise SetupError(f"window manager did not activate {t!r} within 10s") from e
                 log.append({"title": t, "at": time.time()})
                 time.sleep(dwell)
         log.append({"title": None, "at": time.time()})  # end marker
