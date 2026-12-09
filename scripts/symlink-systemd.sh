@@ -22,6 +22,10 @@ for module in "aw-server" "aw-watcher-afk"; do
         echo "error: refusing to replace $destination (not a symlink)" >&2
         exit 1
     fi
+    if [ -L "$destination" ] && [ -e "$destination" ] && [ ! "$destination" -ef "$unit" ]; then
+        echo "error: refusing to replace $destination (custom service symlink)" >&2
+        exit 1
+    fi
     ln -sfn "$unit" "$destination"
     echo "linked $destination"
 done

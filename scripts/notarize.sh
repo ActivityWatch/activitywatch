@@ -51,53 +51,19 @@ run_notarytool() {
     return $submission_exit
 }
 
-# XCode < 13 
-run_altool() {
-    dist=$1
-    # Setup the credentials for notarization
-    xcrun altool --store-password-in-keychain-item $keychain_profile -u $applemail -p $password
-    # Notarize and wait
-    echo "Notarization: starting for $dist"
-    upload=$(xcrun altool --notarize-app -t osx -f $dist --primary-bundle-id $bundleid -u $applemail --password "@keychain:$keychain_profile")
-    uuid = $(/usr/libexec/PlistBuddy -c "Print :notarization-upload:RequestUUID" $upload)
-    while true; do 
-        req=$(xcrun altool --notarization-info $uuid -u $applemail -p $password --output-format xml)
-        status=$(/usr/libexec/PlistBuddy -c "Print :notarization-info:Status" $req)
-        if [ $status != "in progress" ]; then 
-            break
-        else
-            echo "Notarization: in progress for $dist"
-        fi
-        sleep 10
-    done
-}
-
 # Staples the notarization certificate to the executable/bunldle
 run_stapler() {
     dist=$1
     xcrun stapler staple $dist
 }
 
-echo 'Detecting availability of notarization tools'
-notarization_method=exit
-# Detect if notarytool is available
-xcrun notarytool >/dev/null 2>&1
-if [ $? -eq 0 ]; then
-    echo "+ Found notarytool"
-    notarization_method=run_notarytool
-else
-    # Fallback to altool
-    xcrun -f altool >/dev/null 2>&1
-    if [ $? -eq 0 ]; then
-        echo "+ Found altool"
-        notarization_method=run_altool
-    fi
-fi
-
-if [ $notarization_method = "exit" ]; then
-    echo "- Found no tools, exiting" >&2
+# Apple stopped accepting altool notarization uploads in November 2023.
+# Do not fall back to its obsolete polling path when notarytool is unavailable.
+if ! xcrun notarytool >/dev/null 2>&1; then
+    echo "ERROR: notarytool is required for notarization (Xcode 13 or later)" >&2
     exit 1
 fi
+notarization_method=run_notarytool
 
 if test -d "$app"; then
     echo "Notarizing: $app"

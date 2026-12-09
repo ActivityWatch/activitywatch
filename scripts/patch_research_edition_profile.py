@@ -330,14 +330,6 @@ BUNDLE_PATCHES_QT: List[Patch] = [
         f"bundleid={BUNDLE_ID} # Match aw.spec\n",
         "notarization bundle id",
     ),
-    Patch(
-        "scripts/notarize.sh",
-        "app=dist/ActivityWatch.app\n"
-        "dmg=dist/ActivityWatch.dmg\n",
-        f"app=dist/{BUNDLE_DIR_STEM}.app\n"
-        f"dmg=dist/{BUNDLE_DIR_STEM}.dmg\n",
-        "notarization .app/.dmg paths",
-    ),
 ]
 
 BUNDLE_PATCHES_TAURI: List[Patch] = [
@@ -376,14 +368,6 @@ BUNDLE_PATCHES_TAURI: List[Patch] = [
         "bundleid=net.activitywatch.ActivityWatch # Match aw.spec\n",
         f"bundleid={BUNDLE_ID} # Match aw.spec\n",
         "notarization bundle id",
-    ),
-    Patch(
-        "scripts/notarize.sh",
-        "app=dist/ActivityWatch.app\n"
-        "dmg=dist/ActivityWatch.dmg\n",
-        f"app=dist/{BUNDLE_DIR_STEM}.app\n"
-        f"dmg=dist/{BUNDLE_DIR_STEM}.dmg\n",
-        "notarization .app/.dmg paths",
     ),
 ]
 

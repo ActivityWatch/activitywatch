@@ -235,9 +235,11 @@ def test_macos_bundle_dir_is_distinct_from_standard(tmp_path: Path, target: str)
     assert f"APP_BUNDLE ?= {stem}\n" in makefile
     assert "APP_BUNDLE ?= ActivityWatch\n" not in makefile
 
-    notarize = (root / "scripts/notarize.sh").read_text(encoding="utf-8")
-    assert f"app=dist/{expected_app}" in notarize
-    assert "app=dist/ActivityWatch.app" not in notarize
+    # Use the real notarization script: a fixture generated from patch.old
+    # cannot detect drift between those patterns and the actual source.
+    notarize = _patch_real_file(tmp_path, "scripts/notarize.sh", patcher.TARGETS[target])
+    assert 'app="dist/${APP_BUNDLE:-ActivityWatch}.app"' in notarize
+    assert 'dmg="dist/${APP_BUNDLE:-ActivityWatch}.dmg"' in notarize
 
 
 # --- Windows install identity -------------------------------------------------

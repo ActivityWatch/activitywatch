@@ -19,7 +19,7 @@ def _stub(path: Path, body: str) -> None:
 def _run(
     tmp_path, *, tools=True, submit_output="status: Accepted",
     dmg_output="status: Accepted", stapler_rc=0, with_app=True, with_dmg=True,
-    bundle="ActivityWatch", use_make=False,
+    bundle="ActivityWatch", use_make=False, legacy_only=False,
 ):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -28,6 +28,12 @@ def _run(
         bin_dir / "xcrun",
         f"""
 if [ "{int(tools)}" = 0 ]; then exit 1; fi
+if [ "{int(legacy_only)}" = 1 ]; then
+    case "$1" in
+      notarytool) exit 1 ;;
+      -f) exit 0 ;;
+    esac
+fi
 case "$1" in
   notarytool)
     case "$2" in
@@ -71,7 +77,7 @@ exit 0
         command = ["make", "-f", str(ROOT / "Makefile"), "dist/notarize", f"APP_BUNDLE={bundle}"]
     else:
         command = ["bash", str(SCRIPT)]
-    return subprocess.run(command, cwd=work, env=env, capture_output=True, text=True)
+    return subprocess.run(command, cwd=work, env=env, capture_output=True, text=True, timeout=3)
 
 
 def test_accepted_notarization_succeeds(tmp_path):
@@ -98,6 +104,13 @@ def test_stapler_failure_fails_build(tmp_path):
 
 def test_no_notarization_tool_fails_build(tmp_path):
     assert _run(tmp_path, tools=False).returncode != 0
+
+
+def test_obsolete_altool_is_not_used_as_a_fallback(tmp_path):
+    res = _run(tmp_path, legacy_only=True)
+    assert res.returncode != 0
+    assert "notarytool is required" in res.stderr
+    assert not (tmp_path / "submissions").exists()
 
 
 @pytest.mark.parametrize("missing", ["app", "dmg"])

@@ -87,6 +87,22 @@ def test_systemd_mask_is_preserved(tmp_path, empty_file):
     assert "masked" in res.stderr
 
 
+def test_custom_service_symlink_is_preserved(tmp_path):
+    repo = _fake_repo(tmp_path, ["aw-server", "aw-watcher-afk"])
+    home = tmp_path / "home"
+    units = home / ".config/systemd/user"
+    units.mkdir(parents=True)
+    target = tmp_path / "custom.service"
+    target.write_text("[Service]\nEnvironment=CUSTOM=1\n")
+    link = units / "aw-server.service"
+    link.symlink_to(target)
+    res = _run(repo, home, tmp_path)
+    assert link.readlink() == target
+    assert target.read_text() == "[Service]\nEnvironment=CUSTOM=1\n"
+    assert res.returncode != 0
+    assert "refusing" in res.stderr
+
+
 def test_existing_dangling_symlink_is_refreshed(tmp_path):
     repo = _fake_repo(tmp_path, ["aw-server", "aw-watcher-afk"])
     home = tmp_path / "home"

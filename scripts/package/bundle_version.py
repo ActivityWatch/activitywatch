@@ -23,7 +23,8 @@ def release_version(cwd=None) -> str:
     ).stdout.strip()
     if not out:
         raise RuntimeError("getversion.sh returned an empty version")
-    return out
+    # Match AW_VERSION and release artifact names: edition is not part of the version.
+    return out.removesuffix("-research")
 
 
 def cf_bundle_version(version: str) -> str:

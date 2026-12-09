@@ -58,6 +58,15 @@ def test_dev_version_is_based_on_latest_release_tag_not_research_tag(repo):
     assert release_version(cwd=repo).startswith("0.14.1.dev-")
 
 
+@pytest.mark.parametrize("ci_tag", [False, True])
+def test_research_release_tag_uses_base_version(repo, monkeypatch, ci_tag):
+    _git(repo, "tag", "v0.14.0b5-research")
+    if ci_tag:
+        monkeypatch.setenv("GITHUB_REF", "refs/tags/v0.14.0b5-research")
+        monkeypatch.setenv("GITHUB_REF_NAME", "v0.14.0b5-research")
+    assert release_version(cwd=repo) == "0.14.0b5"
+
+
 @pytest.mark.parametrize(
     "version,expected",
     [
