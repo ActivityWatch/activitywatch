@@ -1832,12 +1832,13 @@ jobs:
             find dist -type f | sort
             exit 1
           fi
-          # Tier 1 (tags and nightly): also drive window focus changes and
-          # check the window bucket recorded them. Linux Qt only for now.
+          # Tier 1 (tags and nightly): also drive window focus changes and an
+          # input/idle/input schedule, and check the window and afk buckets
+          # recorded them. Linux Qt only for now.
           tier1=()
           if [[ "$RUNNER_OS" == Linux && "$APP" == qt ]] \
               && [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_REF" == refs/tags/* ]]; then
-            tier1=(--drive-windows 10)
+            tier1=(--drive-windows 10 --drive-afk 20)
           fi
           status=0
           while IFS= read -r a; do

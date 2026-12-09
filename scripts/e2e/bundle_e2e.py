@@ -552,17 +552,130 @@ def window_activity(base: str, buckets: Dict[str, List[str]], dwell: float) -> D
     if not window_ids:
         return {"failures": ["no window bucket to check simulated activity against"]}
     driver_log = drive_windows_x11(ACTIVITY_TITLES, dwell)
-    # aw-watcher-window polls every second; give the last heartbeat time to land.
-    time.sleep(5)
-    since = datetime.fromtimestamp(float(driver_log[0]["at"]) - 5).astimezone().isoformat()  # type: ignore[arg-type]
-    query = urllib.parse.urlencode({"start": since, "limit": 1000})
-    events = get_json(f"{base}/buckets/{urllib.parse.quote(window_ids[0])}/events?{query}", timeout=10)
+    events, failures = poll_checked_events(base, window_ids[0], driver_log, check_window_events)
     titles = sorted({str((e.get("data") or {}).get("title")) for e in events})
     return {
         "driver_log": driver_log,
         "event_count": len(events),
         "titles_seen": titles,
-        "failures": check_window_events(events, driver_log),
+        "failures": failures,
+    }
+
+
+def poll_checked_events(base: str, bucket_id: str, driver_log, check, wait: float = 30):
+    """Read the bucket's events since the driver started until `check` passes.
+
+    aw-client pre-merges queued heartbeats and commits a state only once it has
+    lasted commit_interval (or changed), so the last phase lands seconds late.
+    Returns (events, failures) from the last read.
+    """
+    since = datetime.fromtimestamp(float(driver_log[0]["at"]) - 5).astimezone().isoformat()
+    query = urllib.parse.urlencode({"start": since, "limit": 1000})
+    url = f"{base}/buckets/{urllib.parse.quote(bucket_id)}/events?{query}"
+    deadline = time.monotonic() + wait
+    while True:
+        events = get_json(url, timeout=10)
+        failures = check(events, driver_log)
+        if not failures or time.monotonic() >= deadline:
+            return events, failures
+        time.sleep(2)
+
+
+def write_afk_config(home: Path, timeout: float, poll_time: float = 1) -> List[Path]:
+    """Shorten aw-watcher-afk's timeout (default 180s) in the isolated home.
+
+    Written for both editions' config roots before launch; the user-visible
+    defaults are not what this exercises, the detection logic is.
+    """
+    text = f"[aw-watcher-afk]\ntimeout = {timeout:g}\npoll_time = {poll_time:g}\n"
+    written = []
+    for root in ("activitywatch", "activitywatch-research"):
+        path = home / ".config" / root / "aw-watcher-afk" / "aw-watcher-afk.toml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        written.append(path)
+    return written
+
+
+def drive_afk_x11(timeout: float, active: float = 10, margin: float = 15) -> List[Dict[str, object]]:
+    """Move the pointer for `active`s, idle past `timeout`, then move again.
+
+    Returns the driver log: {"title": "not-afk"|"afk"|None, "at"} per phase,
+    in the same shape check_events() reads.
+    """
+    if not os.environ.get("DISPLAY") or not shutil.which("xdotool"):
+        raise SetupError("the AFK driver needs xdotool and an X11 DISPLAY")
+
+    def burst() -> None:
+        end = time.monotonic() + active
+        x = 100
+        while time.monotonic() < end:
+            x = 300 if x == 100 else 100
+            subprocess.run(["xdotool", "mousemove", str(x), str(x)], check=True, timeout=10)
+            time.sleep(0.5)
+
+    log: List[Dict[str, object]] = []
+    log.append({"title": "not-afk", "at": time.time()})
+    burst()
+    log.append({"title": "afk", "at": time.time()})
+    time.sleep(timeout + margin)
+    log.append({"title": "not-afk", "at": time.time()})
+    burst()
+    log.append({"title": None, "at": time.time()})
+    return log
+
+
+def check_afk_events(
+    events: Sequence[Dict[str, object]], driver_log: Sequence[Dict[str, object]], timeout: float, slack: float = 5.0
+) -> List[str]:
+    """Each driver phase must be covered by an afk-bucket event of that status.
+
+    The watcher only declares afk once `timeout` has passed, and then backdates
+    the afk event to the last input, so an idle phase is checked on its tail.
+    """
+    failures: List[str] = []
+    spans = []
+    for e in events:
+        try:
+            start = _iso_to_epoch(str(e["timestamp"]))
+            duration = float(e.get("duration", 0))  # type: ignore[arg-type]
+        except (KeyError, TypeError, ValueError):
+            failures.append(f"unparseable afk event: {e!r}")
+            continue
+        data = e.get("data") or {}
+        status = data.get("status") if isinstance(data, dict) else None
+        spans.append((start, start + max(duration, 0.0), status))
+    for step, nxt in zip(driver_log, driver_log[1:]):
+        status, lo, hi = step["title"], float(step["at"]), float(nxt["at"])  # type: ignore[arg-type]
+        if status is None:
+            continue
+        if status == "afk":
+            lo = lo + timeout + slack
+        if hi - lo < 1:
+            failures.append(f"{status!r} phase too short to check ({hi - lo:.1f}s)")
+            continue
+        mid_lo, mid_hi = lo + 1, hi - 1
+        if not any(t == status and s <= mid_hi and e >= mid_lo for s, e, t in spans):
+            failures.append(f"no {status!r} afk event during {lo:.0f}-{hi:.0f}")
+    return failures
+
+
+def afk_activity(base: str, buckets: Dict[str, List[str]], timeout: float) -> Dict[str, object]:
+    """Tier 1: drive input then idle, and check the afk bucket followed it."""
+    afk_ids = buckets.get("aw-watcher-afk_") or []
+    if not afk_ids:
+        return {"failures": ["no afk bucket to check simulated input against"]}
+    driver_log = drive_afk_x11(timeout)
+    events, failures = poll_checked_events(
+        base, afk_ids[0], driver_log, lambda ev, log: check_afk_events(ev, log, timeout)
+    )
+    return {
+        "driver_log": driver_log,
+        "events": [
+            {"timestamp": e.get("timestamp"), "duration": e.get("duration"), "status": (e.get("data") or {}).get("status")}
+            for e in events
+        ],
+        "failures": failures,
     }
 
 
@@ -663,6 +776,8 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
     entry = find_entrypoint(root, app)
     home = workdir / "home"
     env = isolated_env(home)
+    if args.drive_afk:
+        write_afk_config(home, args.drive_afk)
     entry_log = workdir / "entrypoint-output.log"
     report["entrypoint"] = str(entry)
 
@@ -711,6 +826,9 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
             if args.drive_windows and not down_polls and proc.poll() is None:
                 report["activity"] = window_activity(base, buckets, args.drive_windows)
                 failures.extend(report["activity"]["failures"])  # type: ignore[index]
+            if args.drive_afk and not down_polls and proc.poll() is None:
+                report["afk_activity"] = afk_activity(base, buckets, args.drive_afk)
+                failures.extend(report["afk_activity"]["failures"])  # type: ignore[index]
             if edition == "research" and not down_polls and proc.poll() is None:
                 try:
                     research = research_checks(base, root, home, buckets)
@@ -784,6 +902,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         metavar="DWELL",
         help="Tier 1 (Linux/X11): after observing, focus three titled windows for DWELL seconds each, "
         "twice, and require matching window events (needs xdotool, xmessage and an EWMH window manager)",
+    )
+    p.add_argument(
+        "--drive-afk",
+        type=float,
+        metavar="TIMEOUT",
+        help="Tier 1 (Linux/X11): set aw-watcher-afk's timeout to TIMEOUT seconds, then move the pointer, "
+        "idle past the timeout and move again, and require not-afk/afk/not-afk events (needs xdotool)",
     )
     p.add_argument("--log-dir", action="append", default=[], help="extra dir to scan for crash lines")
     p.add_argument("--workdir", help="where to unpack and keep logs (default: a temp dir)")

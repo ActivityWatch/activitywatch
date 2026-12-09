@@ -426,3 +426,47 @@ def test_window_driver_refuses_without_a_display(monkeypatch):
     monkeypatch.delenv("DISPLAY", raising=False)
     with pytest.raises(e2e.SetupError):
         e2e.drive_windows_x11(["a"], 1.0)
+
+
+def _afk(start, duration, status):
+    from datetime import datetime, timezone
+
+    ts = datetime.fromtimestamp(start, tz=timezone.utc).isoformat()
+    return {"timestamp": ts, "duration": duration, "data": {"status": status}}
+
+
+AFK_LOG = [
+    {"title": "not-afk", "at": T0},
+    {"title": "afk", "at": T0 + 10},
+    {"title": "not-afk", "at": T0 + 40},
+    {"title": None, "at": T0 + 50},
+]
+
+
+def test_afk_events_following_the_schedule_pass():
+    # The watcher backdates afk to the last input, so afk starts at ~T0+10.
+    events = [_afk(T0 - 5, 15.0, "not-afk"), _afk(T0 + 10, 30.5, "afk"), _afk(T0 + 40.5, 9.5, "not-afk")]
+    assert e2e.check_afk_events(events, AFK_LOG, timeout=15) == []
+
+
+def test_afk_never_declared_fails():
+    events = [_afk(T0 - 5, 55.0, "not-afk")]
+    failures = e2e.check_afk_events(events, AFK_LOG, timeout=15)
+    assert len(failures) == 1 and "'afk'" in failures[0]
+
+
+def test_afk_stuck_after_input_resumes_fails():
+    events = [_afk(T0 - 5, 15.0, "not-afk"), _afk(T0 + 10, 40.0, "afk")]
+    failures = e2e.check_afk_events(events, AFK_LOG, timeout=15)
+    assert len(failures) == 1 and "'not-afk'" in failures[0]
+
+
+def test_idle_phase_shorter_than_the_timeout_is_reported():
+    log = [{"title": "afk", "at": T0}, {"title": None, "at": T0 + 10}]
+    assert "too short" in e2e.check_afk_events([], log, timeout=15)[0]
+
+
+def test_afk_config_is_written_for_both_editions(tmp_path):
+    paths = e2e.write_afk_config(tmp_path, 15)
+    assert {p.parts[-3] for p in paths} == {"activitywatch", "activitywatch-research"}
+    assert all("timeout = 15\n" in p.read_text() for p in paths)
