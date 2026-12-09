@@ -1742,6 +1742,97 @@ jobs:
             dist/activitywatch-*.*
             dist/updater/*
 
+  e2e-tier0:
+    # Launch every packaged artifact the way a user would and check that it
+    # actually runs (scripts/e2e/bundle_e2e.py). Nothing else here executes a
+    # bundle: v0.14.0b5-research shipped Linux/Windows zips without aw-server
+    # and aw-qt crash-looped on a participant's machine. `release` needs this.
+    name: Bundle E2E Tier 0 (${{ matrix.os }}, ${{ matrix.app }})${{ needs.nightly-submodules.outputs.latest == 'true' && ' [latest submodules]' || '' }}
+    needs: [nightly-submodules, build-qt, build-tauri]
+    if: >-
+      !cancelled()
+      && (needs.build-qt.result == 'success' || needs.build-tauri.result == 'success')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # `artifacts` matches the standard and (when built) research upload
+          # of the same build leg; every zip found is booted in turn.
+          - {os: ubuntu-22.04, app: qt, artifacts: "builds-ubuntu-22.04-py*"}
+          - {os: windows-latest, app: qt, artifacts: "builds-windows-latest-py*"}
+          - {os: macos-latest, app: qt, artifacts: "builds-macos-latest-py*"}
+          - {os: ubuntu-24.04, app: tauri, artifacts: "builds-tauri-ubuntu-24.04-py*"}
+          - {os: windows-latest, app: tauri, artifacts: "builds-tauri-windows-latest-py*"}
+          - {os: macos-latest, app: tauri, artifacts: "builds-tauri-macos-latest-py*"}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ${{ matrix.artifacts }}
+          path: dist
+
+      - name: Install a virtual display
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libxcb-cursor0 libxkbcommon-x11-0 libegl1
+
+      - name: Boot each bundle
+        env:
+          APP: ${{ matrix.app }}
+        run: |
+          set -euo pipefail
+          # The user-facing archive per platform: the zip, except Tauri on
+          # Linux, where the AppImage is the self-contained download.
+          if [[ "$APP" == tauri && "$RUNNER_OS" == Linux ]]; then
+            pattern='activitywatch-tauri*-linux-x86_64.AppImage'
+          elif [[ "$APP" == tauri ]]; then
+            pattern='activitywatch-tauri*.zip'
+          else
+            pattern='activitywatch-*.zip'
+          fi
+          # macOS ships bash 3.2: no mapfile, and empty arrays trip `set -u`.
+          find dist -path '*/updater/*' -prune -o -type f -name "$pattern" -print | sort > e2e-artifacts.txt
+          if [[ "$APP" == qt ]]; then
+            grep -v -e tauri -e manylinux e2e-artifacts.txt > e2e-qt.txt || true
+            mv e2e-qt.txt e2e-artifacts.txt
+          fi
+          if [[ ! -s e2e-artifacts.txt ]]; then
+            echo "::error::no $APP artifact matching $pattern under dist/"
+            find dist -type f | sort
+            exit 1
+          fi
+          display=""
+          if [[ "$RUNNER_OS" == Linux ]]; then display="xvfb-run -a"; fi
+          status=0
+          while IFS= read -r a; do
+            name="$(basename "$a")"
+            echo "::group::$name"
+            # shellcheck disable=SC2086 # $display is a word list by design
+            $display python3 scripts/e2e/bundle_e2e.py "$a" --app "$APP" \
+              --workdir "e2e/$name" --report "e2e/$name.json" < /dev/null || status=1
+            echo "::endgroup::"
+          done < e2e-artifacts.txt
+          exit "$status"
+
+      - name: Upload E2E reports and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-tier0-${{ matrix.os }}-${{ matrix.app }}
+          path: |
+            e2e/*.json
+            e2e/*/entrypoint-output.log
+            e2e/*/home/**/*.log
+          if-no-files-found: warn
+
   release-notes:
     name: Generate release notes
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -1866,7 +1957,8 @@ jobs:
       && needs.build-qt-manylinux-2-28.result == 'success'
       && needs.build-tauri.result == 'success'
       && needs.release-notes.result == 'success'
-    needs: [build-qt, build-qt-manylinux-2-28, build-tauri, release-notes]
+      && needs.e2e-tier0.result == 'success'
+    needs: [build-qt, build-qt-manylinux-2-28, build-tauri, e2e-tier0, release-notes]
     runs-on: ubuntu-latest
     steps:
       # Pin checkout in this contents-write job so a moved v7 tag cannot

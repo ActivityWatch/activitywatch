@@ -1,0 +1,193 @@
+import importlib.util
+import os
+import stat
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+
+SCRIPT = Path(__file__).parents[1] / "e2e" / "bundle_e2e.py"
+SPEC = importlib.util.spec_from_file_location("bundle_e2e", SCRIPT)
+assert SPEC and SPEC.loader
+e2e = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(e2e)
+
+
+@pytest.mark.parametrize(
+    "name,app,edition",
+    [
+        ("activitywatch-v0.14.3-linux-x86_64.zip", "qt", "standard"),
+        ("activitywatch-research-v0.14.0b5-linux-x86_64.zip", "qt", "research"),
+        ("activitywatch-tauri-v0.14.3-linux-x86_64.zip", "tauri", "standard"),
+        ("activitywatch-tauri-research-v0.14.0b5-windows-x86_64.zip", "tauri", "research"),
+    ],
+)
+def test_detects_app_and_edition_from_release_names(name, app, edition):
+    assert e2e.detect_app(name) == app
+    assert e2e.detect_edition(name) == edition
+
+
+def test_research_runs_on_its_own_port():
+    assert e2e.default_port("standard") == 5600
+    assert e2e.default_port("research") == 5667
+
+
+@pytest.mark.parametrize(
+    "reported,expected,ok",
+    [
+        ("v0.14.3", "v0.14.3", True),
+        ("v0.14.3 (rust)", "0.14.3", True),
+        ("v0.14.0b5", "v0.14.0b5", True),
+        ("v0.14.2", "v0.14.3", False),
+        ("", "v0.14.3", False),
+    ],
+)
+def test_version_matches(reported, expected, ok):
+    assert e2e.version_matches(reported, expected) is ok
+
+
+def test_b5_missing_server_log_line_is_a_failure():
+    log = (
+        "2026-12-09 11:52:40 [INFO ]: Starting module aw-watcher-afk  (aw_qt.manager:214)\n"
+        "2026-12-09 11:52:40 [ERROR]: Module aw-server not found  (aw_qt.manager:383)\n"
+    )
+    assert e2e.scan_text(log) == [
+        "2026-12-09 11:52:40 [ERROR]: Module aw-server not found  (aw_qt.manager:383)"
+    ]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Traceback (most recent call last):",
+        "thread 'main' panicked at src/main.rs:10:5:",
+        "Module aw-watcher-window quit unexpectedly after 3 auto-restart attempts",
+    ],
+)
+def test_crash_lines_are_failures(line):
+    assert e2e.scan_text(f"ok\n{line}\nok\n") == [line]
+
+
+def test_healthy_log_has_no_hits():
+    assert e2e.scan_text("[WARNING]: window_prop was None\n[INFO ]: Stopped module aw-server\n") == []
+
+
+def test_scan_logs_reads_log_files_only(tmp_path):
+    (tmp_path / "log").mkdir()
+    (tmp_path / "log" / "aw-qt.log").write_text("Module aw-server not found\n")
+    (tmp_path / "log" / "data.db").write_bytes(b"Traceback (most recent call last)")
+    hits = e2e.scan_logs([tmp_path])
+    assert list(hits) == [str(tmp_path / "log" / "aw-qt.log")]
+
+
+def test_find_entrypoint_prefers_shallowest_executable(tmp_path):
+    top = tmp_path / "activitywatch" / "aw-qt"
+    deep = tmp_path / "activitywatch" / "lib" / "aw-qt"
+    for p in (deep, top):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("#!/bin/sh\n")
+        p.chmod(0o755)
+    assert e2e.find_entrypoint(tmp_path, "qt") == top
+
+
+@pytest.mark.skipif(os.name == "nt", reason="exec bits are POSIX-only")
+def test_find_entrypoint_ignores_non_executable(tmp_path):
+    p = tmp_path / "activitywatch" / "aw-qt"
+    p.parent.mkdir(parents=True)
+    p.write_text("not executable")
+    with pytest.raises(e2e.SetupError):
+        e2e.find_entrypoint(tmp_path, "qt")
+
+
+def test_missing_entrypoint_is_a_setup_error(tmp_path):
+    (tmp_path / "activitywatch").mkdir()
+    with pytest.raises(e2e.SetupError, match="aw-tauri"):
+        e2e.find_entrypoint(tmp_path, "tauri")
+
+
+def test_appimage_is_its_own_entrypoint(tmp_path):
+    src = tmp_path / "activitywatch-v0.14.3-linux-x86_64.AppImage"
+    src.write_bytes(b"\x7fELF")
+    root = e2e.unpack(src, tmp_path / "out")
+    entry = e2e.find_entrypoint(root, "qt")
+    assert entry.name == src.name
+    assert os.access(entry, os.X_OK)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="exec bits are POSIX-only")
+def test_unpacked_zip_keeps_exec_bits(tmp_path):
+    archive = tmp_path / "activitywatch-v0.14.3-linux-x86_64.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        info = zipfile.ZipInfo("activitywatch/aw-qt")
+        info.external_attr = (stat.S_IFREG | 0o755) << 16
+        zf.writestr(info, "#!/bin/sh\n")
+    root = e2e.unpack(archive, tmp_path / "out")
+    assert e2e.find_entrypoint(root, "qt") == root / "activitywatch" / "aw-qt"
+
+
+def test_unsupported_artifact_is_a_setup_error(tmp_path):
+    f = tmp_path / "activitywatch-v0.14.3-linux-x86_64.deb"
+    f.write_bytes(b"")
+    with pytest.raises(e2e.SetupError, match="unsupported"):
+        e2e.unpack(f, tmp_path / "out")
+
+
+def test_isolated_env_points_user_dirs_at_home(tmp_path):
+    env = e2e.isolated_env(tmp_path, base={"PATH": "/usr/bin", "HOME": "/home/real"})
+    assert env["PATH"] == "/usr/bin"
+    assert env["HOME"] == str(tmp_path)
+    assert env["XDG_DATA_HOME"].startswith(str(tmp_path))
+    assert env["LOCALAPPDATA"].startswith(str(tmp_path))
+    assert env["AW_DISABLE_AUTO_UPDATE"] == "1"
+    assert Path(env["XDG_CONFIG_HOME"]).is_dir()
+
+
+def test_matching_buckets_by_prefix():
+    ids = ["aw-watcher-afk_host", "aw-watcher-window_host", "aw-watcher-web-chrome"]
+    assert e2e.matching_buckets(ids, ["aw-watcher-afk_", "aw-watcher-input_"]) == {
+        "aw-watcher-afk_": ["aw-watcher-afk_host"],
+        "aw-watcher-input_": [],
+    }
+
+
+def test_parse_ps_groups_excludes_other_groups_and_zombies():
+    out = "  100   100 Ssl\n  101   100 S\n  102   100 Z\n  200   200 S\n"
+    assert e2e.parse_ps_groups(out, 100) == [100, 101]
+
+
+def test_missing_artifact_exits_2(tmp_path, capsys):
+    assert e2e.main([str(tmp_path / "nope.zip"), "--report", str(tmp_path / "r.json")]) == 2
+    assert '"setup_error"' in (tmp_path / "r.json").read_text()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses a POSIX shell script as the entry point")
+def test_entry_point_that_never_serves_fails(tmp_path, monkeypatch):
+    # Stands in for the b5 bundle: aw-qt starts, the server never comes up.
+    root = tmp_path / "bundle" / "activitywatch"
+    root.mkdir(parents=True)
+    entry = root / "aw-qt"
+    entry.write_text("#!/bin/sh\necho 'Module aw-server not found'\nexec sleep 60\n")
+    entry.chmod(0o755)
+    port = 5999
+    monkeypatch.setattr(e2e, "port_in_use", lambda p: False)
+    code = e2e.main(
+        [
+            str(tmp_path / "bundle"),
+            "--port",
+            str(port),
+            "--startup-timeout",
+            "2",
+            "--shutdown-timeout",
+            "5",
+            "--workdir",
+            str(tmp_path / "work"),
+            "--report",
+            str(tmp_path / "r.json"),
+        ]
+    )
+    report = (tmp_path / "r.json").read_text()
+    assert code == 1
+    assert "did not answer" in report
+    assert "Module aw-server not found" in report
