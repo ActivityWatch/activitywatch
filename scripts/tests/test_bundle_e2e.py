@@ -329,17 +329,14 @@ def test_tar_members_inside_the_destination_extract(tmp_path):
     assert (root / "activitywatch" / "aw-qt").read_bytes() == b"x"
 
 
-def test_tar_fallback_without_data_filter_also_refuses_escapes(tmp_path, monkeypatch):
+def test_tar_without_extraction_filters_is_refused(tmp_path, monkeypatch):
+    # No unfiltered fallback: an interpreter without the "data" filter is a setup error.
     import tarfile
 
     monkeypatch.delattr(tarfile, "data_filter", raising=False)
-    archive = _tar_with(tmp_path, "../escape.txt")
-    with pytest.raises(e2e.SetupError):
-        e2e.unpack(archive, tmp_path / "out")
-    good = tmp_path / "good"
-    good.mkdir()
-    root = e2e.unpack(_tar_with(good, "activitywatch/aw-qt"), tmp_path / "out2")
-    assert (root / "activitywatch" / "aw-qt").exists()
+    with pytest.raises(e2e.SetupError, match="extraction filters"):
+        e2e.unpack(_tar_with(tmp_path, "activitywatch/aw-qt"), tmp_path / "out")
+    assert not (tmp_path / "out" / "activitywatch").exists()
 
 
 def test_parse_ps_names_keeps_full_command_lines():
