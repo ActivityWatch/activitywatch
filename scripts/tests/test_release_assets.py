@@ -1,0 +1,37 @@
+"""The release job must publish bundles only, not the e2e reports it downloads."""
+
+import subprocess
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _release_steps():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+    return workflow["jobs"]["release"]["steps"]
+
+
+def test_e2e_reports_are_not_release_assets(tmp_path):
+    bundle = tmp_path / "dist/builds-tauri-macos/activitywatch-tauri-v1-macos.dmg"
+    report = tmp_path / "dist/e2e-tier0-macos-tauri/activitywatch-tauri-v1-macos.dmg.json"
+    for path in (bundle, report):
+        path.parent.mkdir(parents=True)
+        path.write_text("x")
+
+    steps = _release_steps()
+    uses = [step.get("uses", "") for step in steps]
+    download = next(i for i, u in enumerate(uses) if "download-artifact" in u)
+    publish = next(i for i, u in enumerate(uses) if "action-gh-release" in u)
+    cleanup = [
+        step["run"]
+        for step in steps[download + 1 : publish]
+        if step.get("name") == "Drop e2e test reports"
+    ]
+    assert len(cleanup) == 1
+    subprocess.run(["bash", "-euo", "pipefail", "-c", cleanup[0]], cwd=tmp_path, check=True)
+
+    patterns = steps[publish]["with"]["files"].split()
+    published = {p for pattern in patterns for p in tmp_path.glob(pattern) if p.is_file()}
+    assert published == {bundle}
