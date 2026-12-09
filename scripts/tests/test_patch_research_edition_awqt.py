@@ -1,8 +1,12 @@
 import importlib.util
-import tomllib
 from pathlib import Path
 
 import pytest
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11; the research-checks job installs tomli
+    tomllib = pytest.importorskip("tomli")
 
 
 SCRIPT = Path(__file__).parents[1] / "patch_research_edition_awqt.py"
