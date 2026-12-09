@@ -10,7 +10,10 @@ aw-tauri, never the server directly), and asserts for a while that:
 - it reports the expected identity (version, testing=false) on the edition's port;
 - the entry point stays alive and the watchers create their buckets;
 - no crash/restart lines appear in the logs;
-- a SIGTERM to the entry point leaves no child process behind (POSIX).
+- a SIGTERM to the entry point leaves no child process behind (POSIX);
+- research builds run the research profile, sanitise exports, refuse the
+  per-bucket CSV export, keep their files under activitywatch-research and
+  ship the research-study category preset.
 
 The v0.14.0b5-research Linux/Windows zips shipped without the Python
 aw-server that aw-qt autostarts, so aw-qt crash-looped on a participant's
@@ -224,6 +227,88 @@ def group_members(pgid: int) -> List[int]:
     return parse_ps_groups(out, pgid)
 
 
+RESEARCH_PRESET_ID = b"research-study"
+
+
+def dirs_named(root: Path, name: str) -> List[Path]:
+    return sorted(p for p in root.rglob(name) if p.is_dir())
+
+
+def _file_contains(path: Path, needle: bytes, chunk: int = 1 << 20) -> bool:
+    tail = b""
+    with open(path, "rb") as f:
+        while True:
+            block = f.read(chunk)
+            if not block:
+                return False
+            if needle in tail + block:
+                return True
+            tail = block[-len(needle):]
+
+
+def bundle_contains(root: Path, needle: bytes) -> bool:
+    """Search the web UI's .js first, then any file (it can be embedded in a binary)."""
+    files = [f for f in root.rglob("*") if f.is_file()]
+    js = [f for f in files if f.suffix == ".js"]
+    return any(_file_contains(f, needle) for f in js) or any(
+        _file_contains(f, needle) for f in files if f.suffix != ".js"
+    )
+
+
+def http_status(url: str, timeout: float = 10.0) -> int:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return resp.status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
+def research_checks(base: str, root: Path, home: Path, buckets: Dict[str, List[str]]) -> Dict[str, object]:
+    """The research setup, not just a running server (ErikBjare/bob#1997)."""
+    failures: List[str] = []
+    details: Dict[str, object] = {}
+
+    info = get_json(f"{base}/info")
+    if info.get("profile") != "research":
+        failures.append(f"server profile {info.get('profile')!r}, expected 'research'")
+
+    # The sanitizer must strip the real hostname from exports, and the
+    # per-bucket CSV export (which bypasses it) must be refused.
+    hostname = socket.gethostname()
+    with urllib.request.urlopen(f"{base}/export", timeout=30) as resp:
+        export = resp.read()
+    details["export_bytes"] = len(export)
+    if hostname and hostname.encode() in export:
+        failures.append(f"/api/0/export contains the real hostname {hostname!r}")
+    bucket = next((ids[0] for ids in buckets.values() if ids), None)
+    if bucket:
+        status = http_status(f"{base}/buckets/{bucket}/export/csv")
+        details["csv_export_status"] = status
+        if 200 <= status < 300:
+            failures.append(f"per-bucket CSV export of {bucket} returned {status}, expected refusal")
+
+    # Data, config and logs live under activitywatch-research, never under the
+    # standard install's directories. Windows ignores the redirected env vars.
+    if os.name != "nt":
+        standard = [str(p) for p in dirs_named(home, "activitywatch")]
+        details["standard_dirs_written"] = standard
+        if standard:
+            failures.append(f"research run wrote under the standard dirs: {', '.join(standard)}")
+        if not dirs_named(home, "activitywatch-research"):
+            failures.append("no activitywatch-research data/config/log dir was created")
+
+    # An AppImage's files are inside compressed squashfs, so only check unpacked bundles.
+    if any(root.glob("*.AppImage")):
+        details["preset_checked"] = False
+    else:
+        details["preset_checked"] = True
+        if not bundle_contains(root, RESEARCH_PRESET_ID):
+            failures.append("bundled web UI has no research-study category preset")
+
+    details["failures"] = failures
+    return details
+
+
 def launch(entry: Path, app: str, env: Dict[str, str], log_path: Path, gui: bool) -> subprocess.Popen:
     args = [str(entry)]
     if app == "qt":
@@ -351,6 +436,13 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
                     report.setdefault("down_errors", []).append(str(e))  # type: ignore[union-attr]
             report["down_polls"] = down_polls
             report["buckets"] = buckets
+            if edition == "research" and not down_polls and proc.poll() is None:
+                try:
+                    research = research_checks(base, root, home, buckets)
+                except (urllib.error.URLError, OSError, ValueError) as e:
+                    research = {"failures": [f"research checks could not query the server: {e}"]}
+                report["research"] = research
+                failures.extend(research["failures"])  # type: ignore[arg-type]
             if down_polls:
                 failures.append(f"server stopped answering on {down_polls} poll(s) after startup")
             missing = [p for p, ids in buckets.items() if not ids] if buckets else list(args.bucket_prefix)
