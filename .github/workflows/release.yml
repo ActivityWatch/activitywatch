@@ -1786,12 +1786,19 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb libxcb-cursor0 libxkbcommon-x11-0 libegl1
+          sudo apt-get install -y xvfb libxcb-cursor0 libxkbcommon-x11-0 libegl1 openbox xdotool x11-utils
           # The Tauri AppImage leaves the display-server libs to the host, as
           # every desktop install has them; the runner image does not.
           if [[ "${{ matrix.app }}" == tauri ]]; then
             sudo apt-get install -y libwayland-server0 libwayland-client0 libwayland-cursor0 libwayland-egl1 libgbm1
           fi
+          # A display with a window manager, as on a desktop: aw-watcher-window
+          # reads _NET_ACTIVE_WINDOW, which only an EWMH window manager sets.
+          # Background processes outlive the step, so later steps reuse it.
+          Xvfb :99 -screen 0 1280x800x24 +extension MIT-SCREEN-SAVER > /tmp/xvfb.log 2>&1 &
+          sleep 2
+          DISPLAY=:99 openbox > /tmp/openbox.log 2>&1 &
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
 
       - name: Boot each bundle
         env:
@@ -1825,14 +1832,18 @@ jobs:
             find dist -type f | sort
             exit 1
           fi
-          display=""
-          if [[ "$RUNNER_OS" == Linux ]]; then display="xvfb-run -a"; fi
+          # Tier 1 (tags and nightly): also drive window focus changes and
+          # check the window bucket recorded them. Linux Qt only for now.
+          tier1=()
+          if [[ "$RUNNER_OS" == Linux && "$APP" == qt ]] \
+              && [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_REF" == refs/tags/* ]]; then
+            tier1=(--drive-windows 10)
+          fi
           status=0
           while IFS= read -r a; do
             name="$(basename "$a")"
             echo "::group::$name"
-            # shellcheck disable=SC2086 # $display is a word list by design
-            $display python3 scripts/e2e/bundle_e2e.py "$a" --app "$APP" \
+            python3 scripts/e2e/bundle_e2e.py "$a" --app "$APP" ${tier1[@]+"${tier1[@]}"} \
               --workdir "e2e/$name" --report "e2e/$name.json" < /dev/null || status=1
             echo "::endgroup::"
           done < e2e-artifacts.txt

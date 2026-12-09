@@ -375,3 +375,54 @@ def test_appimage_shutdown_signals_the_app_not_the_runtime(tmp_path):
     result = e2e.shutdown(proc, timeout=5, appimage=True)
     assert "sleep" in next(iter(result["signalled"].values()))
     assert result["entry_exited"] and result["surviving_children"] == []
+
+
+def _ev(start, duration, title):
+    from datetime import datetime, timezone
+
+    ts = datetime.fromtimestamp(start, tz=timezone.utc).isoformat()
+    return {"timestamp": ts, "duration": duration, "data": {"app": "xterm", "title": title}}
+
+
+T0 = 1_765_000_000.0
+DRIVER_LOG = [
+    {"title": "a", "at": T0},
+    {"title": "b", "at": T0 + 10},
+    {"title": None, "at": T0 + 20},
+]
+
+
+def test_window_events_matching_the_driver_log_pass():
+    events = [_ev(T0 + 0.4, 9.5, "a"), _ev(T0 + 10.3, 9.0, "b")]
+    assert e2e.check_window_events(events, DRIVER_LOG) == []
+
+
+def test_window_events_missing_a_focused_title_fail():
+    events = [_ev(T0 + 0.4, 19.5, "a")]
+    failures = e2e.check_window_events(events, DRIVER_LOG)
+    assert len(failures) == 1 and "'b'" in failures[0]
+
+
+def test_window_event_outside_the_focus_interval_does_not_count():
+    # A 'b' event an hour later is not evidence that 'b' was seen when focused.
+    events = [_ev(T0 + 0.4, 9.5, "a"), _ev(T0 + 3600, 9.0, "b")]
+    assert any("'b'" in f for f in e2e.check_window_events(events, DRIVER_LOG))
+
+
+def test_negative_and_overlapping_window_events_fail():
+    events = [_ev(T0, 15.0, "a"), _ev(T0 + 2, 9.0, "b"), _ev(T0 + 12, -1.0, "b")]
+    failures = e2e.check_window_events(events, DRIVER_LOG)
+    assert any("negative duration" in f for f in failures)
+    assert any("overlap" in f for f in failures)
+
+
+def test_window_event_timestamps_with_nanoseconds_parse():
+    assert e2e._iso_to_epoch("2026-12-09T15:00:00.123456789+00:00") == pytest.approx(
+        e2e._iso_to_epoch("2026-12-09T15:00:00.123456Z")
+    )
+
+
+def test_window_driver_refuses_without_a_display(monkeypatch):
+    monkeypatch.delenv("DISPLAY", raising=False)
+    with pytest.raises(e2e.SetupError):
+        e2e.drive_windows_x11(["a"], 1.0)

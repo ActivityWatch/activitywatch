@@ -43,8 +43,10 @@ import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -433,6 +435,134 @@ def research_checks(base: str, root: Path, home: Path, buckets: Dict[str, List[s
     return details
 
 
+# --- Tier 1: simulated activity -------------------------------------------
+#
+# The Linux driver opens one xmessage window per title (no pty needed, unlike
+# xterm, so it also works in sandboxes) and focuses them in turn with
+# xdotool, logging when each focus took effect. aw-watcher-window reads
+# _NET_ACTIVE_WINDOW, so the X display needs an EWMH window manager (openbox
+# in CI). The assertions compare the window bucket's events against the
+# driver's own log, never against sleeps.
+
+ACTIVITY_TITLES = ("aw-e2e-alpha", "aw-e2e-beta", "aw-e2e-gamma")
+
+
+def _iso_to_epoch(ts: str) -> float:
+    ts = ts.replace("Z", "+00:00")
+    # The server emits up to nanosecond precision; fromisoformat takes micro.
+    ts = re.sub(r"(\.\d{6})\d+", r"\1", ts)
+    return datetime.fromisoformat(ts).timestamp()
+
+
+def drive_windows_x11(titles: Sequence[str], dwell: float, rounds: int = 2) -> List[Dict[str, object]]:
+    """Focus each titled window for `dwell` seconds, `rounds` times over.
+
+    Returns the driver log: one {"title", "at"} entry per focus, `at` in epoch
+    seconds, taken after xdotool confirmed the activation (--sync).
+    """
+    if os.name == "nt" or sys.platform == "darwin" or not os.environ.get("DISPLAY"):
+        raise SetupError("the window driver needs an X11 DISPLAY (Linux only for now)")
+    for tool in ("xdotool", "xmessage"):
+        if not shutil.which(tool):
+            raise SetupError(f"the window driver needs {tool} on PATH")
+    procs = [
+        subprocess.Popen(
+            ["xmessage", "-title", t, "-timeout", str(int(dwell * len(titles) * rounds + 60)), t],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        for t in titles
+    ]
+    log: List[Dict[str, object]] = []
+    try:
+        wids: Dict[str, str] = {}
+        deadline = time.monotonic() + 20
+        while len(wids) < len(titles) and time.monotonic() < deadline:
+            for t in titles:
+                if t in wids:
+                    continue
+                out = subprocess.run(
+                    ["xdotool", "search", "--name", f"^{re.escape(t)}$"], capture_output=True, text=True
+                ).stdout.split()
+                if out:
+                    wids[t] = out[0]
+            time.sleep(0.5)
+        if len(wids) < len(titles):
+            raise SetupError(f"windows never mapped: {sorted(set(titles) - set(wids))}")
+        for _ in range(rounds):
+            for t in titles:
+                subprocess.run(["xdotool", "windowactivate", "--sync", wids[t]], check=True, timeout=10)
+                log.append({"title": t, "at": time.time()})
+                time.sleep(dwell)
+        log.append({"title": None, "at": time.time()})  # end marker
+    finally:
+        for proc in procs:
+            proc.terminate()
+        for proc in procs:
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    return log
+
+
+def check_window_events(
+    events: Sequence[Dict[str, object]], driver_log: Sequence[Dict[str, object]], slack: float = 5.0
+) -> List[str]:
+    """Compare window-bucket events with the driver log.
+
+    Every focus interval [at, next at] must be covered by an event carrying that
+    title, events must have non-negative durations, and no two events may
+    overlap (beyond `slack` of rounding).
+    """
+    failures: List[str] = []
+    spans = []
+    for e in events:
+        try:
+            start = _iso_to_epoch(str(e["timestamp"]))
+            duration = float(e.get("duration", 0))  # type: ignore[arg-type]
+        except (KeyError, TypeError, ValueError):
+            failures.append(f"unparseable window event: {e!r}")
+            continue
+        if duration < 0:
+            failures.append(f"negative duration {duration} at {e['timestamp']}")
+        data = e.get("data") or {}
+        title = data.get("title") if isinstance(data, dict) else None
+        spans.append((start, start + max(duration, 0.0), title))
+    spans.sort(key=lambda s: s[0])
+    for (s1, e1, t1), (s2, _e2, t2) in zip(spans, spans[1:]):
+        if e1 - s2 > slack:
+            failures.append(f"events overlap by {e1 - s2:.1f}s: {t1!r} and {t2!r}")
+    for step, nxt in zip(driver_log, driver_log[1:]):
+        title, lo, hi = step["title"], float(step["at"]), float(nxt["at"])  # type: ignore[arg-type]
+        if title is None:
+            continue
+        covered = any(t == title and s <= hi + slack and e >= lo - slack and e - s > 0 for s, e, t in spans)
+        if not covered:
+            failures.append(f"no {title!r} window event during its focus at {lo:.0f}-{hi:.0f}")
+    return failures
+
+
+def window_activity(base: str, buckets: Dict[str, List[str]], dwell: float) -> Dict[str, object]:
+    """Tier 1: drive window focus changes and check the window bucket saw them."""
+    window_ids = buckets.get("aw-watcher-window_") or []
+    if not window_ids:
+        return {"failures": ["no window bucket to check simulated activity against"]}
+    driver_log = drive_windows_x11(ACTIVITY_TITLES, dwell)
+    # aw-watcher-window polls every second; give the last heartbeat time to land.
+    time.sleep(5)
+    since = datetime.fromtimestamp(float(driver_log[0]["at"]) - 5).astimezone().isoformat()  # type: ignore[arg-type]
+    query = urllib.parse.urlencode({"start": since, "limit": 1000})
+    events = get_json(f"{base}/buckets/{urllib.parse.quote(window_ids[0])}/events?{query}", timeout=10)
+    titles = sorted({str((e.get("data") or {}).get("title")) for e in events})
+    return {
+        "driver_log": driver_log,
+        "event_count": len(events),
+        "titles_seen": titles,
+        "failures": check_window_events(events, driver_log),
+    }
+
+
 def launch(entry: Path, app: str, env: Dict[str, str], log_path: Path, gui: bool) -> subprocess.Popen:
     args = [str(entry)]
     if app == "qt":
@@ -575,6 +705,9 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
                     report.setdefault("down_errors", []).append(str(e))  # type: ignore[union-attr]
             report["down_polls"] = down_polls
             report["buckets"] = buckets
+            if args.drive_windows and not down_polls and proc.poll() is None:
+                report["activity"] = window_activity(base, buckets, args.drive_windows)
+                failures.extend(report["activity"]["failures"])  # type: ignore[index]
             if edition == "research" and not down_polls and proc.poll() is None:
                 try:
                     research = research_checks(base, root, home, buckets)
@@ -641,6 +774,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--no-gui",
         action="store_true",
         help="run aw-qt --no-gui (it then ignores SIGTERM cleanup; the default tray mode is what users run)",
+    )
+    p.add_argument(
+        "--drive-windows",
+        type=float,
+        metavar="DWELL",
+        help="Tier 1 (Linux/X11): after observing, focus three titled windows for DWELL seconds each, "
+        "twice, and require matching window events (needs xdotool, xmessage and an EWMH window manager)",
     )
     p.add_argument("--log-dir", action="append", default=[], help="extra dir to scan for crash lines")
     p.add_argument("--workdir", help="where to unpack and keep logs (default: a temp dir)")
