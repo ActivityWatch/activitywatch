@@ -31,6 +31,7 @@ Stdlib only, so it runs on any runner without installing the app's deps.
 from __future__ import annotations
 
 import argparse
+import base64
 import functools
 import hashlib
 import http.server
@@ -960,17 +961,91 @@ class _QuietHandler(http.server.SimpleHTTPRequestHandler):
         pass
 
 
-def serve_pages(root: Path, titles: Sequence[str]) -> Tuple[http.server.ThreadingHTTPServer, Dict[str, str]]:
-    """Serve one static page per title on an ephemeral localhost port; returns (server, {title: url})."""
+def serve_pages(
+    root: Path, titles: Sequence[str], dwell: float = 0
+) -> Tuple[http.server.ThreadingHTTPServer, Dict[str, str]]:
+    """Serve one static page per title on an ephemeral localhost port; returns (server, {title: url}).
+
+    With `dwell`, each page navigates to the next after `dwell` seconds, in the
+    same tab: a URL change in the active tab is what the extension records.
+    """
     root.mkdir(parents=True, exist_ok=True)
-    for title in titles:
+    for i, title in enumerate(titles):
+        nxt = titles[i + 1] if i + 1 < len(titles) else None
+        script = (
+            f"<script>setTimeout(() => {{ location.href = '{nxt}.html' }}, {int(dwell * 1000)})</script>"
+            if dwell and nxt
+            else ""
+        )
         (root / f"{title}.html").write_text(
-            f"<!doctype html><html><head><title>{title}</title></head><body><h1>{title}</h1></body></html>\n"
+            f"<!doctype html><html><head><title>{title}</title></head><body><h1>{title}</h1>{script}</body></html>\n"
         )
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_QuietHandler, directory=str(root)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     port = server.server_address[1]
     return server, {t: f"http://127.0.0.1:{port}/{t}.html" for t in titles}
+
+
+# The Chrome Web Store ID of aw-watcher-web. aw-server-rust's CORS allows only
+# this chrome-extension:// origin, and an unpacked load gets a path-derived ID
+# unless its manifest carries the store key.
+WEB_EXTENSION_ID = "nglaklhklhcoonedhgnpgddginnjdadi"
+
+
+def extension_id(public_key: bytes) -> str:
+    return "".join("abcdefghijklmnop"[int(c, 16)] for c in hashlib.sha256(public_key).hexdigest()[:32])
+
+
+def _proto_fields(buf: bytes):
+    """Yield (field_number, value) for the varint and length-delimited fields of a protobuf message."""
+    i = 0
+
+    def varint():
+        nonlocal i
+        shift = result = 0
+        while True:
+            b = buf[i]
+            i += 1
+            result |= (b & 0x7F) << shift
+            if not b & 0x80:
+                return result
+            shift += 7
+
+    while i < len(buf):
+        tag = varint()
+        field, wire = tag >> 3, tag & 7
+        if wire == 0:
+            yield field, varint()
+        elif wire == 2:
+            n = varint()
+            yield field, buf[i : i + n]
+            i += n
+        else:
+            raise ValueError(f"unsupported protobuf wire type {wire}")
+
+
+def crx_public_key(crx: bytes, ext_id: str = WEB_EXTENSION_ID) -> bytes:
+    """The developer public key in a CRX3 package: the signing key whose hash is the extension ID."""
+    if crx[:4] != b"Cr24" or int.from_bytes(crx[4:8], "little") != 3:
+        raise ValueError("not a CRX3 package")
+    header = crx[12 : 12 + int.from_bytes(crx[8:12], "little")]
+    for field, proof in _proto_fields(header):
+        if field in (2, 3):  # sha256_with_rsa, sha256_with_ecdsa
+            key = next((v for f, v in _proto_fields(proof) if f == 1), b"")
+            if key and extension_id(key) == ext_id:
+                return key
+    raise ValueError(f"no signing key for {ext_id} in the CRX header")
+
+
+def keyed_extension(extension: Path, dest: Path, key: Optional[bytes]) -> Path:
+    """Copy the unpacked extension, adding the store key to its manifest so it loads under the store ID."""
+    if key is None:
+        return extension
+    shutil.copytree(extension, dest, dirs_exist_ok=True)
+    manifest = json.loads((dest / "manifest.json").read_text())
+    manifest["key"] = base64.b64encode(key).decode()
+    (dest / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    return dest
 
 
 def extension_browser_args(browser: str, extension: Path, profile: Path) -> List[str]:
@@ -987,65 +1062,33 @@ def extension_browser_args(browser: str, extension: Path, profile: Path) -> List
     ]
 
 
-def free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-def open_tab(devtools: str, url: str) -> None:
-    """Open `url` in a new tab of the running browser and bring it to the front (DevTools HTTP API)."""
-    req = urllib.request.Request(f"{devtools}/json/new?{url}", method="PUT")
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        target = json.load(resp)
-    with urllib.request.urlopen(f"{devtools}/json/activate/{target['id']}", timeout=10):
-        pass
-
-
 def drive_web_extension(
     browser: str, extension: Path, workdir: Path, urls: Dict[str, str], dwell: float
 ) -> List[Dict[str, object]]:
-    """Open each page in turn in one headful browser profile with the extension loaded.
+    """Open the first page in one headful profile with the extension loaded; the pages chain themselves.
 
     The launch installs the extension (Chromium builds enable collection on
-    install) and opens the first page; each later page opens in a new active
-    tab through the DevTools HTTP endpoint. The browser is stopped before
-    returning.
+    install). Each page navigates to the next after `dwell` seconds in the same
+    tab (see serve_pages), so the log times are scheduled, not observed. The
+    browser is stopped before returning.
     """
-    port = free_port()
     args = extension_browser_args(browser, extension, workdir / "browser-profile")
-    args.append(f"--remote-debugging-port={port}")
-    devtools = f"http://127.0.0.1:{port}"
     log_path = workdir / "browser-output.log"
-    driver_log: List[Dict[str, object]] = []
     items = list(urls.items())
     with open(log_path, "ab") as log:
-        proc = subprocess.Popen(args + ["--new-window", items[0][1]], stdout=log, stderr=subprocess.STDOUT)
+        start = time.time()
+        proc = subprocess.Popen(args + [items[0][1]], stdout=log, stderr=subprocess.STDOUT)
         try:
-            deadline = time.monotonic() + 30
-            while True:
-                try:
-                    get_json(f"{devtools}/json/version")
-                    break
-                except (urllib.error.URLError, OSError, ValueError):
-                    if proc.poll() is not None or time.monotonic() >= deadline:
-                        raise SetupError(f"browser DevTools endpoint did not come up; see {log_path}")
-                    time.sleep(0.5)
-            driver_log.append({"title": items[0][0], "url": items[0][1], "at": time.time()})
-            time.sleep(dwell)
-            for title, url in items[1:]:
-                if proc.poll() is not None:
-                    raise SetupError(f"browser exited {proc.returncode} during the extension drive; see {log_path}")
-                open_tab(devtools, url)
-                driver_log.append({"title": title, "url": url, "at": time.time()})
-                time.sleep(dwell)
+            time.sleep(dwell * len(items) + 2)
+            if proc.poll() is not None:
+                raise SetupError(f"browser exited {proc.returncode} during the extension drive; see {log_path}")
         finally:
             proc.terminate()
             try:
                 proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
                 proc.kill()
-    return driver_log
+    return [{"title": t, "url": u, "at": start + i * dwell} for i, (t, u) in enumerate(items)]
 
 
 def check_web_events(events: Sequence[Dict[str, object]], driver_log: Sequence[Dict[str, object]]) -> List[str]:
@@ -1080,13 +1123,18 @@ def web_extension_activity(
         raise SetupError("--drive-web-extension needs $AW_E2E_EXTENSION_BROWSER or a Chromium-family browser on PATH")
     if not (extension / "manifest.json").is_file():
         raise SetupError(f"--drive-web-extension needs an unpacked extension directory with manifest.json: {extension}")
-    server, urls = serve_pages(workdir / "web-pages", WEB_PAGE_TITLES)
+    key = None
+    crx = os.environ.get("AW_E2E_EXTENSION_CRX")
+    if crx:
+        key = crx_public_key(Path(crx).read_bytes())
+    extension = keyed_extension(extension, workdir / "web-extension", key)
+    server, urls = serve_pages(workdir / "web-pages", WEB_PAGE_TITLES, dwell)
     try:
         driver_log = drive_web_extension(browser, extension, workdir, urls, dwell)
     finally:
         server.shutdown()
         server.server_close()
-    report: Dict[str, object] = {"browser": browser, "driver_log": driver_log}
+    report: Dict[str, object] = {"browser": browser, "store_id_key": key is not None, "driver_log": driver_log}
     deadline = time.monotonic() + wait
     bucket_ids: List[str] = []
     while not bucket_ids:

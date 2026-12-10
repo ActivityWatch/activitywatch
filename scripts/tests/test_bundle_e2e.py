@@ -1094,3 +1094,45 @@ def test_extension_browser_args_load_only_the_extension(tmp_path):
     assert f"--load-extension={tmp_path / 'ext'}" in args
     assert f"--disable-extensions-except={tmp_path / 'ext'}" in args
     assert f"--user-data-dir={tmp_path / 'profile'}" in args
+
+
+def _ld(field, payload):
+    """A length-delimited protobuf field (payloads here are < 128 bytes)."""
+    return bytes([field << 3 | 2, len(payload)]) + payload
+
+
+def test_crx_public_key_picks_the_key_matching_the_id():
+    store_key, dev_key = b"store-signing-key", b"developer-key"
+    header = _ld(2, _ld(1, store_key) + _ld(2, b"sig")) + _ld(2, _ld(1, dev_key) + _ld(2, b"sig"))
+    crx = b"Cr24" + (3).to_bytes(4, "little") + len(header).to_bytes(4, "little") + header + b"PK..."
+    assert e2e.crx_public_key(crx, e2e.extension_id(dev_key)) == dev_key
+    with pytest.raises(ValueError, match="no signing key"):
+        e2e.crx_public_key(crx, "a" * 32)
+    with pytest.raises(ValueError, match="CRX3"):
+        e2e.crx_public_key(b"PK\x03\x04", "a" * 32)
+
+
+def test_extension_id_uses_the_chromium_alphabet():
+    ext_id = e2e.extension_id(b"any key")
+    assert len(ext_id) == 32 and set(ext_id) <= set("abcdefghijklmnop")
+
+
+def test_keyed_extension_adds_the_key_to_a_copy(tmp_path):
+    import base64
+    import json
+
+    src = tmp_path / "ext"
+    src.mkdir()
+    (src / "manifest.json").write_text('{"name": "aw-watcher-web"}')
+    assert e2e.keyed_extension(src, tmp_path / "copy", None) == src
+    out = e2e.keyed_extension(src, tmp_path / "copy", b"key")
+    assert json.loads((out / "manifest.json").read_text())["key"] == base64.b64encode(b"key").decode()
+    assert "key" not in json.loads((src / "manifest.json").read_text())
+
+
+def test_serve_pages_chain_to_the_next_page(tmp_path):
+    server, _urls = e2e.serve_pages(tmp_path / "pages", ("a", "b"), dwell=5)
+    server.shutdown()
+    server.server_close()
+    assert "location.href = 'b.html'" in (tmp_path / "pages" / "a.html").read_text()
+    assert "location.href" not in (tmp_path / "pages" / "b.html").read_text()

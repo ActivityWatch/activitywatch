@@ -1814,6 +1814,12 @@ jobs:
           gh release download --repo ActivityWatch/aw-watcher-web -p chrome.zip -D "$RUNNER_TEMP"
           unzip -q "$RUNNER_TEMP/chrome.zip" -d "$RUNNER_TEMP/aw-watcher-web"
           echo "AW_E2E_WEB_EXTENSION=$RUNNER_TEMP/aw-watcher-web" >> "$GITHUB_ENV"
+          # The store package carries the public key that gives the unpacked
+          # copy the store extension ID, the only chrome-extension:// origin
+          # aw-server-rust allows by default.
+          curl -fsSL -o "$RUNNER_TEMP/aw-watcher-web.crx" \
+            "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=140.0&acceptformat=crx3&x=id%3Dnglaklhklhcoonedhgnpgddginnjdadi%26uc"
+          echo "AW_E2E_EXTENSION_CRX=$RUNNER_TEMP/aw-watcher-web.crx" >> "$GITHUB_ENV"
 
       - name: Boot each bundle
         env:
