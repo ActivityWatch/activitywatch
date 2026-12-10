@@ -1242,3 +1242,50 @@ def test_extension_drive_times_out_and_stops_browser(monkeypatch, tmp_path, star
         )
     assert stopped == [True]
     assert clock[0] == (46 if started else 2)
+
+
+def test_installer_timeout_still_writes_setup_report(tmp_path, monkeypatch):
+    import json
+
+    def timeout(args):
+        raise subprocess.TimeoutExpired("installer", 300)
+
+    monkeypatch.setattr(e2e, "run", timeout)
+    report = tmp_path / "report.json"
+    assert e2e.main(["bundle-setup.exe", "--report", str(report)]) == 2
+    assert "timed out" in json.loads(report.read_text())["setup_error"]
+
+
+def test_entry_point_exit_during_tier1_fails(tmp_path, monkeypatch):
+    entry = tmp_path / "aw-qt"
+    entry.write_text("entry point")
+
+    class Process:
+        exited = False
+
+        def poll(self):
+            return 0 if self.exited else None
+
+    proc = Process()
+    monkeypatch.setattr(e2e, "port_in_use", lambda port: False)
+    monkeypatch.setattr(e2e, "unpack", lambda *args: tmp_path)
+    monkeypatch.setattr(e2e, "find_entrypoint", lambda *args: entry)
+    monkeypatch.setattr(e2e, "launch", lambda *args, **kwargs: proc)
+    monkeypatch.setattr(e2e, "get_json", lambda url: {"testing": False})
+    monkeypatch.setattr(e2e, "shutdown", lambda *args, **kwargs: {})
+    monkeypatch.setattr(e2e, "scan_logs", lambda *args: {})
+
+    def web_ui(*args):
+        proc.exited = True
+        return {"failures": []}
+
+    monkeypatch.setattr(e2e, "web_ui_check", web_ui)
+    args = e2e.parse_args([
+        str(tmp_path), "--app", "qt", "--duration", "0", "--check-web-ui",
+        "--workdir", str(tmp_path / "work"),
+    ])
+    args.bucket_prefix = []
+    report = e2e.run(args)
+    assert report["web_ui"]["failures"] == []
+    assert report["passed"] is False
+    assert "entry point exited with 0 during Tier 1 checks" in report["failures"]

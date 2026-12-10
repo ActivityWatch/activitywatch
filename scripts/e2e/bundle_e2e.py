@@ -1559,6 +1559,10 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
                 if gaps:
                     warnings: List[str] = report.setdefault("warnings", [])  # type: ignore[assignment]
                     warnings.extend(f"{TAURI_RESEARCH_GAP}: {gap}" for gap in gaps)
+            if proc.poll() is not None and (
+                args.drive_windows or args.check_web_ui or args.drive_afk or args.drive_web_extension
+            ):
+                failures.append(f"entry point exited with {proc.poll()} during Tier 1 checks")
             if down_polls:
                 failures.append(f"server stopped answering on {down_polls} poll(s) after startup")
             missing = [p for p, ids in buckets.items() if not ids] if buckets else list(args.bucket_prefix)
@@ -1672,7 +1676,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         report = run(args)
         code = 0 if report["passed"] else 1
-    except (SetupError, subprocess.CalledProcessError, OSError) as e:
+    except (SetupError, subprocess.SubprocessError, OSError) as e:
         report = {"artifact": args.artifact, "passed": False, "setup_error": str(e)}
         code = 2
     text = json.dumps(report, indent=2, sort_keys=True)
