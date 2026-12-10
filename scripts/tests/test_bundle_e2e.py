@@ -575,7 +575,9 @@ def test_idle_phase_shorter_than_the_timeout_is_reported():
 
 def test_afk_config_is_written_for_both_editions(tmp_path):
     *paths, awatcher = e2e.write_afk_config(tmp_path, 15)
-    assert {p.parts[-3] for p in paths} == {"activitywatch", "activitywatch-research"}
+    # activitywatch-default: aw-tauri starts the Python watchers (macOS/Windows)
+    # under the "default" profile.
+    assert {p.parts[-3] for p in paths} == {"activitywatch", "activitywatch-research", "activitywatch-default"}
     assert all("timeout = 15\n" in p.read_text() for p in paths)
     # Linux Tauri bundles run aw-awatcher, which reads only its own config.
     assert awatcher == tmp_path / ".config" / "awatcher" / "config.toml"
@@ -587,7 +589,8 @@ def test_afk_config_also_lands_in_the_windows_known_folder(tmp_path):
     paths = e2e.write_afk_config(tmp_path / "home", 15, local_appdata=local)
     std = local / "activitywatch" / "activitywatch" / "aw-watcher-afk" / "aw-watcher-afk.toml"
     research = local / "activitywatch-research" / "activitywatch-research" / "aw-watcher-afk" / "aw-watcher-afk.toml"
-    assert std in paths and research in paths
+    tauri = local / "activitywatch-default" / "activitywatch-default" / "aw-watcher-afk" / "aw-watcher-afk.toml"
+    assert std in paths and research in paths and tauri in paths
     assert "timeout = 15\n" in research.read_text()
     # aw-awatcher stays last so callers can still unpack it.
     assert paths[-1].name == "config.toml"
@@ -598,6 +601,8 @@ def test_afk_config_is_written_where_macos_looks(tmp_path, monkeypatch):
     paths = e2e.write_afk_config(tmp_path, 15)
     want = tmp_path / "Library" / "Application Support" / "activitywatch-research" / "aw-watcher-afk" / "aw-watcher-afk.toml"
     assert want in paths and "timeout = 15\n" in want.read_text()
+    tauri = tmp_path / "Library" / "Application Support" / "activitywatch-default" / "aw-watcher-afk" / "aw-watcher-afk.toml"
+    assert tauri in paths
 
 
 def test_afk_schedule_is_input_idle_input(monkeypatch):

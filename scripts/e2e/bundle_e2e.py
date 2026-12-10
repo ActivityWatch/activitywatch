@@ -867,6 +867,11 @@ def poll_checked_events(base: str, bucket_id: str, driver_log, check, wait: floa
         time.sleep(2)
 
 
+# aw-tauri starts the Python watchers under the "default" profile, so their
+# config root is activitywatch-default (measured on hosted macOS/Windows runners).
+AFK_CONFIG_ROOTS = ("activitywatch", "activitywatch-research", "activitywatch-default")
+
+
 def write_afk_config(
     home: Path, timeout: float, poll_time: float = 1, local_appdata: Optional[Path] = None
 ) -> List[Path]:
@@ -879,7 +884,7 @@ def write_afk_config(
     """
     text = f"[aw-watcher-afk]\ntimeout = {timeout:g}\npoll_time = {poll_time:g}\n"
     written = []
-    for root in ("activitywatch", "activitywatch-research"):
+    for root in AFK_CONFIG_ROOTS:
         path = home / ".config" / root / "aw-watcher-afk" / "aw-watcher-afk.toml"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
@@ -894,13 +899,13 @@ def write_afk_config(
         if os.environ.get("LOCALAPPDATA"):
             local_dirs.append(Path(os.environ["LOCALAPPDATA"]))
     for base in local_dirs:
-        for root in ("activitywatch", "activitywatch-research"):
+        for root in AFK_CONFIG_ROOTS:
             path = base / root / root / "aw-watcher-afk" / "aw-watcher-afk.toml"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8")
             written.append(path)
     if sys.platform == "darwin":
-        for root in ("activitywatch", "activitywatch-research"):
+        for root in AFK_CONFIG_ROOTS:
             path = home / "Library" / "Application Support" / root / "aw-watcher-afk" / "aw-watcher-afk.toml"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8")
