@@ -175,6 +175,9 @@ def test_entry_point_that_never_serves_fails(tmp_path, monkeypatch):
     entry.chmod(0o755)
     port = 5999
     monkeypatch.setattr(e2e, "port_in_use", lambda p: False)
+    def refused(_url):
+        raise e2e.urllib.error.URLError("test server never starts")
+    monkeypatch.setattr(e2e, "get_json", refused)
     code = e2e.main(
         [
             str(tmp_path / "bundle"),
@@ -307,6 +310,25 @@ def test_research_checks_report_an_imported_standard_bucket(tmp_path, monkeypatc
     result = e2e.research_checks("base", tmp_path, tmp_path / "home", {})
     imported = "research server imported the standard install's history"
     assert (imported in result["failures"]) == (os.name != "nt")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows known folders do not follow the isolated home")
+@pytest.mark.parametrize("has_database", [False, True])
+def test_research_storage_requires_server_database_not_harness_config(tmp_path, monkeypatch, has_database):
+    home = tmp_path / "home"
+    e2e.write_afk_config(home, 5)
+    if has_database:
+        db = home / ".local" / "share" / "activitywatch-research" / "aw-server-rust" / "sqlite.db"
+        db.parent.mkdir(parents=True)
+        db.write_bytes(b"server-created database")
+    responses = {"base/info": {"profile": "research"}, "base/buckets/": {}}
+    monkeypatch.setattr(e2e, "get_json", lambda url: responses[url])
+    monkeypatch.setattr(e2e.urllib.request, "urlopen", lambda url, timeout: io.BytesIO(b"{}"))
+    monkeypatch.setattr(e2e, "bundle_contains", lambda *_: True)
+    result = e2e.research_checks("base", tmp_path, home, {})
+    assert bool(result["failures"]) is not has_database
+    if not has_database:
+        assert "database" in result["failures"][0]
 
 
 def test_failed_run_reports_entry_point_output(tmp_path, monkeypatch):
@@ -468,7 +490,37 @@ def test_research_window_events_with_raw_titles_leak():
 def test_research_window_gap_still_fails():
     events = [_ev(T0 + 0.4, 5.0, "excluded")]
     failures = e2e.check_window_events(events, DRIVER_LOG, titles_recorded=False)
-    assert len(failures) == 1 and "'b' focus" in failures[0]
+    assert len(failures) == 2
+    assert any("'a' focus" in failure for failure in failures)
+    assert any("'b' focus" in failure for failure in failures)
+
+
+@pytest.mark.parametrize("titles_recorded", [True, False])
+@pytest.mark.parametrize("start,duration", [(0, 0.1), (9.5, 0.1), (4, 0.1)])
+def test_window_tiny_overlap_does_not_prove_sustained_activity(titles_recorded, start, duration):
+    title = "a" if titles_recorded else "excluded"
+    events = [_ev(T0 + start, duration, title), _ev(T0 + 10, 10, "b" if titles_recorded else "excluded")]
+    failures = e2e.check_window_events(events, DRIVER_LOG, titles_recorded=titles_recorded)
+    assert len(failures) == 1 and "'a' focus" in failures[0]
+
+
+def test_window_union_of_adjacent_spans_covers_the_focus_interior():
+    events = [_ev(T0 + 0.5, 4.5, "a"), _ev(T0 + 5, 4.5, "a"), _ev(T0 + 10.5, 9, "b")]
+    assert e2e.check_window_events(events, DRIVER_LOG) == []
+
+
+def test_window_gap_in_focus_interior_is_not_covered():
+    events = [_ev(T0, 3, "a"), _ev(T0 + 7, 3, "a"), _ev(T0 + 10, 10, "b")]
+    failures = e2e.check_window_events(events, DRIVER_LOG)
+    assert len(failures) == 1 and "'a' focus" in failures[0]
+
+
+@pytest.mark.parametrize("length", [3.0, 4.0])
+def test_focus_too_short_for_boundary_slack_is_not_silently_accepted(length):
+    log = [{"title": "a", "at": T0}, {"title": None, "at": T0 + length}]
+    failures = e2e.check_window_events([_ev(T0, length, "a")], log)
+    assert len(failures) == 1 and "too short" in failures[0]
+
 
 
 def test_window_event_timestamps_with_nanoseconds_parse():

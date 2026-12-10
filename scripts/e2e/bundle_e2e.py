@@ -458,8 +458,12 @@ def research_checks(base: str, root: Path, home: Path, buckets: Dict[str, List[s
     if os.name != "nt":
         if SENTINEL_BUCKET in get_json(f"{base}/buckets/"):
             failures.append("research server imported the standard install's history")
-        if not dirs_named(home, "activitywatch-research"):
-            failures.append("no activitywatch-research data/config/log dir was created")
+        databases = [
+            directory / "aw-server-rust" / "sqlite.db"
+            for directory in dirs_named(home, "activitywatch-research")
+        ]
+        if not any(path.is_file() and path.stat().st_size > 0 for path in databases):
+            failures.append("no aw-server-rust database was created under activitywatch-research")
 
     # An AppImage's files are inside compressed squashfs, so only check unpacked bundles.
     if any(root.glob("*.AppImage")):
@@ -595,9 +599,11 @@ def check_window_events(
 ) -> List[str]:
     """Compare window-bucket events with the driver log.
 
-    Every focus interval [at, next at] must be covered by an event carrying that
-    title, events must have non-negative durations, and no two events may
-    overlap. `slack` covers the watcher's 1s poll plus rounding, nothing more.
+    Every focus interval's interior [at + slack, next at - slack] must be
+    covered by the union of events carrying that title. Events must have
+    non-negative durations, and no two events may overlap beyond `slack`.
+    `slack` covers the watcher's 1s poll plus rounding at focus boundaries;
+    it does not excuse gaps inside a stable focus interval.
 
     Research builds discard raw titles (they record "excluded" or a study
     category), so with `titles_recorded=False` any event covers an interval and
@@ -625,13 +631,22 @@ def check_window_events(
         title, lo, hi = step["title"], float(step["at"]), float(nxt["at"])  # type: ignore[arg-type]
         if title is None:
             continue
-        covered = any(
-            (t == title or not titles_recorded) and s <= hi + slack and e >= lo - slack and e - s > 0
-            for s, e, t in spans
-        )
-        if not covered:
+        covered_until = lo + slack
+        required_until = hi - slack
+        if required_until <= covered_until:
+            failures.append(f"{title!r} focus is too short to check with {slack:.1f}s boundary slack")
+            continue
+        for start, end, recorded_title in spans:
+            if (titles_recorded and recorded_title != title) or end <= covered_until:
+                continue
+            if start > covered_until + 1e-6:
+                break
+            covered_until = end
+            if covered_until >= required_until:
+                break
+        if covered_until < required_until:
             what = repr(title) if titles_recorded else "any"
-            failures.append(f"no {what} window event during the {title!r} focus at {lo:.0f}-{hi:.0f}")
+            failures.append(f"incomplete {what} window coverage during the {title!r} focus at {lo:.0f}-{hi:.0f}")
     if not titles_recorded:
         driven = {step["title"] for step in driver_log if step["title"] is not None}
         leaked = sorted({str(t) for _s, _e, t in spans if t in driven})
