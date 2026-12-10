@@ -4,7 +4,6 @@ import os
 import plistlib
 import stat
 import sys
-import tarfile
 import time
 import zipfile
 from pathlib import Path
@@ -17,12 +16,6 @@ SPEC = importlib.util.spec_from_file_location("bundle_e2e", SCRIPT)
 assert SPEC and SPEC.loader
 e2e = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(e2e)
-
-# setup-python's 3.9 on macOS/Windows is the last binary build (3.9.13), which
-# predates the tarfile filter backport; Ubuntu's 3.9 and the release job's 3.12 have it.
-needs_tar_filter = pytest.mark.skipif(
-    not hasattr(tarfile, "data_filter"), reason="interpreter lacks tarfile extraction filters"
-)
 
 
 @pytest.mark.parametrize(
@@ -352,10 +345,9 @@ def _tar_with(tmp_path, name, **attrs):
     "name,attrs",
     [
         ("../escape.txt", {}),
-        ("link", {"type": tarfile.SYMTYPE, "linkname": "../../etc/passwd"}),
+        ("link", {"type": __import__("tarfile").SYMTYPE, "linkname": "../../etc/passwd"}),
     ],
 )
-@needs_tar_filter
 def test_tar_members_outside_the_destination_are_refused(tmp_path, name, attrs):
     archive = _tar_with(tmp_path, name, **attrs)
     with pytest.raises(e2e.SetupError):
@@ -363,7 +355,6 @@ def test_tar_members_outside_the_destination_are_refused(tmp_path, name, attrs):
     assert not (tmp_path / "escape.txt").exists()
 
 
-@needs_tar_filter
 def test_tar_members_inside_the_destination_extract(tmp_path):
     archive = _tar_with(tmp_path, "activitywatch/aw-qt")
     root = e2e.unpack(archive, tmp_path / "out")
@@ -372,6 +363,8 @@ def test_tar_members_inside_the_destination_extract(tmp_path):
 
 def test_tar_without_extraction_filters_is_refused(tmp_path, monkeypatch):
     # No unfiltered fallback: an interpreter without the "data" filter is a setup error.
+    import tarfile
+
     monkeypatch.delattr(tarfile, "data_filter", raising=False)
     with pytest.raises(e2e.SetupError, match="extraction filters"):
         e2e.unpack(_tar_with(tmp_path, "activitywatch/aw-qt"), tmp_path / "out")
