@@ -19,6 +19,11 @@ e2e = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(e2e)
 
 
+@pytest.fixture(autouse=True)
+def isolate_windows_profile(monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
+
+
 @pytest.mark.parametrize(
     "name,app,edition",
     [
@@ -654,7 +659,7 @@ def test_focus_too_short_for_boundary_slack_is_not_silently_accepted(length):
 
 def test_window_event_timestamps_with_nanoseconds_parse():
     assert e2e._iso_to_epoch("2026-12-09T15:00:00.123456789+00:00") == pytest.approx(
-        e2e._iso_to_epoch("2026-12-09T15:00:00.123456Z")
+        e2e._iso_to_epoch("2026-12-09T15:00:00.123456Z"), rel=0, abs=1e-6
     )
 
 

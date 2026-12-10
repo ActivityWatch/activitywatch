@@ -1876,7 +1876,11 @@ jobs:
           # stale server in the bundle fails here. Research tags share it.
           version=()
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            version=(--expect-version "${GITHUB_REF_NAME%-research}")
+            expected_version="$GITHUB_REF_NAME"
+            # Qt embeds the filename version; Tauri embeds the original tag,
+            # including the research suffix (AW_VERSION above).
+            if [[ "$APP" == qt ]]; then expected_version="${expected_version%-research}"; fi
+            version=(--expect-version "$expected_version")
           fi
           status=0
           while IFS= read -r a; do
