@@ -1380,10 +1380,18 @@ def afk_activity(base: str, buckets: Dict[str, List[str]], timeout: float) -> Di
     }
 
 
-# aw-server-rust commits its write batch at most 15 s after a write, and a
-# forced kill (Windows has no gentler stop here) loses the open batch. Events
-# the restart check snapshots this long before shutdown must be on disk.
+# aw-server-rust checks its 15 s commit interval after handling a datastore
+# request, not on a timer. A forced kill loses the open batch.
 RESTART_SETTLE = 20
+
+
+def settle_writes(base: str, seconds: float) -> None:
+    time.sleep(seconds)
+    # /info never touches the datastore. The first bucket read triggers the
+    # interval check but its response precedes commit; a second read crosses
+    # that commit boundary on the single worker before we stop the process.
+    get_json(f"{base}/buckets/")
+    get_json(f"{base}/buckets/")
 
 
 def wait_for_server(proc: subprocess.Popen, base: str, timeout: float) -> Optional[Dict[str, object]]:
@@ -1465,6 +1473,8 @@ def restart_check(
             return result
         result["server_up_after_s"] = round(time.monotonic() - start, 1)
         present = set(get_json(f"{base}/buckets/"))
+        if args.edition == "research" and os.name != "nt" and SENTINEL_BUCKET in present:
+            failures.append("research server imported the standard install's history after a restart")
         failures.extend(check_persisted(before, persisted_events(base, [b for b in before if b in present])))
     except (urllib.error.URLError, OSError, ValueError) as e:
         failures.append(f"could not read the restarted server: {e}")
@@ -1650,8 +1660,10 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
                     warnings.extend(f"{TAURI_RESEARCH_GAP}: {gap}" for gap in gaps)
             if args.restart_check and not down_polls and proc.poll() is None:
                 try:
-                    snapshot = persisted_events(base, [b for found in buckets.values() for b in found])
-                    time.sleep(args.restart_settle)
+                    # Refresh after all drivers: the browser creates its bucket
+                    # after the initial AFK/window observation loop.
+                    snapshot = persisted_events(base, sorted(get_json(f"{base}/buckets/")))
+                    settle_writes(base, args.restart_settle)
                 except (urllib.error.URLError, OSError, ValueError) as e:
                     failures.append(f"restart check could not read the events before shutdown: {e}")
             if proc.poll() is not None and (
@@ -1672,7 +1684,10 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
 
     restart_log = workdir / "entrypoint-restart-output.log"
     if snapshot is not None:
-        report["restart"] = restart_check(entry, app, env, restart_log, port, snapshot, args)
+        # Pass the resolved edition (which may have come from the artifact name).
+        restart_args = argparse.Namespace(**vars(args))
+        restart_args.edition = edition
+        report["restart"] = restart_check(entry, app, env, restart_log, port, snapshot, restart_args)
         failures.extend(report["restart"]["failures"])  # type: ignore[index]
         again = report["restart"].get("shutdown")  # type: ignore[union-attr]
         if isinstance(again, dict) and again.get("surviving_children"):

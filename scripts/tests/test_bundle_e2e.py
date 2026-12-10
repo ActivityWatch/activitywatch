@@ -1363,7 +1363,9 @@ import json, os, sys, threading, time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 
+print("fake server: starting", flush=True)
 home = Path(os.environ["HOME"])
 db = home / "fake-db.json"
 starts = home / "starts"
@@ -1371,8 +1373,11 @@ n = int(starts.read_text()) + 1 if starts.exists() else 1
 starts.write_text(str(n))
 events = json.loads(db.read_text()) if db.exists() else {}
 if n > 1 and os.environ.get("FAKE_AW_LOSE_DATA"):
-    events = {b: [] for b in events}  # the database came back empty
-for b in ("aw-watcher-afk_h", "aw-watcher-window_h"):
+    mode = os.environ["FAKE_AW_LOSE_DATA"]
+    events = {b: ([] if mode == "all" or b.startswith("aw-watcher-web-") else ev) for b, ev in events.items()}
+if n > 1 and os.environ.get("FAKE_AW_IMPORT_STANDARD"):
+    events["aw-e2e-standard-sentinel"] = []
+for b in ("aw-watcher-afk_h", "aw-watcher-window_h", "aw-watcher-web-chrome_h"):
     now = datetime.now(timezone.utc).isoformat()
     events.setdefault(b, []).append({"timestamp": now, "duration": 0, "data": {"start": n}})
 db.write_text(json.dumps(events))
@@ -1396,7 +1401,16 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-srv = ThreadingHTTPServer(("127.0.0.1", int(os.environ["FAKE_AW_PORT"])), H)
+class LocalServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer.server_bind does a reverse DNS lookup via getfqdn().
+        # This loopback fixture needs no DNS, which can stall on macOS runners.
+        TCPServer.server_bind(self)
+        self.server_name = "localhost"
+        self.server_port = self.server_address[1]
+
+srv = LocalServer(("127.0.0.1", int(os.environ["FAKE_AW_PORT"])), H)
+print("fake server: listening", flush=True)
 srv.serve_forever()
 '''
 
@@ -1410,32 +1424,44 @@ def _free_port():
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="script entry point")
-@pytest.mark.parametrize("lose_data", [False, True])
-def test_restart_check_reads_back_the_first_runs_events(tmp_path, monkeypatch, lose_data):
+@pytest.mark.parametrize("loss_mode", [None, "all", "web", "import"])
+def test_restart_check_reads_back_the_first_runs_events(tmp_path, monkeypatch, loss_mode):
     entry = tmp_path / "bundle" / "activitywatch" / "aw-qt"
     entry.parent.mkdir(parents=True)
     entry.write_text(f"#!{sys.executable}\n{FAKE_SERVER}")
     entry.chmod(0o755)
     port = _free_port()
     monkeypatch.setenv("FAKE_AW_PORT", str(port))
-    if lose_data:
-        monkeypatch.setenv("FAKE_AW_LOSE_DATA", "1")
+    if loss_mode in ("all", "web"):
+        monkeypatch.setenv("FAKE_AW_LOSE_DATA", loss_mode)
+    if loss_mode == "import":
+        monkeypatch.setenv("FAKE_AW_IMPORT_STANDARD", "1")
+        # Isolate the restart's import assertion from first-start privacy checks.
+        monkeypatch.setattr(e2e, "research_checks", lambda *a: {"failures": []})
     args = e2e.parse_args(
         [str(tmp_path / "bundle"), "--app", "qt", "--port", str(port), "--duration", "1", "--interval", "0.5",
          "--restart-check", "--restart-settle", "0", "--startup-timeout", "10", "--shutdown-timeout", "5",
          "--workdir", str(tmp_path / "work")]
     )
+    if loss_mode == "import":
+        args.edition = "research"
     report = e2e.run(args)
     assert "restart" in report, repr({k: report.get(k) for k in ("failures", "down_errors", "entrypoint_output_tail", "server_up_after_s")})
     restart = report["restart"]
-    assert restart["events_before"] == 2
+    assert restart["events_before"] == 3
     assert (tmp_path / "work" / "home" / "starts").read_text() == "2"  # really launched twice
-    if lose_data:
+    if loss_mode:
         assert report["passed"] is False
-        assert sorted(restart["failures"]) == [
-            "1 of 1 event(s) in aw-watcher-afk_h are gone after a restart",
-            "1 of 1 event(s) in aw-watcher-window_h are gone after a restart",
-        ]
+        expected = {
+            "all": [
+                "1 of 1 event(s) in aw-watcher-afk_h are gone after a restart",
+                "1 of 1 event(s) in aw-watcher-web-chrome_h are gone after a restart",
+                "1 of 1 event(s) in aw-watcher-window_h are gone after a restart",
+            ],
+            "web": ["1 of 1 event(s) in aw-watcher-web-chrome_h are gone after a restart"],
+            "import": ["research server imported the standard install's history after a restart"],
+        }
+        assert sorted(restart["failures"]) == expected[loss_mode]
     else:
         assert restart["failures"] == [], report
         assert report["passed"] is True, report
@@ -1444,3 +1470,15 @@ def test_restart_check_reads_back_the_first_runs_events(tmp_path, monkeypatch, l
 def test_restart_check_is_skipped_without_the_flag(tmp_path):
     args = e2e.parse_args([str(tmp_path)])
     assert args.restart_check is False and args.restart_settle == e2e.RESTART_SETTLE
+
+
+def test_restart_settle_crosses_the_datastore_commit_boundary(monkeypatch):
+    calls = []
+    monkeypatch.setattr(e2e.time, "sleep", lambda seconds: calls.append(("sleep", seconds)))
+    monkeypatch.setattr(e2e, "get_json", lambda url: calls.append(("get", url)))
+    e2e.settle_writes("http://localhost/api/0", 20)
+    assert calls == [
+        ("sleep", 20),
+        ("get", "http://localhost/api/0/buckets/"),
+        ("get", "http://localhost/api/0/buckets/"),
+    ]
