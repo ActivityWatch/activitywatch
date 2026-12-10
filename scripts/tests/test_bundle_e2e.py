@@ -233,6 +233,25 @@ def test_entry_point_that_never_serves_fails(tmp_path, monkeypatch):
     assert "Module aw-server not found" in report
 
 
+@pytest.mark.parametrize("suffix", [".zip", ".tar.gz"])
+def test_malformed_archive_replaces_stale_report(tmp_path, monkeypatch, suffix):
+    import json
+
+    artifact = tmp_path / ("bundle" + suffix)
+    artifact.write_bytes(b"not an archive")
+    report_path = tmp_path / "report.json"
+    report_path.write_text('{"passed": true, "previous_run": true}')
+    monkeypatch.setattr(e2e, "port_in_use", lambda port: False)
+    # Exercise the stdlib ZIP fallback even on hosts with system unzip.
+    monkeypatch.setattr(e2e.shutil, "which", lambda command: None)
+    assert e2e.main([
+        str(artifact), "--workdir", str(tmp_path / "work"), "--report", str(report_path),
+    ]) == 2
+    report = json.loads(report_path.read_text())
+    assert report["passed"] is False and report["setup_error"]
+    assert "previous_run" not in report
+
+
 def test_bundle_contains_finds_needle_across_chunk_boundary(tmp_path):
     f = tmp_path / "aw-server-rust"
     f.write_bytes(b"x" * 10 + b"research-study" + b"y" * 10)
@@ -794,6 +813,12 @@ def test_afk_events_following_the_schedule_pass():
     # The watcher backdates afk to the last input, so afk starts at ~T0+10.
     events = [_afk(T0 - 5, 15.0, "not-afk"), _afk(T0 + 10, 30.5, "afk"), _afk(T0 + 40.5, 9.5, "not-afk")]
     assert e2e.check_afk_events(events, AFK_LOG, timeout=15) == []
+
+
+def test_afk_contradictory_status_during_phase_is_rejected():
+    events = [_afk(T0 - 5, 55, "not-afk"), _afk(T0 + 10, 30, "afk")]
+    failures = e2e.check_afk_events(events, AFK_LOG, timeout=15)
+    assert any("conflicting" in failure for failure in failures)
 
 
 def test_afk_sliver_events_do_not_satisfy_a_phase():

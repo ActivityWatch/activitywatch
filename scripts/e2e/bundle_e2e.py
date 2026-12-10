@@ -1362,6 +1362,8 @@ def check_afk_events(
         overlap = sum(max(0.0, min(e, mid_hi) - max(s, mid_lo)) for s, e, t in spans if t == status)
         if overlap < min(1.0, mid_hi - mid_lo):
             failures.append(f"no {status!r} afk event covering {lo:.0f}-{hi:.0f}")
+        elif any(min(e, mid_hi) - max(s, mid_lo) >= 1 for s, e, t in spans if t != status):
+            failures.append(f"conflicting afk status during {status!r} phase {lo:.0f}-{hi:.0f}")
     return failures
 
 
@@ -1846,7 +1848,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         report = run(args)
         code = 0 if report["passed"] else 1
-    except (SetupError, subprocess.SubprocessError, OSError) as e:
+    except (SetupError, subprocess.SubprocessError, OSError, zipfile.BadZipFile, tarfile.TarError) as e:
         report = {"artifact": args.artifact, "passed": False, "setup_error": str(e)}
         code = 2
     text = json.dumps(report, indent=2, sort_keys=True)
