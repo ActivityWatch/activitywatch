@@ -628,7 +628,7 @@ def drive_windows_x11(titles: Sequence[str], dwell: float, rounds: int = 2) -> L
     seconds, taken after xdotool confirmed the activation (--sync).
     """
     if os.name == "nt" or sys.platform == "darwin" or not os.environ.get("DISPLAY"):
-        raise SetupError("the window driver needs an X11 DISPLAY (Linux only for now)")
+        raise SetupError("the window driver needs an X11 DISPLAY")
     for tool in ("xdotool", "xmessage", "xprop"):
         if not shutil.which(tool):
             raise SetupError(f"the window driver needs {tool} on PATH")
@@ -711,8 +711,13 @@ def drive_windows_macos(titles: Sequence[str], dwell: float, rounds: int = 2) ->
     except (OSError, subprocess.SubprocessError) as exc:
         detail = getattr(exc, "stderr", None) or str(exc)
         raise SetupError(f"macOS AppKit window driver failed: {detail}") from exc
+    return _parse_driver_log(result.stdout, titles, rounds, "macOS")
+
+
+def _parse_driver_log(stdout: str, titles: Sequence[str], rounds: int, label: str) -> List[Dict[str, object]]:
+    """Validate a native driver's JSON focus log: full sequence, increasing times."""
     try:
-        log = json.loads(result.stdout)
+        log = json.loads(stdout)
         expected = list(titles) * rounds + [None]
         if [row["title"] for row in log] != expected:
             raise ValueError("incomplete focus sequence")
@@ -720,8 +725,29 @@ def drive_windows_macos(titles: Sequence[str], dwell: float, rounds: int = 2) ->
         if any(end <= start for start, end in zip(times, times[1:])):
             raise ValueError("focus timestamps are not increasing")
     except (ValueError, KeyError, TypeError) as exc:
-        raise SetupError(f"macOS window driver returned an invalid log: {exc}") from exc
+        raise SetupError(f"{label} window driver returned an invalid log: {exc}") from exc
     return log
+
+
+def drive_windows_windows(titles: Sequence[str], dwell: float, rounds: int = 2) -> List[Dict[str, object]]:
+    """WinForms windows focused from PowerShell; each focus is confirmed via GetForegroundWindow."""
+    script = Path(__file__).with_name("windows_windows.ps1")
+    shell = shutil.which("powershell") or shutil.which("pwsh")
+    if not shell:
+        raise SetupError("the Windows window driver needs powershell on PATH")
+    try:
+        result = subprocess.run(
+            [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), str(dwell), str(rounds), *titles],
+            capture_output=True, text=True, timeout=60 + (dwell + 10) * len(titles) * rounds,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        partial = getattr(exc, "stderr", None) or b""
+        if isinstance(partial, bytes):
+            partial = partial.decode(errors="replace")
+        raise SetupError(f"Windows window driver failed: {exc} {partial.strip()[-500:]}") from exc
+    if result.returncode != 0:
+        raise SetupError(f"Windows window driver exited {result.returncode}: {result.stderr.strip()[:500]}")
+    return _parse_driver_log(result.stdout, titles, rounds, "Windows")
 
 
 def check_window_events(
@@ -795,7 +821,7 @@ def window_activity(
     window_ids = buckets.get("aw-watcher-window_") or []
     if not window_ids:
         return {"failures": ["no window bucket to check simulated activity against"]}
-    driver = drive_windows_macos if sys.platform == "darwin" else drive_windows_x11
+    driver = {"darwin": drive_windows_macos, "win32": drive_windows_windows}.get(sys.platform, drive_windows_x11)
     driver_log = driver(ACTIVITY_TITLES, dwell)
 
     def check(events, log):
@@ -1191,7 +1217,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         type=float,
         metavar="DWELL",
         help="Tier 1: focus three titled windows twice for DWELL seconds and require matching events. "
-        "Linux needs xdotool, xmessage and an EWMH window manager; macOS uses the Swift/AppKit driver.",
+        "Linux needs xdotool, xmessage and an EWMH window manager; macOS uses the Swift/AppKit driver; Windows uses the PowerShell/WinForms driver.",
     )
     p.add_argument(
         "--drive-afk",

@@ -582,7 +582,7 @@ def test_afk_config_is_written_for_both_editions(tmp_path):
     assert "idle-timeout-seconds = 15\n" in awatcher.read_text()
 
 
-@pytest.mark.parametrize("platform,driver", [("linux", "drive_windows_x11"), ("darwin", "drive_windows_macos")])
+@pytest.mark.parametrize("platform,driver", [("linux", "drive_windows_x11"), ("darwin", "drive_windows_macos"), ("win32", "drive_windows_windows")])
 def test_window_activity_dispatches_to_the_native_driver(monkeypatch, platform, driver):
     monkeypatch.setattr(e2e.sys, "platform", platform)
     log = [{"title": "alpha", "at": 1}, {"title": None, "at": 2}]
@@ -634,6 +634,53 @@ def test_macos_driver_classifies_focus_failure_as_setup(monkeypatch):
         e2e.drive_windows_macos(["alpha"], 10, rounds=1)
 
 
+def test_windows_driver_runs_the_powershell_script_and_returns_the_focus_log(monkeypatch):
+    import json
+    import subprocess
+    calls = []
+    expected = [{"title": "alpha", "at": 1}, {"title": None, "at": 11}]
+    def run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(expected), stderr="")
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: "powershell" if name == "powershell" else None)
+    monkeypatch.setattr(e2e.subprocess, "run", run)
+    assert e2e.drive_windows_windows(["alpha"], 10, rounds=1) == expected
+    cmd = calls[0][0]
+    assert cmd[0] == "powershell" and cmd[-3:] == ["10", "1", "alpha"]
+    assert Path(cmd[cmd.index("-File") + 1]).name == "windows_windows.ps1"
+    assert Path(cmd[cmd.index("-File") + 1]).is_file()
+    assert calls[0][1]["timeout"] > 10
+
+
+@pytest.mark.parametrize("output", ["not-json", "[]", '[{"title":"alpha","at":1}]'])
+def test_windows_driver_refuses_incomplete_logs(monkeypatch, output):
+    import subprocess
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: "powershell")
+    monkeypatch.setattr(
+        e2e.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=output, stderr="")
+    )
+    with pytest.raises(e2e.SetupError, match="log"):
+        e2e.drive_windows_windows(["alpha"], 10, rounds=1)
+
+
+def test_windows_driver_classifies_focus_failure_as_setup(monkeypatch):
+    import subprocess
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: "powershell")
+    monkeypatch.setattr(
+        e2e.subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 3, stdout="", stderr="window alpha never became the foreground window"),
+    )
+    with pytest.raises(e2e.SetupError, match="foreground"):
+        e2e.drive_windows_windows(["alpha"], 10, rounds=1)
+
+
+def test_windows_driver_needs_powershell(monkeypatch):
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: None)
+    with pytest.raises(e2e.SetupError, match="powershell"):
+        e2e.drive_windows_windows(["alpha"], 10, rounds=1)
+
+
 @pytest.mark.parametrize("app", ["qt", "tauri"])
 def test_tauri_research_privacy_checks_are_known_gaps(app, tmp_path, monkeypatch):
     """A leaky export fails Qt research but is a named known gap on Tauri."""
@@ -678,7 +725,7 @@ def test_tauri_research_still_fails_on_wrong_profile(tmp_path, monkeypatch):
 def test_raw_titles_are_a_known_gap_only_on_tauri_research(app, monkeypatch):
     log = [{"title": "a", "at": T0}, {"title": None, "at": T0 + 10}]
     leak = [_ev(T0, 10, "a")]
-    for driver in ("drive_windows_x11", "drive_windows_macos"):
+    for driver in ("drive_windows_x11", "drive_windows_macos", "drive_windows_windows"):
         monkeypatch.setattr(e2e, driver, lambda titles, dwell: log)
     monkeypatch.setattr(e2e, "poll_checked_events", lambda base, bucket, driven, check: (leak, check(leak, driven)))
     buckets = {"aw-watcher-window_": ["bucket"]}
@@ -692,7 +739,7 @@ def test_raw_titles_are_a_known_gap_only_on_tauri_research(app, monkeypatch):
 
 def test_tauri_research_missing_window_coverage_still_fails(monkeypatch):
     log = [{"title": "a", "at": T0}, {"title": None, "at": T0 + 10}]
-    for driver in ("drive_windows_x11", "drive_windows_macos"):
+    for driver in ("drive_windows_x11", "drive_windows_macos", "drive_windows_windows"):
         monkeypatch.setattr(e2e, driver, lambda titles, dwell: log)
     monkeypatch.setattr(e2e, "poll_checked_events", lambda base, bucket, driven, check: ([], check([], driven)))
 
