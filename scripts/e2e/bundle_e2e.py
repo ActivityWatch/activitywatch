@@ -148,6 +148,43 @@ def _extract_dmg(image: Path, dest: Path) -> None:
         subprocess.run(["hdiutil", "detach", str(mount), "-force"], check=False, stdout=subprocess.DEVNULL)
 
 
+def _install_inno(installer: Path, dest: Path) -> None:
+    """Run an Inno Setup installer silently, per user, into `dest` (as the Windows download does).
+
+    The installers declare `PrivilegesRequired=lowest`, so this needs no elevation. It
+    still writes the uninstall entry and Start Menu shortcut under the runner's real
+    profile; that is harmless on an ephemeral runner but not on a developer machine.
+    """
+    if os.name != "nt":
+        raise SetupError(f"{installer.name}: Inno Setup installers can only run on Windows")
+    log = dest.parent / f"{installer.stem}-install.log"
+    app_dir = dest / "installed"
+    proc = subprocess.run(
+        [
+            str(installer),
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/SP-",
+            "/CURRENTUSER",
+            "/NOICONS",
+            f"/DIR={app_dir}",
+            f"/LOG={log}",
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    if proc.returncode != 0 or not app_dir.is_dir():
+        tail = ""
+        try:
+            tail = " | ".join(log.read_text(errors="replace").splitlines()[-5:])
+        except OSError:
+            pass
+        raise SetupError(f"{installer.name}: installer exited {proc.returncode}; {tail or 'no install log'}")
+
+
 def unpack(artifact: Path, dest: Path) -> Path:
     """Unpack `artifact` under `dest` and return the root to search."""
     name = artifact.name
@@ -163,6 +200,9 @@ def unpack(artifact: Path, dest: Path) -> Path:
         return dest
     if name.endswith(".dmg"):
         _extract_dmg(artifact, dest)
+        return dest
+    if name.endswith("-setup.exe"):
+        _install_inno(artifact, dest)
         return dest
     if name.endswith(".AppImage"):
         target = dest / name
@@ -1280,7 +1320,7 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("artifact", help="release zip, .tar.gz, .AppImage, .dmg (macOS only), or an unpacked directory")
+    p.add_argument("artifact", help="release zip, .tar.gz, .AppImage, .dmg (macOS only), -setup.exe (Windows only), or an unpacked directory")
     p.add_argument("--app", choices=sorted(ENTRYPOINTS), help="default: from the file name")
     p.add_argument("--edition", choices=["standard", "research"], help="default: from the file name")
     p.add_argument("--port", type=int, help="default: 5600 standard, 5667 research")

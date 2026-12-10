@@ -1823,11 +1823,20 @@ jobs:
           fi
           # macOS ships bash 3.2: no mapfile, and empty arrays trip `set -u`.
           find dist -path '*/updater/*' -prune -o -type f -name "$pattern" -print | sort > e2e-artifacts.txt
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            # Windows users download either the zip or the Inno Setup installer.
+            # The installer lays files down differently (per-user, under a
+            # chosen directory), so boot it too.
+            find dist -path '*/updater/*' -prune -o -type f -name 'activitywatch*-setup.exe' -print | sort >> e2e-artifacts.txt
+          fi
           if [[ "$APP" == qt ]]; then
             # Each row downloads only its own build leg, so manylinux zips
             # appear only in the manylinux row.
             grep -v -e tauri e2e-artifacts.txt > e2e-qt.txt || true
             mv e2e-qt.txt e2e-artifacts.txt
+          else
+            grep -e tauri e2e-artifacts.txt > e2e-tauri.txt || true
+            mv e2e-tauri.txt e2e-artifacts.txt
           fi
           if [[ ! -s e2e-artifacts.txt && "$OPTIONAL" == true && "$GITHUB_REF" != refs/tags/* ]]; then
             echo "::notice::no $APP artifact matching $pattern under dist/; this leg was not built on this run"
@@ -1866,7 +1875,12 @@ jobs:
           while IFS= read -r a; do
             name="$(basename "$a")"
             echo "::group::$name"
-            python3 scripts/e2e/bundle_e2e.py "$a" --app "$APP" ${tier1[@]+"${tier1[@]}"} ${version[@]+"${version[@]}"} \
+            # An installer is booted (Tier 0) but not driven: the zip legs
+            # already cover the same files under Tier 1, and the install is
+            # what differs.
+            t1=(${tier1[@]+"${tier1[@]}"})
+            if [[ "$name" == *-setup.exe ]]; then t1=(); fi
+            python3 scripts/e2e/bundle_e2e.py "$a" --app "$APP" ${t1[@]+"${t1[@]}"} ${version[@]+"${version[@]}"} \
               --workdir "e2e/$name" --report "e2e/$name.json" < /dev/null || status=1
             echo "::endgroup::"
           done < e2e-artifacts.txt

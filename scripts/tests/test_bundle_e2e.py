@@ -3,6 +3,7 @@ import io
 import os
 import plistlib
 import stat
+import subprocess
 import sys
 import time
 import zipfile
@@ -251,6 +252,73 @@ def test_dmg_outside_macos_is_a_setup_error(tmp_path):
     f.write_bytes(b"")
     with pytest.raises(e2e.SetupError, match="macOS"):
         e2e.unpack(f, tmp_path / "out")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="setup.exe is runnable on Windows")
+def test_setup_exe_outside_windows_is_a_setup_error(tmp_path):
+    f = tmp_path / "activitywatch-v0.14.3-windows-x86_64-setup.exe"
+    f.write_bytes(b"")
+    with pytest.raises(e2e.SetupError, match="Windows"):
+        e2e.unpack(f, tmp_path / "out")
+
+
+def _fake_windows(monkeypatch, run):
+    """Make `_install_inno` believe it is on Windows for the duration of the fake installer only.
+
+    pathlib picks its flavour from os.name, so it must read "posix" everywhere else.
+    """
+
+    def wrapped(cmd, **kw):
+        monkeypatch.setattr(e2e.os, "name", "posix")
+        try:
+            return run(cmd, **kw)
+        finally:
+            monkeypatch.setattr(e2e.os, "name", "nt")
+
+    monkeypatch.setattr(e2e.subprocess, "run", wrapped)
+    monkeypatch.setattr(e2e.os, "name", "nt")
+
+
+def test_setup_exe_installs_silently_per_user_into_the_workdir(tmp_path, monkeypatch):
+    f = tmp_path / "activitywatch-v0.14.3-windows-x86_64-setup.exe"
+    f.write_bytes(b"")
+    seen = {}
+
+    def run(cmd, **kw):
+        seen["cmd"] = cmd
+        target = next(a for a in cmd if a.startswith("/DIR=")).removeprefix("/DIR=")
+        Path(target).mkdir(parents=True)
+        (Path(target) / "aw-qt.exe").write_bytes(b"")
+        (Path(target) / "aw-qt.exe").chmod(0o755)  # find_entrypoint checks the exec bit off Windows
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    _fake_windows(monkeypatch, run)
+    out = tmp_path / "work" / "unpacked"
+    try:
+        root = e2e.unpack(f, out)
+    finally:
+        monkeypatch.setattr(e2e.os, "name", "posix")
+    assert root == out
+    assert {"/VERYSILENT", "/CURRENTUSER", "/NORESTART", "/SUPPRESSMSGBOXES"} <= set(seen["cmd"])
+    assert f"/DIR={out / 'installed'}" in seen["cmd"]
+    assert e2e.find_entrypoint(root, "qt") == out / "installed" / "aw-qt.exe"
+
+
+def test_setup_exe_failure_reports_the_install_log(tmp_path, monkeypatch):
+    f = tmp_path / "activitywatch-v0.14.3-windows-x86_64-setup.exe"
+    f.write_bytes(b"")
+    out = tmp_path / "work" / "unpacked"
+
+    def run(cmd, **kw):
+        (out.parent / f"{f.stem}-install.log").write_text("line1\nRolling back changes.\n")
+        return subprocess.CompletedProcess(cmd, 5, "", "")
+
+    _fake_windows(monkeypatch, run)
+    with pytest.raises(e2e.SetupError, match="exited 5.*Rolling back"):
+        try:
+            e2e.unpack(f, out)
+        finally:
+            monkeypatch.setattr(e2e.os, "name", "posix")
 
 
 @pytest.mark.parametrize(
