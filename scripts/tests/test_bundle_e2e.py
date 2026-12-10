@@ -629,3 +629,43 @@ def test_macos_driver_classifies_focus_failure_as_setup(monkeypatch):
     monkeypatch.setattr(e2e.subprocess, "run", fail)
     with pytest.raises(e2e.SetupError, match="activate"):
         e2e.drive_windows_macos(["alpha"], 10, rounds=1)
+
+
+@pytest.mark.parametrize("app", ["qt", "tauri"])
+def test_tauri_research_privacy_checks_are_known_gaps(app, tmp_path, monkeypatch):
+    """A leaky export fails Qt research but is a named known gap on Tauri."""
+    import io
+
+    home = tmp_path / "home"
+    database = home / ".local" / "share" / "activitywatch-research" / "aw-server-rust" / "sqlite.db"
+    database.parent.mkdir(parents=True)
+    database.write_bytes(b"db")
+    monkeypatch.setattr(e2e.socket, "gethostname", lambda: "leaky-host")
+    monkeypatch.setattr(e2e, "get_json", lambda url, timeout=3.0: {"profile": "research"})
+    monkeypatch.setattr(e2e.urllib.request, "urlopen", lambda url, timeout=30: io.BytesIO(b'{"leaky-host": 1}'))
+    monkeypatch.setattr(e2e, "http_status", lambda url, timeout=10.0: (200, "text/csv"))
+    monkeypatch.setattr(e2e, "bundle_contains", lambda root, needle: True)
+    buckets = {"aw-watcher-afk_": ["aw-watcher-afk_leaky-host"]}
+
+    result = e2e.research_checks("http://127.0.0.1:5667/api/0", tmp_path, home, buckets, app)
+
+    privacy = [*result["failures"], *result["known_gaps"]]
+    assert any("real hostname" in f for f in privacy)
+    assert any("CSV export" in f for f in privacy)
+    if app == "tauri":
+        assert result["failures"] == []
+        assert len(result["known_gaps"]) == len(privacy)
+    else:
+        assert result["known_gaps"] == []
+
+
+def test_tauri_research_still_fails_on_wrong_profile(tmp_path, monkeypatch):
+    import io
+
+    monkeypatch.setattr(e2e, "get_json", lambda url, timeout=3.0: {"profile": "default"})
+    monkeypatch.setattr(e2e.urllib.request, "urlopen", lambda url, timeout=30: io.BytesIO(b"{}"))
+    monkeypatch.setattr(e2e, "bundle_contains", lambda root, needle: True)
+
+    result = e2e.research_checks("http://127.0.0.1:5667/api/0", tmp_path, tmp_path, {}, "tauri")
+
+    assert any("profile" in f for f in result["failures"])
