@@ -3,12 +3,14 @@ on:
   pull_request:
     paths:
       - 'scripts/e2e/**'
+      - 'scripts/package/package-appimage.sh'
       - 'scripts/tests/test_bundle_e2e.py'
       - '.github/workflows/bundle-e2e-tests.yml'
   push:
     branches: [master]
     paths:
       - 'scripts/e2e/**'
+      - 'scripts/package/package-appimage.sh'
       - 'scripts/tests/test_bundle_e2e.py'
       - '.github/workflows/bundle-e2e-tests.yml'
 permissions:

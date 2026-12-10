@@ -1799,6 +1799,19 @@ jobs:
           DISPLAY=:99 openbox > /tmp/openbox.log 2>&1 &
           echo "DISPLAY=:99" >> "$GITHUB_ENV"
 
+      - name: Install the Linux ARM browser
+        # Chrome for Testing has no Linux ARM build. Playwright distributes
+        # Chromium for arm64, so the bundled-web-UI check needs no image default.
+        if: runner.os == 'Linux' && runner.arch == 'ARM64' && (github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/'))
+        run: |
+          python3 -m pip install playwright==1.58.0
+          python3 -m playwright install --with-deps chromium
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              print(f"AW_E2E_BROWSER={p.chromium.executable_path}")
+          PY
+
       - name: Fetch the browser extension and a browser that loads it
         # Tier 1 on Linux also loads the latest published aw-watcher-web
         # against the bundled server. Branded Chrome ignores --load-extension
