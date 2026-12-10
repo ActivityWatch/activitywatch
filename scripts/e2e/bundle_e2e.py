@@ -1025,8 +1025,13 @@ def check_afk_events(
             failures.append(f"{status!r} phase too short to check ({hi - lo:.1f}s)")
             continue
         mid_lo, mid_hi = lo + 1, hi - 1
-        if not any(t == status and s <= mid_hi and e >= mid_lo for s, e, t in spans):
-            failures.append(f"no {status!r} afk event during {lo:.0f}-{hi:.0f}")
+        # Touching the interior is not enough: a watcher that records an instant of
+        # the right status and stops would pass. Require a second of overlap. Not the
+        # whole interior, because the afk watcher polls every 5s, so an event can start
+        # that long after the input that caused it.
+        overlap = sum(max(0.0, min(e, mid_hi) - max(s, mid_lo)) for s, e, t in spans if t == status)
+        if overlap < min(1.0, mid_hi - mid_lo):
+            failures.append(f"no {status!r} afk event covering {lo:.0f}-{hi:.0f}")
     return failures
 
 
