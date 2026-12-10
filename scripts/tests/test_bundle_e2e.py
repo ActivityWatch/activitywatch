@@ -136,6 +136,24 @@ def test_unpacked_zip_keeps_exec_bits(tmp_path):
     assert e2e.find_entrypoint(root, "qt") == root / "activitywatch" / "aw-qt"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="exec bits are POSIX-only")
+def test_zip_fallback_permissions_stay_on_the_sanitized_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(e2e.shutil, "which", lambda _: None)
+    victim = tmp_path / "victim"
+    victim.write_text("outside")
+    victim.chmod(0o600)
+    archive = tmp_path / "bundle.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        info = zipfile.ZipInfo("../victim")
+        info.external_attr = (stat.S_IFREG | 0o755) << 16
+        zf.writestr(info, "inside")
+    root = e2e.unpack(archive, tmp_path / "out")
+    assert victim.read_text() == "outside"
+    assert stat.S_IMODE(victim.stat().st_mode) == 0o600
+    assert (root / "victim").read_text() == "inside"
+    assert stat.S_IMODE((root / "victim").stat().st_mode) == 0o755
+
+
 def test_unsupported_artifact_is_a_setup_error(tmp_path):
     f = tmp_path / "activitywatch-v0.14.3-linux-x86_64.rpm"
     f.write_bytes(b"")
@@ -353,7 +371,12 @@ def test_deb_installs_then_links_the_entry_point(tmp_path, monkeypatch):
         calls.append(cmd)
         out = ""
         if "dpkg-deb" in cmd:
-            out = "aw-tauri\n"
+            if "--extract" in cmd:
+                preset = Path(cmd[-1]) / "usr" / "share" / "activitywatch" / "webui.js"
+                preset.parent.mkdir(parents=True)
+                preset.write_bytes(e2e.RESEARCH_PRESET_ID)
+            else:
+                out = "aw-tauri\n"
         elif "dpkg" in cmd:
             out = f"/usr/bin\n{exe}\n"
         return subprocess.CompletedProcess(cmd, 0, out, "")
@@ -367,6 +390,7 @@ def test_deb_installs_then_links_the_entry_point(tmp_path, monkeypatch):
     assert install[-2:] == ["-y", str(f.resolve())]
     assert (root / "installed" / "aw-tauri").resolve() == exe.resolve()
     assert e2e.find_entrypoint(root, "tauri").name == "aw-tauri"
+    assert e2e.bundle_contains(root, e2e.RESEARCH_PRESET_ID)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX geteuid")

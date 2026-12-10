@@ -111,10 +111,10 @@ def _extract_zip(archive: Path, dest: Path) -> None:
         return
     with zipfile.ZipFile(archive) as zf:
         for info in zf.infolist():
-            zf.extract(info, dest)
+            extracted = zf.extract(info, dest)
             mode = info.external_attr >> 16
             if mode and not info.is_dir():
-                os.chmod(dest / info.filename, stat.S_IMODE(mode))
+                os.chmod(extracted, stat.S_IMODE(mode))
 
 
 def _extract_tar(tf: tarfile.TarFile, dest: Path) -> None:
@@ -209,6 +209,9 @@ def _install_deb(package: Path, dest: Path) -> None:
     )
     if proc.returncode != 0:
         raise SetupError(f"{package.name}: apt-get exited {proc.returncode}; {' | '.join(proc.stderr.splitlines()[-4:])}")
+    # Keep a payload copy for static checks (notably the research web UI
+    # preset). Launch still uses the installed entry point and system modules.
+    subprocess.run(["dpkg-deb", "--extract", str(package), str(dest / "payload")], check=True)
     listing = subprocess.run(["dpkg", "-L", name], capture_output=True, text=True, check=True).stdout.splitlines()
     link_dir = dest / "installed"
     link_dir.mkdir(parents=True, exist_ok=True)
