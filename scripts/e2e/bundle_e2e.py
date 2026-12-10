@@ -987,29 +987,56 @@ def extension_browser_args(browser: str, extension: Path, profile: Path) -> List
     ]
 
 
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def open_tab(devtools: str, url: str) -> None:
+    """Open `url` in a new tab of the running browser and bring it to the front (DevTools HTTP API)."""
+    req = urllib.request.Request(f"{devtools}/json/new?{url}", method="PUT")
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        target = json.load(resp)
+    with urllib.request.urlopen(f"{devtools}/json/activate/{target['id']}", timeout=10):
+        pass
+
+
 def drive_web_extension(
     browser: str, extension: Path, workdir: Path, urls: Dict[str, str], dwell: float
 ) -> List[Dict[str, object]]:
     """Open each page in turn in one headful browser profile with the extension loaded.
 
-    The first launch installs the extension (Chromium builds enable collection
-    on install) and opens the first page; each later launch with the same
-    profile hands its URL to the running browser, which opens it in a new
-    active tab. The browser is stopped before returning.
+    The launch installs the extension (Chromium builds enable collection on
+    install) and opens the first page; each later page opens in a new active
+    tab through the DevTools HTTP endpoint. The browser is stopped before
+    returning.
     """
+    port = free_port()
     args = extension_browser_args(browser, extension, workdir / "browser-profile")
+    args.append(f"--remote-debugging-port={port}")
+    devtools = f"http://127.0.0.1:{port}"
     log_path = workdir / "browser-output.log"
     driver_log: List[Dict[str, object]] = []
     items = list(urls.items())
     with open(log_path, "ab") as log:
         proc = subprocess.Popen(args + ["--new-window", items[0][1]], stdout=log, stderr=subprocess.STDOUT)
         try:
+            deadline = time.monotonic() + 30
+            while True:
+                try:
+                    get_json(f"{devtools}/json/version")
+                    break
+                except (urllib.error.URLError, OSError, ValueError):
+                    if proc.poll() is not None or time.monotonic() >= deadline:
+                        raise SetupError(f"browser DevTools endpoint did not come up; see {log_path}")
+                    time.sleep(0.5)
             driver_log.append({"title": items[0][0], "url": items[0][1], "at": time.time()})
             time.sleep(dwell)
             for title, url in items[1:]:
                 if proc.poll() is not None:
                     raise SetupError(f"browser exited {proc.returncode} during the extension drive; see {log_path}")
-                subprocess.run(args + [url], stdout=log, stderr=subprocess.STDOUT, timeout=30, check=False)
+                open_tab(devtools, url)
                 driver_log.append({"title": title, "url": url, "at": time.time()})
                 time.sleep(dwell)
         finally:
