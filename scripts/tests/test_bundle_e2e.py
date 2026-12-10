@@ -132,7 +132,7 @@ def test_unpacked_zip_keeps_exec_bits(tmp_path):
 
 
 def test_unsupported_artifact_is_a_setup_error(tmp_path):
-    f = tmp_path / "activitywatch-v0.14.3-linux-x86_64.deb"
+    f = tmp_path / "activitywatch-v0.14.3-linux-x86_64.rpm"
     f.write_bytes(b"")
     with pytest.raises(e2e.SetupError, match="unsupported"):
         e2e.unpack(f, tmp_path / "out")
@@ -319,6 +319,62 @@ def test_setup_exe_failure_reports_the_install_log(tmp_path, monkeypatch):
             e2e.unpack(f, out)
         finally:
             monkeypatch.setattr(e2e.os, "name", "posix")
+
+
+def test_deb_refuses_a_system_install_without_the_opt_in(tmp_path, monkeypatch):
+    f = tmp_path / "activitywatch-tauri-v0.14.3-linux-x86_64.deb"
+    f.write_bytes(b"")
+    monkeypatch.setattr(e2e.sys, "platform", "linux")
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.delenv("AW_E2E_ALLOW_SYSTEM_INSTALL", raising=False)
+    with pytest.raises(e2e.SetupError, match="AW_E2E_ALLOW_SYSTEM_INSTALL"):
+        e2e.unpack(f, tmp_path / "out")
+
+
+def test_deb_installs_then_links_the_entry_point(tmp_path, monkeypatch):
+    f = tmp_path / "activitywatch-tauri-v0.14.3-linux-x86_64.deb"
+    f.write_bytes(b"")
+    exe = tmp_path / "usr" / "bin" / "aw-tauri"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"")
+    exe.chmod(0o755)
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        out = ""
+        if "dpkg-deb" in cmd:
+            out = "aw-tauri\n"
+        elif "dpkg" in cmd:
+            out = f"/usr/bin\n{exe}\n"
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    monkeypatch.setattr(e2e.sys, "platform", "linux")
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setenv("AW_E2E_ALLOW_SYSTEM_INSTALL", "1")
+    monkeypatch.setattr(e2e.subprocess, "run", run)
+    root = e2e.unpack(f, tmp_path / "out")
+    install = next(c for c in calls if "apt-get" in c)
+    assert install[-2:] == ["-y", str(f.resolve())]
+    assert (root / "installed" / "aw-tauri").resolve() == exe.resolve()
+    assert e2e.find_entrypoint(root, "tauri").name == "aw-tauri"
+
+
+def test_deb_install_failure_reports_apt_output(tmp_path, monkeypatch):
+    f = tmp_path / "activitywatch-v0.14.3-linux-x86_64.deb"
+    f.write_bytes(b"")
+
+    def run(cmd, **kw):
+        if "apt-get" in cmd:
+            return subprocess.CompletedProcess(cmd, 100, "", "E: Unable to locate package\n")
+        return subprocess.CompletedProcess(cmd, 0, "activitywatch\n", "")
+
+    monkeypatch.setattr(e2e.sys, "platform", "linux")
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setenv("AW_E2E_ALLOW_SYSTEM_INSTALL", "1")
+    monkeypatch.setattr(e2e.subprocess, "run", run)
+    with pytest.raises(e2e.SetupError, match="apt-get exited 100.*Unable to locate"):
+        e2e.unpack(f, tmp_path / "out")
 
 
 @pytest.mark.parametrize(

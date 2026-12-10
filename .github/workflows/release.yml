@@ -1803,6 +1803,7 @@ jobs:
         env:
           APP: ${{ matrix.app }}
           OPTIONAL: ${{ matrix.optional || false }}
+          AW_E2E_ALLOW_SYSTEM_INSTALL: '1'
         run: |
           set -euo pipefail
           # The user-facing archive per platform: the zip, except Tauri on
@@ -1828,6 +1829,12 @@ jobs:
             # The installer lays files down differently (per-user, under a
             # chosen directory), so boot it too.
             find dist -path '*/updater/*' -prune -o -type f -name 'activitywatch*-setup.exe' -print | sort >> e2e-artifacts.txt
+          fi
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            # The .deb installs where a user's would (aw-tauri reads its modules
+            # from /usr/lib/aw-tauri), so it needs the opt-in below: this runner
+            # is thrown away.
+            find dist -path '*/updater/*' -prune -o -type f -name 'activitywatch*-linux-*.deb' -print | sort >> e2e-artifacts.txt
           fi
           if [[ "$APP" == qt ]]; then
             # Each row downloads only its own build leg, so manylinux zips
@@ -1879,9 +1886,14 @@ jobs:
             # already cover the same files under Tier 1, and the install is
             # what differs.
             t1=(${tier1[@]+"${tier1[@]}"})
-            if [[ "$name" == *-setup.exe ]]; then t1=(); fi
+            if [[ "$name" == *-setup.exe || "$name" == *.deb ]]; then t1=(); fi
             python3 scripts/e2e/bundle_e2e.py "$a" --app "$APP" ${t1[@]+"${t1[@]}"} ${version[@]+"${version[@]}"} \
               --workdir "e2e/$name" --report "e2e/$name.json" < /dev/null || status=1
+            if [[ "$name" == *.deb ]]; then
+              # Standard and research debs share a package name; apt would treat
+              # the second as already installed.
+              sudo apt-get purge -y "$(dpkg-deb -f "$a" Package)" > /dev/null || true
+            fi
             echo "::endgroup::"
           done < e2e-artifacts.txt
           exit "$status"

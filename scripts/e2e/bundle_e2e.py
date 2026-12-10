@@ -185,6 +185,41 @@ def _install_inno(installer: Path, dest: Path) -> None:
         raise SetupError(f"{installer.name}: installer exited {proc.returncode}; {tail or 'no install log'}")
 
 
+def _install_deb(package: Path, dest: Path) -> None:
+    """`apt-get install` a .deb system-wide, then link its entry point under `dest`.
+
+    aw-tauri finds its modules under /usr/lib/aw-tauri, so the package has to be
+    installed where a user's would be. That changes the host, so it is refused
+    unless AW_E2E_ALLOW_SYSTEM_INSTALL=1 (set on the release E2E's throwaway runners).
+    """
+    if sys.platform != "linux" or not shutil.which("apt-get"):
+        raise SetupError(f"{package.name}: .deb packages can only be installed on Debian/Ubuntu")
+    if os.environ.get("AW_E2E_ALLOW_SYSTEM_INSTALL") != "1":
+        raise SetupError(f"{package.name}: installing a .deb changes the host; set AW_E2E_ALLOW_SYSTEM_INSTALL=1 on a throwaway machine")
+    sudo = [] if os.geteuid() == 0 else ["sudo", "-n"]
+    name = subprocess.run(
+        ["dpkg-deb", "-f", str(package), "Package"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    proc = subprocess.run(
+        [*sudo, "apt-get", "install", "-y", str(package.resolve())],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    if proc.returncode != 0:
+        raise SetupError(f"{package.name}: apt-get exited {proc.returncode}; {' | '.join(proc.stderr.splitlines()[-4:])}")
+    listing = subprocess.run(["dpkg", "-L", name], capture_output=True, text=True, check=True).stdout.splitlines()
+    link_dir = dest / "installed"
+    link_dir.mkdir(parents=True, exist_ok=True)
+    entry_names = {n for names in ENTRYPOINTS.values() for n in names}
+    found = [Path(f) for f in listing if Path(f).name in entry_names and Path(f).is_file()]
+    if not found:
+        raise SetupError(f"{package.name}: installed package {name} lists no {'/'.join(sorted(entry_names))} executable")
+    for exe in found:
+        (link_dir / exe.name).symlink_to(exe)
+
+
 def unpack(artifact: Path, dest: Path) -> Path:
     """Unpack `artifact` under `dest` and return the root to search."""
     name = artifact.name
@@ -203,6 +238,9 @@ def unpack(artifact: Path, dest: Path) -> Path:
         return dest
     if name.endswith("-setup.exe"):
         _install_inno(artifact, dest)
+        return dest
+    if name.endswith(".deb"):
+        _install_deb(artifact, dest)
         return dest
     if name.endswith(".AppImage"):
         target = dest / name
@@ -1320,7 +1358,7 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("artifact", help="release zip, .tar.gz, .AppImage, .dmg (macOS only), -setup.exe (Windows only), or an unpacked directory")
+    p.add_argument("artifact", help="release zip, .tar.gz, .AppImage, .dmg (macOS only), -setup.exe (Windows only), .deb (Debian/Ubuntu, needs AW_E2E_ALLOW_SYSTEM_INSTALL=1), or an unpacked directory")
     p.add_argument("--app", choices=sorted(ENTRYPOINTS), help="default: from the file name")
     p.add_argument("--edition", choices=["standard", "research"], help="default: from the file name")
     p.add_argument("--port", type=int, help="default: 5600 standard, 5667 research")
