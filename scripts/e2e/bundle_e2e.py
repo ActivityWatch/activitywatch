@@ -428,7 +428,12 @@ def seed_standard_install(home: Path, platform: str = sys.platform) -> None:
         data = home / ".local" / "share"
     server = data / "activitywatch" / "aw-server"
     server.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(str(server / "peewee-sqlite.v2.db"))
+    db_path = server / "peewee-sqlite.v2.db"
+    if db_path.exists():
+        # Do not overwrite evidence or reuse history that a previous research
+        # launch may already have imported. A new run needs a fresh seed.
+        raise SetupError(f"standard-install seed already exists at {db_path}; use a fresh --workdir")
+    db = sqlite3.connect(str(db_path))
     try:
         with db:
             db.execute(

@@ -451,6 +451,35 @@ def test_untouched_standard_install_has_no_changes(tmp_path):
     assert e2e.snapshot_changes(before, e2e.snapshot_standard_dirs(tmp_path)) == []
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows does not seed an isolated standard install")
+def test_reused_research_workdir_writes_fresh_setup_report(tmp_path, monkeypatch):
+    import json
+
+    entry = tmp_path / "bundle" / "activitywatch" / "aw-qt"
+    entry.parent.mkdir(parents=True)
+    entry.touch()
+    entry.chmod(0o755)
+    workdir = tmp_path / "work"
+    home = workdir / "home"
+    e2e.seed_standard_install(home)
+    before = e2e.snapshot_standard_dirs(home)
+    report_path = tmp_path / "report.json"
+    report_path.write_text('{"passed": true, "previous_run": true}')
+    monkeypatch.setattr(e2e, "port_in_use", lambda port: False)
+    def unexpected_launch(*args, **kwargs):
+        pytest.fail("a reused research seed must be rejected before launch")
+    monkeypatch.setattr(e2e, "launch", unexpected_launch)
+    assert e2e.main([
+        str(tmp_path / "bundle"), "--edition", "research", "--workdir", str(workdir),
+        "--report", str(report_path),
+    ]) == 2
+    report = json.loads(report_path.read_text())
+    assert report["passed"] is False
+    assert "fresh --workdir" in report["setup_error"]
+    assert "previous_run" not in report
+    assert e2e.snapshot_standard_dirs(home) == before
+
+
 def test_standard_install_writes_are_reported(tmp_path):
     e2e.seed_standard_install(tmp_path, platform="darwin")
     server = tmp_path / "Library" / "Application Support" / "activitywatch" / "aw-server"
