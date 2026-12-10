@@ -53,7 +53,7 @@ import zipfile
 from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 STANDARD_PORT = 5600
 RESEARCH_PORT = 5667
@@ -860,7 +860,9 @@ def poll_checked_events(base: str, bucket_id: str, driver_log, check, wait: floa
         time.sleep(2)
 
 
-def write_afk_config(home: Path, timeout: float, poll_time: float = 1) -> List[Path]:
+def write_afk_config(
+    home: Path, timeout: float, poll_time: float = 1, local_appdata: Optional[Path] = None
+) -> List[Path]:
     """Shorten the AFK timeout (default 180s) in the isolated home.
 
     Written before launch for aw-watcher-afk (Qt bundles, both editions' config
@@ -875,6 +877,21 @@ def write_afk_config(home: Path, timeout: float, poll_time: float = 1) -> List[P
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
         written.append(path)
+    # Windows: the Python watchers resolve their config dir from the redirected
+    # %LOCALAPPDATA% (home/AppData/Local; measured on a hosted runner, where the
+    # default file under the real dir was ignored). Other modules use the real
+    # known folder, so write both. Hosted runners are fresh VMs.
+    local_dirs = [local_appdata] if local_appdata is not None else []
+    if local_appdata is None and os.name == "nt":
+        local_dirs = [home / "AppData" / "Local"]
+        if os.environ.get("LOCALAPPDATA"):
+            local_dirs.append(Path(os.environ["LOCALAPPDATA"]))
+    for base in local_dirs:
+        for root in ("activitywatch", "activitywatch-research"):
+            path = base / root / root / "aw-watcher-afk" / "aw-watcher-afk.toml"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+            written.append(path)
     awatcher = home / ".config" / "awatcher" / "config.toml"
     awatcher.parent.mkdir(parents=True, exist_ok=True)
     awatcher.write_text(
@@ -885,32 +902,61 @@ def write_afk_config(home: Path, timeout: float, poll_time: float = 1) -> List[P
     return written
 
 
-def drive_afk_x11(timeout: float, active: float = 10, margin: float = 15) -> List[Dict[str, object]]:
-    """Move the pointer for `active`s, idle past `timeout`, then move again.
+def _afk_schedule(burst: Callable[[float], None], timeout: float, active: float, margin: float) -> List[Dict[str, object]]:
+    """Input for `active`s, idle past `timeout`, input again; return the phase log.
 
-    Returns the driver log: {"title": "not-afk"|"afk"|None, "at"} per phase,
-    in the same shape check_events() reads.
+    The log has {"title": "not-afk"|"afk"|None, "at"} per phase, in the same
+    shape check_events() reads.
     """
-    if not os.environ.get("DISPLAY") or not shutil.which("xdotool"):
-        raise SetupError("the AFK driver needs xdotool and an X11 DISPLAY")
-
-    def burst() -> None:
-        end = time.monotonic() + active
-        x = 100
-        while time.monotonic() < end:
-            x = 300 if x == 100 else 100
-            subprocess.run(["xdotool", "mousemove", str(x), str(x)], check=True, timeout=10)
-            time.sleep(0.5)
-
     log: List[Dict[str, object]] = []
     log.append({"title": "not-afk", "at": time.time()})
-    burst()
+    burst(active)
     log.append({"title": "afk", "at": time.time()})
     time.sleep(timeout + margin)
     log.append({"title": "not-afk", "at": time.time()})
-    burst()
+    burst(active)
     log.append({"title": None, "at": time.time()})
     return log
+
+
+def _burst_x11(active: float) -> None:
+    end = time.monotonic() + active
+    x = 100
+    while time.monotonic() < end:
+        x = 300 if x == 100 else 100
+        subprocess.run(["xdotool", "mousemove", str(x), str(x)], check=True, timeout=10)
+        time.sleep(0.5)
+
+
+def _burst_windows(active: float) -> None:
+    """Relative pointer moves through mouse_event, which count as user input.
+
+    SetCursorPos does not update GetLastInputInfo; injected input does.
+    """
+    import ctypes
+
+    mouse_event = ctypes.windll.user32.mouse_event  # type: ignore[attr-defined]
+    move = 0x0001  # MOUSEEVENTF_MOVE
+    end = time.monotonic() + active
+    dx = 40
+    while time.monotonic() < end:
+        dx = -dx
+        mouse_event(move, dx, dx, 0, 0)
+        time.sleep(0.5)
+
+
+def drive_afk_x11(timeout: float, active: float = 10, margin: float = 15) -> List[Dict[str, object]]:
+    """Move the pointer for `active`s, idle past `timeout`, then move again."""
+    if not os.environ.get("DISPLAY") or not shutil.which("xdotool"):
+        raise SetupError("the AFK driver needs xdotool and an X11 DISPLAY")
+    return _afk_schedule(_burst_x11, timeout, active, margin)
+
+
+def drive_afk_windows(timeout: float, active: float = 10, margin: float = 15) -> List[Dict[str, object]]:
+    """The same schedule with injected pointer moves on the interactive Windows session."""
+    if os.name != "nt":
+        raise SetupError("the Windows AFK driver only runs on Windows")
+    return _afk_schedule(_burst_windows, timeout, active, margin)
 
 
 def check_afk_events(
@@ -953,7 +999,7 @@ def afk_activity(base: str, buckets: Dict[str, List[str]], timeout: float) -> Di
     afk_ids = buckets.get("aw-watcher-afk_") or []
     if not afk_ids:
         return {"failures": ["no afk bucket to check simulated input against"]}
-    driver_log = drive_afk_x11(timeout)
+    driver_log = (drive_afk_windows if sys.platform == "win32" else drive_afk_x11)(timeout)
     events, failures = poll_checked_events(
         base, afk_ids[0], driver_log, lambda ev, log: check_afk_events(ev, log, timeout)
     )
@@ -1223,8 +1269,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--drive-afk",
         type=float,
         metavar="TIMEOUT",
-        help="Tier 1 (Linux/X11): set aw-watcher-afk's timeout to TIMEOUT seconds, then move the pointer, "
-        "idle past the timeout and move again, and require not-afk/afk/not-afk events (needs xdotool)",
+        help="Tier 1 (Linux/X11 and Windows): set aw-watcher-afk's timeout to TIMEOUT seconds, then move the pointer, "
+        "idle past the timeout and move again, and require not-afk/afk/not-afk events (Linux needs xdotool)",
     )
     p.add_argument(
         "--check-web-ui",

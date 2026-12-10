@@ -582,6 +582,44 @@ def test_afk_config_is_written_for_both_editions(tmp_path):
     assert "idle-timeout-seconds = 15\n" in awatcher.read_text()
 
 
+def test_afk_config_also_lands_in_the_windows_known_folder(tmp_path):
+    local = tmp_path / "Local"
+    paths = e2e.write_afk_config(tmp_path / "home", 15, local_appdata=local)
+    std = local / "activitywatch" / "activitywatch" / "aw-watcher-afk" / "aw-watcher-afk.toml"
+    research = local / "activitywatch-research" / "activitywatch-research" / "aw-watcher-afk" / "aw-watcher-afk.toml"
+    assert std in paths and research in paths
+    assert "timeout = 15\n" in research.read_text()
+    # aw-awatcher stays last so callers can still unpack it.
+    assert paths[-1].name == "config.toml"
+
+
+def test_afk_schedule_is_input_idle_input(monkeypatch):
+    slept = []
+    monkeypatch.setattr(e2e.time, "sleep", slept.append)
+    bursts = []
+    log = e2e._afk_schedule(bursts.append, timeout=20, active=10, margin=15)
+    assert [step["title"] for step in log] == ["not-afk", "afk", "not-afk", None]
+    assert bursts == [10, 10]
+    assert slept == [35]
+
+
+def test_windows_afk_driver_refuses_other_platforms(monkeypatch):
+    monkeypatch.setattr(e2e.os, "name", "posix")
+    with pytest.raises(e2e.SetupError):
+        e2e.drive_afk_windows(20)
+
+
+@pytest.mark.parametrize("platform,driver", [("linux", "drive_afk_x11"), ("win32", "drive_afk_windows")])
+def test_afk_activity_dispatches_to_the_native_driver(monkeypatch, platform, driver):
+    monkeypatch.setattr(e2e.sys, "platform", platform)
+    log = [{"title": "not-afk", "at": 1}, {"title": None, "at": 2}]
+    seen = []
+    monkeypatch.setattr(e2e, driver, lambda timeout: seen.append(timeout) or log, raising=False)
+    monkeypatch.setattr(e2e, "poll_checked_events", lambda *a, **k: ([], []))
+    out = e2e.afk_activity("http://x", {"aw-watcher-afk_": ["aw-watcher-afk_h"]}, 20)
+    assert seen == [20] and out["failures"] == []
+
+
 @pytest.mark.parametrize("platform,driver", [("linux", "drive_windows_x11"), ("darwin", "drive_windows_macos"), ("win32", "drive_windows_windows")])
 def test_window_activity_dispatches_to_the_native_driver(monkeypatch, platform, driver):
     monkeypatch.setattr(e2e.sys, "platform", platform)
