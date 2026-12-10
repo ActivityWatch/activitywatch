@@ -625,7 +625,7 @@ def test_packaged_qt_apprun_forwards_shutdown_to_the_app(tmp_path):
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
-            pass
+            pass  # successful shutdown already removed the process group
         proc.wait(timeout=10)
 
 
@@ -755,6 +755,18 @@ def test_afk_events_following_the_schedule_pass():
     # The watcher backdates afk to the last input, so afk starts at ~T0+10.
     events = [_afk(T0 - 5, 15.0, "not-afk"), _afk(T0 + 10, 30.5, "afk"), _afk(T0 + 40.5, 9.5, "not-afk")]
     assert e2e.check_afk_events(events, AFK_LOG, timeout=15) == []
+
+
+@pytest.mark.parametrize("continuous_status", ["not-afk", "afk"])
+def test_afk_contradictory_statuses_cannot_satisfy_the_schedule(continuous_status):
+    events = [
+        _afk(T0 - 5, 15.0, "not-afk"),
+        _afk(T0 + 10, 30.5, "afk"),
+        _afk(T0 + 40.5, 9.5, "not-afk"),
+        _afk(T0, 50.0, continuous_status),
+    ]
+    failures = e2e.check_afk_events(events, AFK_LOG, timeout=15)
+    assert any("contradictory" in f for f in failures)
 
 
 def test_afk_sliver_events_do_not_satisfy_a_phase():

@@ -1354,6 +1354,12 @@ def check_afk_events(
         overlap = sum(max(0.0, min(e, mid_hi) - max(s, mid_lo)) for s, e, t in spans if t == status)
         if overlap < min(1.0, mid_hi - mid_lo):
             failures.append(f"no {status!r} afk event covering {lo:.0f}-{hi:.0f}")
+            continue
+        # Check the same interior, not transition boundaries where polling can
+        # lag. A contradictory status cannot be rescued by a matching event.
+        opposite = "afk" if status == "not-afk" else "not-afk"
+        if any(min(e, mid_hi) > max(s, mid_lo) for s, e, t in spans if t == opposite):
+            failures.append(f"contradictory {opposite!r} afk event during {status!r} phase {lo:.0f}-{hi:.0f}")
     return failures
 
 
