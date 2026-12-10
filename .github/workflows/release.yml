@@ -1842,8 +1842,8 @@ jobs:
           # input/idle/input schedule, and check the watcher buckets. Linux
           # covers Qt and Tauri (aw-awatcher). It also opens the bundled web UI
           # in the runner's headless Chrome and requires the Buckets page to
-          # list those buckets. macOS Qt has window activity and Windows Qt has window and
-          # AFK activity; the macOS AFK driver, macOS/Windows Tauri and the macOS/Windows browser
+          # list those buckets. macOS and Windows Qt have window and AFK activity;
+          # macOS/Windows Tauri and the macOS/Windows browser
           # check are not implemented yet (the browser check is only verified on Linux).
           tier1=()
           if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_REF" == refs/tags/* ]]; then
@@ -1852,7 +1852,7 @@ jobs:
             elif [[ "$RUNNER_OS" == Windows && "$APP" == qt ]]; then
               tier1=(--drive-windows 10 --drive-afk 20)
             elif [[ "$RUNNER_OS" == macOS && "$APP" == qt ]]; then
-              tier1=(--drive-windows 10)
+              tier1=(--drive-windows 10 --drive-afk 20)
             fi
           fi
           # On a tag every bundled server must report the tagged version, so a

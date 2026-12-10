@@ -593,6 +593,13 @@ def test_afk_config_also_lands_in_the_windows_known_folder(tmp_path):
     assert paths[-1].name == "config.toml"
 
 
+def test_afk_config_is_written_where_macos_looks(tmp_path, monkeypatch):
+    monkeypatch.setattr(e2e.sys, "platform", "darwin")
+    paths = e2e.write_afk_config(tmp_path, 15)
+    want = tmp_path / "Library" / "Application Support" / "activitywatch-research" / "aw-watcher-afk" / "aw-watcher-afk.toml"
+    assert want in paths and "timeout = 15\n" in want.read_text()
+
+
 def test_afk_schedule_is_input_idle_input(monkeypatch):
     slept = []
     monkeypatch.setattr(e2e.time, "sleep", slept.append)
@@ -609,7 +616,7 @@ def test_windows_afk_driver_refuses_other_platforms(monkeypatch):
         e2e.drive_afk_windows(20)
 
 
-@pytest.mark.parametrize("platform,driver", [("linux", "drive_afk_x11"), ("win32", "drive_afk_windows")])
+@pytest.mark.parametrize("platform,driver", [("linux", "drive_afk_x11"), ("win32", "drive_afk_windows"), ("darwin", "drive_afk_macos")])
 def test_afk_activity_dispatches_to_the_native_driver(monkeypatch, platform, driver):
     monkeypatch.setattr(e2e.sys, "platform", platform)
     log = [{"title": "not-afk", "at": 1}, {"title": None, "at": 2}]

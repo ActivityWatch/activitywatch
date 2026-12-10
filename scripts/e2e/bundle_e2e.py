@@ -892,6 +892,12 @@ def write_afk_config(
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8")
             written.append(path)
+    if sys.platform == "darwin":
+        for root in ("activitywatch", "activitywatch-research"):
+            path = home / "Library" / "Application Support" / root / "aw-watcher-afk" / "aw-watcher-afk.toml"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+            written.append(path)
     awatcher = home / ".config" / "awatcher" / "config.toml"
     awatcher.parent.mkdir(parents=True, exist_ok=True)
     awatcher.write_text(
@@ -943,6 +949,24 @@ def _burst_windows(active: float) -> None:
         dx = -dx
         mouse_event(move, dx, dx, 0, 0)
         time.sleep(0.5)
+
+
+def drive_afk_macos(timeout: float, active: float = 10, margin: float = 15) -> List[Dict[str, object]]:
+    """The same schedule with real mouse-moved events posted to the HID tap."""
+    if sys.platform != "darwin":
+        raise SetupError("the macOS AFK driver only runs on macOS")
+    script = Path(__file__).with_name("macos_pointer.swift")
+    with tempfile.TemporaryDirectory(prefix="aw-e2e-pointer-") as temp:
+        binary = Path(temp) / "macos_pointer"
+        try:
+            subprocess.run(["swiftc", str(script), "-o", str(binary)], capture_output=True, text=True, check=True, timeout=120)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise SetupError(f"macOS pointer driver failed to build: {getattr(exc, 'stderr', None) or exc}") from exc
+
+        def burst(seconds: float) -> None:
+            subprocess.run([str(binary), str(seconds)], check=True, timeout=seconds + 30)
+
+        return _afk_schedule(burst, timeout, active, margin)
 
 
 def drive_afk_x11(timeout: float, active: float = 10, margin: float = 15) -> List[Dict[str, object]]:
@@ -999,7 +1023,8 @@ def afk_activity(base: str, buckets: Dict[str, List[str]], timeout: float) -> Di
     afk_ids = buckets.get("aw-watcher-afk_") or []
     if not afk_ids:
         return {"failures": ["no afk bucket to check simulated input against"]}
-    driver_log = (drive_afk_windows if sys.platform == "win32" else drive_afk_x11)(timeout)
+    driver = {"win32": drive_afk_windows, "darwin": drive_afk_macos}.get(sys.platform, drive_afk_x11)
+    driver_log = driver(timeout)
     events, failures = poll_checked_events(
         base, afk_ids[0], driver_log, lambda ev, log: check_afk_events(ev, log, timeout)
     )
@@ -1269,7 +1294,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--drive-afk",
         type=float,
         metavar="TIMEOUT",
-        help="Tier 1 (Linux/X11 and Windows): set aw-watcher-afk's timeout to TIMEOUT seconds, then move the pointer, "
+        help="Tier 1 (Linux/X11, Windows and macOS): set aw-watcher-afk's timeout to TIMEOUT seconds, then move the pointer, "
         "idle past the timeout and move again, and require not-afk/afk/not-afk events (Linux needs xdotool)",
     )
     p.add_argument(
