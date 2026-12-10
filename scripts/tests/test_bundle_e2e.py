@@ -1426,7 +1426,7 @@ def test_restart_check_reads_back_the_first_runs_events(tmp_path, monkeypatch, l
          "--workdir", str(tmp_path / "work")]
     )
     report = e2e.run(args)
-    assert "restart" in report, report
+    assert "restart" in report, repr({k: report.get(k) for k in ("failures", "down_errors", "entrypoint_output_tail", "server_up_after_s")})
     restart = report["restart"]
     assert restart["events_before"] == 2
     assert (tmp_path / "work" / "home" / "starts").read_text() == "2"  # really launched twice
