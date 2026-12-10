@@ -586,6 +586,49 @@ def test_appimage_shutdown_signals_the_app_not_the_runtime(tmp_path):
     assert result["entry_exited"] and result["surviving_children"] == []
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux AppImage launcher")
+def test_packaged_qt_apprun_forwards_shutdown_to_the_app(tmp_path):
+    import signal
+
+    # Execute the real packaging script's AppRun generation, not a copy of it.
+    package = SCRIPT.parents[1] / "package" / "package-appimage.sh"
+    generate = package.read_text().split("# create AppRun\n", 1)[1].split("# build appimage", 1)[0]
+    appdir = tmp_path / "activitywatch"
+    appdir.mkdir()
+    subprocess.run(["bash", "-ec", generate], cwd=tmp_path, check=True)
+    app = appdir / "aw-qt"
+    app.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, signal, sys, time\n"
+        "root = pathlib.Path(__file__).parent\n"
+        "def stop(*args):\n"
+        "    (root / 'stopped').touch()\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, stop)\n"
+        "(root / 'ready').touch()\n"
+        "while True: time.sleep(0.1)\n"
+    )
+    app.chmod(0o755)
+    runtime = tmp_path / "qt.AppImage"
+    runtime.write_text(f'#!/bin/sh\n"{appdir / "AppRun"}" "$@" &\nwait\n')
+    runtime.chmod(0o755)
+    proc = e2e.launch(runtime, "qt", dict(os.environ), tmp_path / "out.log", gui=True)
+    try:
+        deadline = time.monotonic() + 10
+        while not (appdir / "ready").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert (appdir / "ready").exists(), (tmp_path / "out.log").read_text()
+        result = e2e.shutdown(proc, timeout=2, appimage=True)
+        assert (appdir / "stopped").exists(), result
+        assert result["entry_exited"] and result["surviving_children"] == []
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=10)
+
+
 def _ev(start, duration, title):
     from datetime import datetime, timezone
 
