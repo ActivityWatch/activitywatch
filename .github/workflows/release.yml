@@ -454,6 +454,16 @@ jobs:
       - name: Run profile patcher and installer collection tests
         run: python3 -m pytest scripts/tests/test_patch_research_edition_profile.py -q
 
+      # The aw-qt patcher makes the research build start aw-server-rust (the
+      # only server with the export sanitizer). Unit tests cover section
+      # scoping and refusals; the copy run checks the pinned aw-qt defaults
+      # still match, without touching the submodule.
+      - name: Test research aw-qt patcher
+        run: |
+          python3 -m pytest scripts/tests/test_patch_research_edition_awqt.py -q
+          cp aw-qt/aw_qt/config.py "$RUNNER_TEMP/aw_qt_config.py"
+          python3 scripts/patch_research_edition_awqt.py "$RUNNER_TEMP/aw_qt_config.py"
+
       # The web-UI preset emitter is stdlib-only and must stay 3.9-compatible:
       # the release job runs it before any dependency is installed. It also
       # guards the study-facing geography-free TOML against drift.

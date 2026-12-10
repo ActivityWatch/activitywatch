@@ -685,3 +685,24 @@ def test_tauri_autostart_uses_distinct_app_name_for_research_build(tmp_path: Pat
     assert "profile::BUILD_PROFILE != profile::DEFAULT_PROFILE" in after_lib
     assert '"aw-tauri-{}-edition"' in after_lib
     assert 'format!("aw-tauri-{}", profile::BUILD_PROFILE)' not in after_lib
+
+
+def test_research_legacy_import_is_enabled_for_the_research_profile(tmp_path: Path):
+    """Redirecting the DB alone is ineffective while startup only imports default."""
+    rel = "aw-server-rust/aw-server/src/main.rs"
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    # Independent startup fixture from the pinned aw-server-rust main.rs.
+    path.write_text(
+        '    let auto_legacy_import = opts.dbpath.is_none() && profile == "default";\n',
+        encoding="utf-8",
+    )
+    relevant = [
+        p for p in patcher.PROFILE_PATCHES_QT
+        if p.path == rel and "auto_legacy_import" in p.old
+    ]
+    patcher.apply_patches(tmp_path, relevant)
+    assert path.read_text(encoding="utf-8") == (
+        '    // The research build imports only its own Python database.\n'
+        '    let auto_legacy_import = opts.dbpath.is_none() && profile == "research";\n'
+    )
