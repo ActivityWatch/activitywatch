@@ -1853,6 +1853,12 @@ jobs:
             find dist -path '*/updater/*' -prune -o -type f -name 'activitywatch*-setup.exe' -print | sort >> e2e-artifacts.txt
           fi
           if [[ "$RUNNER_OS" == Linux ]]; then
+            # Qt ships both a zip and an AppImage (also on manylinux); their
+            # runtime/library layouts differ, so boot both. Tauri already
+            # selected its AppImage above.
+            if [[ "$APP" == qt ]]; then
+              find dist -path '*/updater/*' -prune -o -type f -name 'activitywatch*-linux-*.AppImage' -print | sort >> e2e-artifacts.txt
+            fi
             # The .deb installs where a user's would (aw-tauri reads its modules
             # from /usr/lib/aw-tauri), so it needs the opt-in below: this runner
             # is thrown away.

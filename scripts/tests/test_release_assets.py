@@ -66,3 +66,27 @@ def test_extension_browser_log_is_uploaded():
     steps = workflow["jobs"]["e2e-tier0"]["steps"]
     upload = next(step for step in steps if step.get("name") == "Upload E2E reports and logs")
     assert "e2e/*/browser-output.log" in upload["with"]["path"].splitlines()
+
+
+def test_linux_qt_selects_zip_and_both_appimage_flavours(tmp_path):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+    steps = workflow["jobs"]["e2e-tier0"]["steps"]
+    boot = next(step["run"] for step in steps if step.get("name") == "Boot each bundle")
+    selection = boot.split('if [[ ! -s e2e-artifacts.txt', 1)[0]
+    names = [
+        "activitywatch-v1-linux-x86_64.zip",
+        "activitywatch-linux-x86_64.AppImage",
+        "activitywatch-linux-x86_64-manylinux_2_28.AppImage",
+        "activitywatch-tauri-v1-linux-x86_64.AppImage",
+    ]
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    for name in names:
+        (dist / name).write_bytes(b"")
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", selection], cwd=tmp_path,
+        env={"APP": "qt", "RUNNER_OS": "Linux"}, check=True,
+    )
+    assert set((tmp_path / "e2e-artifacts.txt").read_text().splitlines()) == {
+        f"dist/{name}" for name in names[:3]
+    }
