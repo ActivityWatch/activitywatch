@@ -758,9 +758,10 @@ def test_afk_schedule_is_input_idle_input(monkeypatch):
 
 
 def test_windows_afk_driver_refuses_other_platforms(monkeypatch):
-    monkeypatch.setattr(e2e.os, "name", REAL_OS_NAME)
-    with pytest.raises(e2e.SetupError):
-        e2e.drive_afk_windows(20)
+    with monkeypatch.context() as platform:
+        platform.setattr(e2e.os, "name", "posix")
+        with pytest.raises(e2e.SetupError):
+            e2e.drive_afk_windows(20)
 
 
 @pytest.mark.parametrize("platform,driver", [("linux", "drive_afk_x11"), ("win32", "drive_afk_windows"), ("darwin", "drive_afk_macos")])
