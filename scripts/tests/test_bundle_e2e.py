@@ -757,6 +757,26 @@ def test_afk_events_following_the_schedule_pass():
     assert e2e.check_afk_events(events, AFK_LOG, timeout=15) == []
 
 
+def test_afk_transition_allows_a_delayed_poll_after_input_resumes():
+    events = [
+        _afk(T0 - 5, 15.0, "not-afk"),
+        _afk(T0 + 10, 33.0, "afk"),
+        _afk(T0 + 43, 7.0, "not-afk"),
+    ]
+    assert e2e.check_afk_events(events, AFK_LOG, timeout=15) == []
+
+
+def test_setup_error_creates_report_parent_directory(tmp_path):
+    import json
+
+    report = tmp_path / "reports" / "nested" / "result.json"
+    code = e2e.main([str(tmp_path / "missing.zip"), "--report", str(report)])
+    assert code == 2
+    data = json.loads(report.read_text())
+    assert data["passed"] is False
+    assert "artifact not found" in data["setup_error"]
+
+
 @pytest.mark.parametrize("continuous_status", ["not-afk", "afk"])
 def test_afk_contradictory_statuses_cannot_satisfy_the_schedule(continuous_status):
     events = [

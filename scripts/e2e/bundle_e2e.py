@@ -1355,10 +1355,11 @@ def check_afk_events(
         if overlap < min(1.0, mid_hi - mid_lo):
             failures.append(f"no {status!r} afk event covering {lo:.0f}-{hi:.0f}")
             continue
-        # Check the same interior, not transition boundaries where polling can
-        # lag. A contradictory status cannot be rescued by a matching event.
+        # Allow the watcher's polling delay after input resumes, just as we do
+        # for matching events. Continuous contradictory statuses still fail.
+        contradiction_lo = max(mid_lo, lo + slack) if status == "not-afk" else mid_lo
         opposite = "afk" if status == "not-afk" else "not-afk"
-        if any(min(e, mid_hi) > max(s, mid_lo) for s, e, t in spans if t == opposite):
+        if any(min(e, mid_hi) > max(s, contradiction_lo) for s, e, t in spans if t == opposite):
             failures.append(f"contradictory {opposite!r} afk event during {status!r} phase {lo:.0f}-{hi:.0f}")
     return failures
 
@@ -1687,7 +1688,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         code = 2
     text = json.dumps(report, indent=2, sort_keys=True)
     if args.report:
-        Path(args.report).write_text(text + "\n", encoding="utf-8")
+        report_path = Path(args.report)
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(text + "\n", encoding="utf-8")
     print(text)
     verdict = {0: "PASS", 1: "FAIL", 2: "SETUP ERROR"}[code]
     print(f"{verdict}: {args.artifact}", file=sys.stderr)
