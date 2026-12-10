@@ -1799,6 +1799,22 @@ jobs:
           DISPLAY=:99 openbox > /tmp/openbox.log 2>&1 &
           echo "DISPLAY=:99" >> "$GITHUB_ENV"
 
+      - name: Fetch the browser extension and a browser that loads it
+        # Tier 1 on Linux also loads the latest published aw-watcher-web
+        # against the bundled server. Branded Chrome ignores --load-extension
+        # since 137, so this uses Chrome for Testing.
+        if: runner.os == 'Linux' && (github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/'))
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          out=$(npx -y @puppeteer/browsers install chrome@stable --path "$RUNNER_TEMP/cft")
+          echo "$out"
+          echo "AW_E2E_EXTENSION_BROWSER=$(echo "$out" | tail -1 | cut -d' ' -f2-)" >> "$GITHUB_ENV"
+          gh release download --repo ActivityWatch/aw-watcher-web -p chrome.zip -D "$RUNNER_TEMP"
+          unzip -q "$RUNNER_TEMP/chrome.zip" -d "$RUNNER_TEMP/aw-watcher-web"
+          echo "AW_E2E_WEB_EXTENSION=$RUNNER_TEMP/aw-watcher-web" >> "$GITHUB_ENV"
+
       - name: Boot each bundle
         env:
           APP: ${{ matrix.app }}
@@ -1864,6 +1880,8 @@ jobs:
           # runs the same Python watchers as macOS Qt, so it gets AFK and the
           # browser check; window driving there would only repeat the macOS Qt
           # leg's check of the same watcher (ActivityWatch/aw-watcher-window#183).
+          # Linux standard bundles also load aw-watcher-web (fetched above) and
+          # require its bucket to record each page the harness opens.
           tier1=()
           if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_REF" == refs/tags/* ]]; then
             if [[ "$RUNNER_OS" == macOS && "$APP" == tauri ]]; then
@@ -1898,6 +1916,10 @@ jobs:
             # what differs.
             t1=(${tier1[@]+"${tier1[@]}"})
             if [[ "$name" == *-setup.exe || "$name" == *.deb ]]; then t1=(); fi
+            # The extension talks to port 5600, so research bundles (5667) skip it.
+            if [[ ${#t1[@]} -gt 0 && -n "${AW_E2E_WEB_EXTENSION:-}" && "$name" != *research* ]]; then
+              t1+=(--drive-web-extension "$AW_E2E_WEB_EXTENSION")
+            fi
             python3 scripts/e2e/bundle_e2e.py "$a" --app "$APP" ${t1[@]+"${t1[@]}"} ${version[@]+"${version[@]}"} \
               --workdir "e2e/$name" --report "e2e/$name.json" < /dev/null || status=1
             if [[ "$name" == *.deb ]]; then

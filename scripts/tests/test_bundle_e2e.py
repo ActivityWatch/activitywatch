@@ -1051,3 +1051,46 @@ def test_web_ui_check_reports_a_render_timeout(monkeypatch, tmp_path):
     monkeypatch.setattr(e2e.subprocess, "run", hang)
     result = e2e.web_ui_check("http://127.0.0.1:5600", BUCKETS, tmp_path, browser="chrome", timeout=1)
     assert "did not finish rendering" in result["failures"][0]
+
+
+def test_check_web_events_requires_every_driven_page():
+    log = [
+        {"title": "aw-e2e-web-alpha", "url": "http://127.0.0.1:1/aw-e2e-web-alpha.html", "at": 0},
+        {"title": "aw-e2e-web-beta", "url": "http://127.0.0.1:1/aw-e2e-web-beta.html", "at": 8},
+    ]
+    alpha = {"timestamp": "t", "duration": 7.5, "data": {"url": log[0]["url"], "title": "aw-e2e-web-alpha"}}
+    beta = {"timestamp": "t", "duration": 0, "data": {"url": log[1]["url"], "title": "aw-e2e-web-beta"}}
+    assert e2e.check_web_events([alpha, beta], log) == []
+    assert e2e.check_web_events([alpha], log) == [f"no web event for 'aw-e2e-web-beta' ({log[1]['url']})"]
+    wrong_title = dict(beta, data={"url": log[1]["url"], "title": "other"})
+    assert len(e2e.check_web_events([alpha, wrong_title], log)) == 1
+    assert e2e.check_web_events([alpha, beta, dict(beta, duration=-1)], log) == ["negative duration -1 at t"]
+
+
+def test_serve_pages_serves_each_title(tmp_path):
+    import urllib.request
+
+    server, urls = e2e.serve_pages(tmp_path / "pages", ("aw-e2e-web-alpha", "aw-e2e-web-beta"))
+    try:
+        for title, url in urls.items():
+            body = urllib.request.urlopen(url, timeout=5).read().decode()
+            assert f"<title>{title}</title>" in body
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_web_extension_refuses_a_non_default_port(tmp_path):
+    artifact = tmp_path / "activitywatch-v0.14.3-linux-x86_64.zip"
+    artifact.write_bytes(b"")
+    for extra in (["--edition", "research"], ["--port", "5601"]):
+        args = e2e.parse_args([str(artifact), "--drive-web-extension", str(tmp_path), *extra])
+        with pytest.raises(e2e.SetupError, match="port 5600"):
+            e2e.run(args)
+
+
+def test_extension_browser_args_load_only_the_extension(tmp_path):
+    args = e2e.extension_browser_args("chromium", tmp_path / "ext", tmp_path / "profile")
+    assert f"--load-extension={tmp_path / 'ext'}" in args
+    assert f"--disable-extensions-except={tmp_path / 'ext'}" in args
+    assert f"--user-data-dir={tmp_path / 'profile'}" in args
