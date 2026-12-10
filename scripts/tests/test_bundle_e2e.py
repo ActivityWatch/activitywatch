@@ -189,6 +189,16 @@ def test_missing_artifact_exits_2(tmp_path, capsys):
     assert '"setup_error"' in (tmp_path / "r.json").read_text()
 
 
+def test_missing_artifact_creates_report_parent(tmp_path, capsys):
+    report = tmp_path / "e2e" / "bundle.json"
+    assert e2e.main([
+        str(tmp_path / "nope.zip"), "--workdir", str(tmp_path / "e2e" / "bundle"),
+        "--report", str(report),
+    ]) == 2
+    assert '"setup_error"' in report.read_text()
+    assert "SETUP ERROR" in capsys.readouterr().err
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="uses a POSIX shell script as the entry point")
 def test_entry_point_that_never_serves_fails(tmp_path, monkeypatch):
     # Stands in for the b5 bundle: aw-qt starts, the server never comes up.
@@ -1353,6 +1363,29 @@ def test_check_persisted_accepts_a_superset_and_names_lost_events():
     assert "is gone" in e2e.check_persisted(before, {})[0]
 
 
+@pytest.mark.parametrize("duration", [0, 299, 300, 301])
+def test_check_persisted_preserves_duration_but_allows_growth(monkeypatch, duration):
+    event = _restart_ev("2026-12-10T11:00:00Z", status="afk")
+    monkeypatch.setattr(e2e, "get_json", lambda *a, **kw: [dict(event, duration=300)])
+    before = e2e.persisted_events("base", ["afk"])
+    monkeypatch.setattr(e2e, "get_json", lambda *a, **kw: [dict(event, duration=duration)])
+    after = e2e.persisted_events("base", ["afk"])
+    failures = e2e.check_persisted(before, after)
+    assert bool(failures) == (duration < 300)
+    if failures:
+        assert "duration" in failures[0]
+
+
+def test_check_persisted_matches_duplicate_durations_one_to_one():
+    start, data, _ = e2e.event_key(_restart_ev("2026-12-10T11:00:00Z", status="afk"))
+    before = {"afk": [(start, data, 300), (start, data, 200)]}
+    assert e2e.check_persisted(before, {"afk": [(start, data, 200), (start, data, 301)]}) == []
+    assert "lost duration" in e2e.check_persisted(
+        before, {"afk": [(start, data, 301), (start, data, 0)]}
+    )[0]
+    assert "gone" in e2e.check_persisted(before, {"afk": [(start, data, 301)]})[0]
+
+
 def test_check_persisted_refuses_an_empty_snapshot():
     # Nothing to compare is not a pass.
     assert "no events" in e2e.check_persisted({"aw-watcher-afk_h": []}, {"aw-watcher-afk_h": []})[0]
@@ -1375,11 +1408,15 @@ events = json.loads(db.read_text()) if db.exists() else {}
 if n > 1 and os.environ.get("FAKE_AW_LOSE_DATA"):
     mode = os.environ["FAKE_AW_LOSE_DATA"]
     events = {b: ([] if mode == "all" or b.startswith("aw-watcher-web-") else ev) for b, ev in events.items()}
+if n > 1 and os.environ.get("FAKE_AW_SHRINK_DURATION"):
+    for bucket_events in events.values():
+        for event in bucket_events:
+            event["duration"] = 0
 if n > 1 and os.environ.get("FAKE_AW_IMPORT_STANDARD"):
     events["aw-e2e-standard-sentinel"] = []
 for b in ("aw-watcher-afk_h", "aw-watcher-window_h", "aw-watcher-web-chrome_h"):
     now = datetime.now(timezone.utc).isoformat()
-    events.setdefault(b, []).append({"timestamp": now, "duration": 0, "data": {"start": n}})
+    events.setdefault(b, []).append({"timestamp": now, "duration": 300, "data": {"start": n}})
 db.write_text(json.dumps(events))
 
 class H(BaseHTTPRequestHandler):
@@ -1424,7 +1461,7 @@ def _free_port():
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="script entry point")
-@pytest.mark.parametrize("loss_mode", [None, "all", "web", "import"])
+@pytest.mark.parametrize("loss_mode", [None, "all", "web", "import", "duration"])
 def test_restart_check_reads_back_the_first_runs_events(tmp_path, monkeypatch, loss_mode):
     entry = tmp_path / "bundle" / "activitywatch" / "aw-qt"
     entry.parent.mkdir(parents=True)
@@ -1434,6 +1471,8 @@ def test_restart_check_reads_back_the_first_runs_events(tmp_path, monkeypatch, l
     monkeypatch.setenv("FAKE_AW_PORT", str(port))
     if loss_mode in ("all", "web"):
         monkeypatch.setenv("FAKE_AW_LOSE_DATA", loss_mode)
+    if loss_mode == "duration":
+        monkeypatch.setenv("FAKE_AW_SHRINK_DURATION", "1")
     if loss_mode == "import":
         monkeypatch.setenv("FAKE_AW_IMPORT_STANDARD", "1")
         # Isolate the restart's import assertion from first-start privacy checks.
@@ -1460,6 +1499,11 @@ def test_restart_check_reads_back_the_first_runs_events(tmp_path, monkeypatch, l
             ],
             "web": ["1 of 1 event(s) in aw-watcher-web-chrome_h are gone after a restart"],
             "import": ["research server imported the standard install's history after a restart"],
+            "duration": [
+                "1 event(s) in aw-watcher-afk_h lost duration after a restart",
+                "1 event(s) in aw-watcher-web-chrome_h lost duration after a restart",
+                "1 event(s) in aw-watcher-window_h lost duration after a restart",
+            ],
         }
         assert sorted(restart["failures"]) == expected[loss_mode]
     else:

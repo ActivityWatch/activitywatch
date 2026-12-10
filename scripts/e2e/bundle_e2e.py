@@ -56,7 +56,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from collections import Counter
+from collections import defaultdict
 from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
@@ -1407,13 +1407,18 @@ def wait_for_server(proc: subprocess.Popen, base: str, timeout: float) -> Option
     return None
 
 
-def event_key(event: Dict[str, object]) -> Tuple[float, str]:
-    # Only the newest event in a bucket can still grow (heartbeat merge), and
-    # that changes its duration, never its start or data.
-    return (round(_iso_to_epoch(str(event["timestamp"])), 3), json.dumps(event.get("data"), sort_keys=True))
+PersistedEvent = Tuple[float, str, float]
 
 
-def persisted_events(base: str, bucket_ids: Sequence[str]) -> Dict[str, List[Tuple[float, str]]]:
+def event_key(event: Dict[str, object]) -> PersistedEvent:
+    return (
+        round(_iso_to_epoch(str(event["timestamp"])), 3),
+        json.dumps(event.get("data"), sort_keys=True),
+        float(event.get("duration", 0)),  # type: ignore[arg-type]
+    )
+
+
+def persisted_events(base: str, bucket_ids: Sequence[str]) -> Dict[str, List[PersistedEvent]]:
     # No limit parameter: both servers then return every event.
     return {
         b: sorted(event_key(e) for e in get_json(f"{base}/buckets/{urllib.parse.quote(b)}/events", timeout=10))
@@ -1422,7 +1427,7 @@ def persisted_events(base: str, bucket_ids: Sequence[str]) -> Dict[str, List[Tup
 
 
 def check_persisted(
-    before: Dict[str, List[Tuple[float, str]]], after: Dict[str, List[Tuple[float, str]]]
+    before: Dict[str, List[PersistedEvent]], after: Dict[str, List[PersistedEvent]]
 ) -> List[str]:
     if not any(before.values()):
         return ["restart check had no events to compare: the snapshot before shutdown was empty"]
@@ -1431,11 +1436,28 @@ def check_persisted(
         if bucket_id not in after:
             failures.append(f"bucket {bucket_id} is gone after a restart")
             continue
-        missing = Counter(keys) - Counter(after[bucket_id])
+        old = defaultdict(list)
+        new = defaultdict(list)
+        for start, data, duration in keys:
+            old[start, data].append(duration)
+        for start, data, duration in after[bucket_id]:
+            new[start, data].append(duration)
+        missing = sum(max(0, len(durations) - len(new[key])) for key, durations in old.items())
         if missing:
             failures.append(
-                f"{sum(missing.values())} of {len(keys)} event(s) in {bucket_id} are gone after a restart"
+                f"{missing} of {len(keys)} event(s) in {bucket_id} are gone after a restart"
             )
+        # Heartbeats can grow, but recorded time must never shrink. Pair equal
+        # identities largest-first so duplicate events cannot reuse one match.
+        shrunk = sum(
+            after_duration + 1e-6 < before_duration
+            for key, durations in old.items()
+            for before_duration, after_duration in zip(
+                sorted(durations, reverse=True), sorted(new[key], reverse=True)
+            )
+        )
+        if shrunk:
+            failures.append(f"{shrunk} event(s) in {bucket_id} lost duration after a restart")
     return failures
 
 
@@ -1445,7 +1467,7 @@ def restart_check(
     env: Dict[str, str],
     log_path: Path,
     port: int,
-    before: Dict[str, List[Tuple[float, str]]],
+    before: Dict[str, List[PersistedEvent]],
     args: argparse.Namespace,
 ) -> Dict[str, object]:
     """Launch the same install again and require the events snapshotted before shutdown."""
@@ -1598,7 +1620,7 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
     base = f"http://127.0.0.1:{port}/api/0"
     start = time.monotonic()
     proc = launch(entry, app, env, entry_log, gui=not args.no_gui)
-    snapshot: Optional[Dict[str, List[Tuple[float, str]]]] = None
+    snapshot: Optional[Dict[str, List[PersistedEvent]]] = None
     try:
         info = wait_for_server(proc, base, args.startup_timeout)
         if info is None:
@@ -1822,7 +1844,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         code = 2
     text = json.dumps(report, indent=2, sort_keys=True)
     if args.report:
-        Path(args.report).write_text(text + "\n", encoding="utf-8")
+        report_path = Path(args.report)
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(text + "\n", encoding="utf-8")
     print(text)
     verdict = {0: "PASS", 1: "FAIL", 2: "SETUP ERROR"}[code]
     print(f"{verdict}: {args.artifact}", file=sys.stderr)
