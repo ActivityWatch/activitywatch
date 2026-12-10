@@ -1894,12 +1894,15 @@ jobs:
           # leg's check of the same watcher (ActivityWatch/aw-watcher-window#183).
           # Linux standard bundles also load aw-watcher-web (fetched above) and
           # require its bucket to record each page the harness opens.
+          # Every Tier 1 leg then restarts the app and requires every watcher
+          # event recorded before shutdown back (data lost or a database broken
+          # on exit; Windows force-kills, so this also covers a hard stop).
           tier1=()
           if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_REF" == refs/tags/* ]]; then
             if [[ "$RUNNER_OS" == macOS && "$APP" == tauri ]]; then
-              tier1=(--drive-afk 20 --check-web-ui)
+              tier1=(--drive-afk 20 --check-web-ui --restart-check)
             else
-              tier1=(--drive-windows 10 --drive-afk 20 --check-web-ui)
+              tier1=(--drive-windows 10 --drive-afk 20 --check-web-ui --restart-check)
             fi
           fi
           # On a tag every bundled server must report the tagged version, so a
@@ -1966,6 +1969,7 @@ jobs:
           path: |
             e2e/*.json
             e2e/*/entrypoint-output.log
+            e2e/*/entrypoint-restart-output.log
             e2e/*/browser-output.log
             e2e/*/home/**/*.log
             e2e/crash-reports/*

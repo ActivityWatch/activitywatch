@@ -1332,3 +1332,114 @@ def test_entry_point_exit_during_tier1_fails(tmp_path, monkeypatch):
     assert report["web_ui"]["failures"] == []
     assert report["passed"] is False
     assert "entry point exited with 0 during Tier 1 checks" in report["failures"]
+
+
+def _restart_ev(ts, **data):
+    return {"timestamp": ts, "duration": 1.0, "data": data}
+
+
+def test_event_key_ignores_sub_microsecond_precision_and_key_order():
+    a = e2e.event_key({"timestamp": "2026-12-10T11:00:00.123456789Z", "data": {"app": "x", "title": "y"}})
+    b = e2e.event_key({"timestamp": "2026-12-10T11:00:00.123456+00:00", "data": {"title": "y", "app": "x"}})
+    assert a == b
+
+
+def test_check_persisted_accepts_a_superset_and_names_lost_events():
+    before = {"aw-watcher-afk_h": [e2e.event_key(_restart_ev("2026-12-10T11:00:00Z", status="afk"))]}
+    later = e2e.event_key(_restart_ev("2026-12-10T11:01:00Z", status="not-afk"))
+    assert e2e.check_persisted(before, {"aw-watcher-afk_h": before["aw-watcher-afk_h"] + [later]}) == []
+    lost = e2e.check_persisted(before, {"aw-watcher-afk_h": [later]})
+    assert lost == ["1 of 1 event(s) in aw-watcher-afk_h are gone after a restart"]
+    assert "is gone" in e2e.check_persisted(before, {})[0]
+
+
+def test_check_persisted_refuses_an_empty_snapshot():
+    # Nothing to compare is not a pass.
+    assert "no events" in e2e.check_persisted({"aw-watcher-afk_h": []}, {"aw-watcher-afk_h": []})[0]
+
+
+FAKE_SERVER = r'''
+import json, os, sys, threading, time
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+home = Path(os.environ["HOME"])
+db = home / "fake-db.json"
+starts = home / "starts"
+n = int(starts.read_text()) + 1 if starts.exists() else 1
+starts.write_text(str(n))
+events = json.loads(db.read_text()) if db.exists() else {}
+if n > 1 and os.environ.get("FAKE_AW_LOSE_DATA"):
+    events = {b: [] for b in events}  # the database came back empty
+for b in ("aw-watcher-afk_h", "aw-watcher-window_h"):
+    now = datetime.now(timezone.utc).isoformat()
+    events.setdefault(b, []).append({"timestamp": now, "duration": 0, "data": {"start": n}})
+db.write_text(json.dumps(events))
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/api/0/info":
+            body = {"version": "v0.0.0", "testing": False}
+        elif path == "/api/0/buckets/":
+            body = {b: {"id": b} for b in events}
+        elif path.startswith("/api/0/buckets/") and path.endswith("/events"):
+            body = events.get(path.split("/")[4], [])
+        else:
+            self.send_response(404); self.end_headers(); return
+        data = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(data)
+
+srv = ThreadingHTTPServer(("127.0.0.1", int(os.environ["FAKE_AW_PORT"])), H)
+srv.serve_forever()
+'''
+
+
+def _free_port():
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="script entry point")
+@pytest.mark.parametrize("lose_data", [False, True])
+def test_restart_check_reads_back_the_first_runs_events(tmp_path, monkeypatch, lose_data):
+    entry = tmp_path / "bundle" / "activitywatch" / "aw-qt"
+    entry.parent.mkdir(parents=True)
+    entry.write_text(f"#!{sys.executable}\n{FAKE_SERVER}")
+    entry.chmod(0o755)
+    port = _free_port()
+    monkeypatch.setenv("FAKE_AW_PORT", str(port))
+    if lose_data:
+        monkeypatch.setenv("FAKE_AW_LOSE_DATA", "1")
+    args = e2e.parse_args(
+        [str(tmp_path / "bundle"), "--app", "qt", "--port", str(port), "--duration", "1", "--interval", "0.5",
+         "--restart-check", "--restart-settle", "0", "--startup-timeout", "10", "--shutdown-timeout", "5",
+         "--workdir", str(tmp_path / "work")]
+    )
+    report = e2e.run(args)
+    restart = report["restart"]
+    assert restart["events_before"] == 2
+    assert (tmp_path / "work" / "home" / "starts").read_text() == "2"  # really launched twice
+    if lose_data:
+        assert report["passed"] is False
+        assert sorted(restart["failures"]) == [
+            "1 of 1 event(s) in aw-watcher-afk_h are gone after a restart",
+            "1 of 1 event(s) in aw-watcher-window_h are gone after a restart",
+        ]
+    else:
+        assert restart["failures"] == [], report
+        assert report["passed"] is True, report
+
+
+def test_restart_check_is_skipped_without_the_flag(tmp_path):
+    args = e2e.parse_args([str(tmp_path)])
+    assert args.restart_check is False and args.restart_settle == e2e.RESTART_SETTLE
