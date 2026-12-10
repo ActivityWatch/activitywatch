@@ -1433,6 +1433,8 @@ class H(BaseHTTPRequestHandler):
         else:
             self.send_response(404); self.end_headers(); return
         data = json.dumps(body).encode()
+        if path.endswith("/events") and os.environ.get("FAKE_AW_BAD_JSON"):
+            data = b"not-json"
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -1509,6 +1511,34 @@ def test_restart_check_reads_back_the_first_runs_events(tmp_path, monkeypatch, l
     else:
         assert restart["failures"] == [], report
         assert report["passed"] is True, report
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="script entry point")
+def test_malformed_tier1_json_keeps_report_and_shutdown(tmp_path, monkeypatch):
+    import json
+
+    entry = tmp_path / "bundle" / "activitywatch" / "aw-qt"
+    entry.parent.mkdir(parents=True)
+    entry.write_text(f"#!{sys.executable}\n{FAKE_SERVER}")
+    entry.chmod(0o755)
+    port = _free_port()
+    monkeypatch.setenv("FAKE_AW_PORT", str(port))
+    monkeypatch.setenv("FAKE_AW_BAD_JSON", "1")
+    monkeypatch.setattr(e2e, "drive_afk_x11", lambda timeout: [{"at": time.time()}])
+    monkeypatch.setattr(e2e, "drive_afk_macos", lambda timeout: [{"at": time.time()}])
+    report_path = tmp_path / "report.json"
+    code = e2e.main([
+        str(tmp_path / "bundle"), "--port", str(port), "--duration", "0.1", "--interval", "0.1",
+        "--drive-afk", "20", "--startup-timeout", "10", "--shutdown-timeout", "5",
+        "--workdir", str(tmp_path / "work"), "--report", str(report_path),
+    ])
+    report = json.loads(report_path.read_text())
+    assert code == 1 and report["passed"] is False
+    assert any("Expecting value" in failure for failure in report["failures"])
+    assert report["shutdown"]["entry_exited"] is True
+    assert report["shutdown"]["surviving_children"] == []
+    assert "fake server: listening" in report["entrypoint_output_tail"]
+    assert not e2e.port_in_use(port)
 
 
 def test_restart_check_is_skipped_without_the_flag(tmp_path):

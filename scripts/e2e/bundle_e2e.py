@@ -1701,6 +1701,8 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
             missing = [p for p, ids in buckets.items() if not ids] if buckets else list(args.bucket_prefix)
             if missing:
                 failures.append(f"no bucket with prefix {', '.join(missing)} after {args.duration:.0f}s")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        failures.append(f"could not complete running-server checks: {e}")
     finally:
         report["shutdown"] = shutdown(proc, args.shutdown_timeout, appimage=entry.name.endswith(".AppImage"))
 
