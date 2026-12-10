@@ -51,6 +51,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from datetime import datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -423,6 +424,113 @@ def output_tail(path: Path, lines: int = 40) -> List[str]:
     except OSError:
         return []
     return text.splitlines()[-lines:]
+
+
+BROWSER_NAMES = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome", "msedge")
+BROWSER_PATHS = (
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+)
+
+
+def find_browser() -> Optional[str]:
+    """A Chromium-family browser: $AW_E2E_BROWSER, then PATH, then the usual install paths."""
+    override = os.environ.get("AW_E2E_BROWSER")
+    if override:
+        return override if Path(override).exists() or shutil.which(override) else None
+    for name in BROWSER_NAMES:
+        found = shutil.which(name)
+        if found:
+            return found
+    return next((p for p in BROWSER_PATHS if Path(p).exists()), None)
+
+
+class _VisibleText(HTMLParser):
+    """Text a user would see: no script, style or <noscript> fallback."""
+
+    HIDDEN = {"script", "style", "noscript", "title"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: List[str] = []
+        self._hidden = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.HIDDEN:
+            self._hidden += 1
+
+    def handle_endtag(self, tag):
+        if tag in self.HIDDEN and self._hidden:
+            self._hidden -= 1
+
+    def handle_data(self, data):
+        if not self._hidden and data.strip():
+            self.parts.append(data.strip())
+
+
+def visible_text(dom: str) -> str:
+    parser = _VisibleText()
+    parser.feed(dom)
+    return " ".join(parser.parts)
+
+
+def check_web_ui_dom(dom: str, bucket_ids: Sequence[str]) -> List[str]:
+    """The rendered Buckets page must show the app shell and every bucket the watchers made.
+
+    Visible text only: the server's static HTML already contains the <noscript>
+    fallback and the bundle's script URLs, so a page whose JavaScript never ran
+    would otherwise look fine.
+    """
+    text = visible_text(dom)
+    failures = []
+    if "Buckets" not in text:
+        failures.append("web UI did not render the Buckets page (the bundled JavaScript did not run)")
+    elif "Timeline" not in text:
+        failures.append("web UI rendered without its navigation menu")
+    missing = [b for b in bucket_ids if b not in text]
+    if missing:
+        failures.append(f"web UI Buckets page does not list: {', '.join(missing)}")
+    return failures
+
+
+def web_ui_check(
+    server_url: str,
+    bucket_ids: Sequence[str],
+    workdir: Path,
+    browser: Optional[str] = None,
+    budget_ms: int = 15000,
+    timeout: float = 90,
+) -> Dict[str, object]:
+    """Open the bundled web UI in a real headless browser and read the page it renders."""
+    browser = browser or find_browser()
+    if not browser:
+        raise SetupError("--check-web-ui needs a Chromium-family browser on PATH (or $AW_E2E_BROWSER)")
+    profile = workdir / "browser-profile"
+    profile.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        browser,
+        "--headless=new",
+        "--no-sandbox",
+        "--disable-gpu",
+        f"--user-data-dir={profile}",
+        f"--virtual-time-budget={budget_ms}",
+        "--dump-dom",
+        f"{server_url}/#/buckets",
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {"browser": browser, "failures": [f"browser did not finish rendering the web UI in {timeout:.0f}s"]}
+    except OSError as exc:
+        raise SetupError(f"could not run the browser {browser}: {exc}") from exc
+    if result.returncode != 0 or not result.stdout.strip():
+        return {
+            "browser": browser,
+            "failures": [f"browser exited {result.returncode} without a page: {result.stderr.strip()[-300:]}"],
+        }
+    return {"browser": browser, "failures": check_web_ui_dom(result.stdout, bucket_ids)}
 
 
 # Tauri compiles aw-server-rust from the git revision in aw-tauri's Cargo.lock,
@@ -989,6 +1097,10 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
                 failures.extend(report["activity"]["failures"])  # type: ignore[index]
                 for gap in report["activity"].get("known_gaps", []):  # type: ignore[union-attr]
                     report.setdefault("warnings", []).append(f"{TAURI_RESEARCH_GAP}: {gap}")  # type: ignore[union-attr]
+            if args.check_web_ui and not down_polls and proc.poll() is None:
+                ids = [b for found in buckets.values() for b in found]
+                report["web_ui"] = web_ui_check(f"http://127.0.0.1:{port}", ids, workdir)
+                failures.extend(report["web_ui"]["failures"])  # type: ignore[index]
             if args.drive_afk and not down_polls and proc.poll() is None:
                 report["afk_activity"] = afk_activity(base, buckets, args.drive_afk)
                 failures.extend(report["afk_activity"]["failures"])  # type: ignore[index]
@@ -1087,6 +1199,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         metavar="TIMEOUT",
         help="Tier 1 (Linux/X11): set aw-watcher-afk's timeout to TIMEOUT seconds, then move the pointer, "
         "idle past the timeout and move again, and require not-afk/afk/not-afk events (needs xdotool)",
+    )
+    p.add_argument(
+        "--check-web-ui",
+        action="store_true",
+        help="open the bundled web UI in a headless Chromium-family browser and require the Buckets page "
+        "to list the watcher buckets (needs chrome/chromium/edge on PATH, or $AW_E2E_BROWSER)",
     )
     p.add_argument("--log-dir", action="append", default=[], help="extra dir to scan for crash lines")
     p.add_argument("--workdir", help="where to unpack and keep logs (default: a temp dir)")

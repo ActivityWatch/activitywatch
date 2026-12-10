@@ -700,3 +700,73 @@ def test_tauri_research_missing_window_coverage_still_fails(monkeypatch):
 
     assert len(result["failures"]) == 1 and "incomplete" in result["failures"][0]
     assert result["known_gaps"] == []
+
+
+RENDERED_BUCKETS = (
+    "<html><head><title>ActivityWatch</title><script src='/js/index.js'></script></head><body>"
+    "<noscript>We're sorry but the ActivityWatch Web UI doesn't work properly without JavaScript</noscript>"
+    "<nav><a>Activity</a><a>Timeline</a></nav><h3>Buckets</h3>"
+    "<div>aw-watcher-afk_host</div><div>aw-watcher-window_host</div></body></html>"
+)
+BUCKETS = ["aw-watcher-afk_host", "aw-watcher-window_host"]
+
+
+def test_web_ui_dom_with_all_buckets_passes():
+    assert e2e.check_web_ui_dom(RENDERED_BUCKETS, BUCKETS) == []
+
+
+def test_web_ui_dom_before_javascript_runs_fails():
+    unrendered = (
+        "<html><head><script src='/js/index.js'></script></head><body>"
+        "<noscript>aw-watcher-afk_host aw-watcher-window_host Buckets Timeline</noscript>"
+        "<div id='app'></div></body></html>"
+    )
+    failures = e2e.check_web_ui_dom(unrendered, BUCKETS)
+    assert any("JavaScript did not run" in f for f in failures)
+    assert any("does not list" in f for f in failures)
+
+
+def test_web_ui_dom_missing_a_bucket_names_it():
+    dom = RENDERED_BUCKETS.replace("aw-watcher-window_host", "")
+    failures = e2e.check_web_ui_dom(dom, BUCKETS)
+    assert failures == ["web UI Buckets page does not list: aw-watcher-window_host"]
+
+
+def test_web_ui_check_requires_a_browser(monkeypatch, tmp_path):
+    monkeypatch.setenv("AW_E2E_BROWSER", "/nonexistent/browser")
+    with pytest.raises(e2e.SetupError, match="Chromium-family browser"):
+        e2e.web_ui_check("http://127.0.0.1:1", BUCKETS, tmp_path)
+
+
+def test_web_ui_check_runs_the_browser_headless_and_checks_the_dump(monkeypatch, tmp_path):
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        return e2e.subprocess.CompletedProcess(cmd, 0, stdout=RENDERED_BUCKETS, stderr="")
+
+    monkeypatch.setattr(e2e.subprocess, "run", fake_run)
+    result = e2e.web_ui_check("http://127.0.0.1:5600", BUCKETS, tmp_path, browser="chrome")
+    assert result["failures"] == []
+    assert "--dump-dom" in seen["cmd"] and "--headless=new" in seen["cmd"]
+    assert seen["cmd"][-1] == "http://127.0.0.1:5600/#/buckets"
+
+
+@pytest.mark.parametrize("stdout,code", [("", 0), (RENDERED_BUCKETS, 1)])
+def test_web_ui_check_fails_when_the_browser_fails(monkeypatch, tmp_path, stdout, code):
+    monkeypatch.setattr(
+        e2e.subprocess,
+        "run",
+        lambda cmd, **kw: e2e.subprocess.CompletedProcess(cmd, code, stdout=stdout, stderr="boom"),
+    )
+    result = e2e.web_ui_check("http://127.0.0.1:5600", BUCKETS, tmp_path, browser="chrome")
+    assert result["failures"] and "browser exited" in result["failures"][0]
+
+
+def test_web_ui_check_reports_a_render_timeout(monkeypatch, tmp_path):
+    def hang(cmd, **kw):
+        raise e2e.subprocess.TimeoutExpired(cmd, 1)
+
+    monkeypatch.setattr(e2e.subprocess, "run", hang)
+    result = e2e.web_ui_check("http://127.0.0.1:5600", BUCKETS, tmp_path, browser="chrome", timeout=1)
+    assert "did not finish rendering" in result["failures"][0]
