@@ -1802,8 +1802,8 @@ jobs:
       - name: Fetch the browser extension and a browser that loads it
         # Tier 1 on Linux also loads the latest published aw-watcher-web
         # against the bundled server. Branded Chrome ignores --load-extension
-        # since 137, so this uses Chrome for Testing.
-        if: runner.os == 'Linux' && (github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/'))
+        # since 137, so this uses Chrome for Testing (no Linux ARM build).
+        if: runner.os == 'Linux' && runner.arch == 'X64' && (github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/'))
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -1960,6 +1960,7 @@ jobs:
           path: |
             e2e/*.json
             e2e/*/entrypoint-output.log
+            e2e/*/browser-output.log
             e2e/*/home/**/*.log
             e2e/crash-reports/*
           if-no-files-found: warn

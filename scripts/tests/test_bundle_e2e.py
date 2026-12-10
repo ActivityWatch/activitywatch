@@ -1136,3 +1136,109 @@ def test_serve_pages_chain_to_the_next_page(tmp_path):
     server.server_close()
     assert "location.href = 'b.html'" in (tmp_path / "pages" / "a.html").read_text()
     assert "location.href" not in (tmp_path / "pages" / "b.html").read_text()
+
+
+@pytest.mark.parametrize("crx", [b"not a CRX", b"Cr24\x03\x00\x00\x00\x01\x00\x00\x00\x80"])
+def test_bad_store_crx_is_reported_as_setup_error(monkeypatch, tmp_path, crx):
+    import json
+
+    extension = tmp_path / "ext"
+    extension.mkdir()
+    (extension / "manifest.json").write_text("{}")
+    package = tmp_path / "store.crx"
+    package.write_bytes(crx)
+    monkeypatch.setenv("AW_E2E_EXTENSION_CRX", str(package))
+    monkeypatch.setenv("AW_E2E_EXTENSION_BROWSER", "chrome")
+    monkeypatch.setattr(
+        e2e, "run", lambda args: e2e.web_extension_activity("base", extension, tmp_path, 8)
+    )
+    report = tmp_path / "report.json"
+    assert e2e.main(["bundle.zip", "--report", str(report)]) == 2
+    assert "store CRX" in json.loads(report.read_text())["setup_error"]
+
+
+def test_page_visits_are_observed_by_the_server(tmp_path):
+    visits = {}
+    server, urls = e2e.serve_pages(tmp_path / "pages", ("a", "b"), visits=visits)
+    try:
+        before = time.time()
+        e2e.urllib.request.urlopen(urls["a"], timeout=5).close()
+        deadline = time.monotonic() + 2
+        while "/a.html" not in visits and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert before <= visits["/a.html"] <= time.time()
+        assert "/b.html" not in visits
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_extension_drive_waits_for_slow_start_and_uses_its_own_profile(monkeypatch, tmp_path):
+    clock = [0.0]
+    visits = {}
+    seen = {}
+
+    def sleep(seconds):
+        clock[0] += seconds
+        for i, title in enumerate(("a", "b", "c")):
+            at = 20 + i * 8
+            if clock[0] >= at:
+                visits[f"/{title}.html"] = at
+
+    class Browser:
+        returncode = None
+
+        def __init__(self, args, **kwargs):
+            seen["args"] = args
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            seen["terminated_at"] = clock[0]
+
+        def wait(self, timeout):
+            return 0
+
+    monkeypatch.setattr(e2e.time, "sleep", sleep)
+    monkeypatch.setattr(e2e.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(e2e.time, "time", lambda: clock[0])
+    monkeypatch.setattr(e2e.subprocess, "Popen", Browser)
+    urls = {title: f"http://127.0.0.1:1/{title}.html" for title in ("a", "b", "c")}
+    log = e2e.drive_web_extension("chrome", tmp_path / "ext", tmp_path, urls, 8, visits)
+    assert [step["at"] for step in log] == [20, 28, 36]
+    assert seen["terminated_at"] >= 44
+    assert f"--user-data-dir={tmp_path / 'extension-browser-profile'}" in seen["args"]
+
+
+@pytest.mark.parametrize("started", [False, True])
+def test_extension_drive_times_out_and_stops_browser(monkeypatch, tmp_path, started):
+    clock = [0.0]
+    stopped = []
+    visits = {"/a.html": 0} if started else {}
+
+    class Browser:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            stopped.append(True)
+
+        def wait(self, timeout):
+            return 0
+
+    monkeypatch.setattr(e2e.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(e2e.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr(e2e.subprocess, "Popen", Browser)
+    phase = "page navigation" if started else "startup"
+    with pytest.raises(e2e.SetupError, match=f"browser {phase} timed out.*browser-output.log"):
+        e2e.drive_web_extension(
+            "chrome", tmp_path / "ext", tmp_path,
+            {"a": "http://127.0.0.1:1/a.html", "b": "http://127.0.0.1:1/b.html"},
+            8, visits, startup_timeout=2,
+        )
+    assert stopped == [True]
+    assert clock[0] == (46 if started else 2)

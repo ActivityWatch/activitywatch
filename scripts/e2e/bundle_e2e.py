@@ -962,7 +962,8 @@ class _QuietHandler(http.server.SimpleHTTPRequestHandler):
 
 
 def serve_pages(
-    root: Path, titles: Sequence[str], dwell: float = 0
+    root: Path, titles: Sequence[str], dwell: float = 0,
+    visits: Optional[Dict[str, float]] = None,
 ) -> Tuple[http.server.ThreadingHTTPServer, Dict[str, str]]:
     """Serve one static page per title on an ephemeral localhost port; returns (server, {title: url}).
 
@@ -980,7 +981,13 @@ def serve_pages(
         (root / f"{title}.html").write_text(
             f"<!doctype html><html><head><title>{title}</title></head><body><h1>{title}</h1>{script}</body></html>\n"
         )
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_QuietHandler, directory=str(root)))
+    class Handler(_QuietHandler):
+        def do_GET(self):
+            super().do_GET()
+            if visits is not None and self.path in {f"/{title}.html" for title in titles}:
+                visits.setdefault(self.path, time.time())
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(root)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     port = server.server_address[1]
     return server, {t: f"http://127.0.0.1:{port}/{t}.html" for t in titles}
@@ -1063,23 +1070,39 @@ def extension_browser_args(browser: str, extension: Path, profile: Path) -> List
 
 
 def drive_web_extension(
-    browser: str, extension: Path, workdir: Path, urls: Dict[str, str], dwell: float
+    browser: str, extension: Path, workdir: Path, urls: Dict[str, str], dwell: float,
+    visits: Dict[str, float], startup_timeout: float = 60,
 ) -> List[Dict[str, object]]:
     """Open the first page in one headful profile with the extension loaded; the pages chain themselves.
 
     The launch installs the extension (Chromium builds enable collection on
     install). Each page navigates to the next after `dwell` seconds in the same
-    tab (see serve_pages), so the log times are scheduled, not observed. The
-    browser is stopped before returning.
+    tab (see serve_pages). Wait for observed page requests, with a separate
+    startup deadline, then leave the last page open for its dwell time.
+    The browser is stopped before returning.
     """
-    args = extension_browser_args(browser, extension, workdir / "browser-profile")
+    args = extension_browser_args(browser, extension, workdir / "extension-browser-profile")
     log_path = workdir / "browser-output.log"
     items = list(urls.items())
     with open(log_path, "ab") as log:
-        start = time.time()
         proc = subprocess.Popen(args + [items[0][1]], stdout=log, stderr=subprocess.STDOUT)
         try:
-            time.sleep(dwell * len(items) + 2)
+            deadline = time.monotonic() + startup_timeout
+            started = False
+            paths = [urllib.parse.urlparse(url).path for _, url in items]
+            while True:
+                if proc.poll() is not None:
+                    raise SetupError(f"browser exited {proc.returncode} during the extension drive; see {log_path}")
+                if not started and paths[0] in visits:
+                    started = True
+                    deadline = time.monotonic() + dwell * len(items) + 30
+                if all(path in visits for path in paths):
+                    break
+                if time.monotonic() >= deadline:
+                    phase = "page navigation" if started else "startup"
+                    raise SetupError(f"browser {phase} timed out during the extension drive; see {log_path}")
+                time.sleep(0.25)
+            time.sleep(dwell + 2)
             if proc.poll() is not None:
                 raise SetupError(f"browser exited {proc.returncode} during the extension drive; see {log_path}")
         finally:
@@ -1088,7 +1111,7 @@ def drive_web_extension(
                 proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
                 proc.kill()
-    return [{"title": t, "url": u, "at": start + i * dwell} for i, (t, u) in enumerate(items)]
+    return [{"title": t, "url": u, "at": visits[urllib.parse.urlparse(u).path]} for t, u in items]
 
 
 def check_web_events(events: Sequence[Dict[str, object]], driver_log: Sequence[Dict[str, object]]) -> List[str]:
@@ -1126,11 +1149,15 @@ def web_extension_activity(
     key = None
     crx = os.environ.get("AW_E2E_EXTENSION_CRX")
     if crx:
-        key = crx_public_key(Path(crx).read_bytes())
+        try:
+            key = crx_public_key(Path(crx).read_bytes())
+        except (ValueError, IndexError) as e:
+            raise SetupError(f"invalid store CRX {crx}: {e}") from e
     extension = keyed_extension(extension, workdir / "web-extension", key)
-    server, urls = serve_pages(workdir / "web-pages", WEB_PAGE_TITLES, dwell)
+    visits: Dict[str, float] = {}
+    server, urls = serve_pages(workdir / "web-pages", WEB_PAGE_TITLES, dwell, visits)
     try:
-        driver_log = drive_web_extension(browser, extension, workdir, urls, dwell)
+        driver_log = drive_web_extension(browser, extension, workdir, urls, dwell, visits)
     finally:
         server.shutdown()
         server.server_close()

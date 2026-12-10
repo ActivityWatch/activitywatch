@@ -51,3 +51,18 @@ def test_tagged_e2e_version_matches_each_bundled_server():
             )
             expected = tag.removesuffix("-research") if app == "qt" else tag
             assert result.stdout.splitlines() == ["--expect-version", expected]
+
+
+def test_extension_fetch_is_limited_to_linux_x64():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+    steps = workflow["jobs"]["e2e-tier0"]["steps"]
+    fetch = next(step for step in steps if step.get("name", "").startswith("Fetch the browser extension"))
+    assert "runner.os == 'Linux'" in fetch["if"]
+    assert "runner.arch == 'X64'" in fetch["if"]
+
+
+def test_extension_browser_log_is_uploaded():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+    steps = workflow["jobs"]["e2e-tier0"]["steps"]
+    upload = next(step for step in steps if step.get("name") == "Upload E2E reports and logs")
+    assert "e2e/*/browser-output.log" in upload["with"]["path"].splitlines()
