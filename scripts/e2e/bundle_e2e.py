@@ -547,6 +547,46 @@ def drive_windows_x11(titles: Sequence[str], dwell: float, rounds: int = 2) -> L
     return log
 
 
+def drive_windows_macos(titles: Sequence[str], dwell: float, rounds: int = 2) -> List[Dict[str, object]]:
+    """Use AppKit-owned windows: Apple Events would prompt for runner consent."""
+    script = Path(__file__).with_name("macos_windows.swift")
+    try:
+        # AppKit activation needs an application bundle, not swift's interpreter.
+        with tempfile.TemporaryDirectory(prefix="aw-e2e-driver-") as temp:
+            contents = Path(temp) / "WindowDriver.app" / "Contents"
+            executable = contents / "MacOS" / "WindowDriver"
+            executable.parent.mkdir(parents=True)
+            with (contents / "Info.plist").open("wb") as stream:
+                plistlib.dump({"CFBundleExecutable": "WindowDriver", "CFBundleIdentifier": "net.activitywatch.e2e.windows",
+                               "CFBundleName": "WindowDriver", "CFBundlePackageType": "APPL"}, stream)
+            subprocess.run(["swiftc", str(script), "-o", str(executable)],
+                           capture_output=True, text=True, check=True, timeout=60)
+            stdout, stderr = Path(temp) / "driver.json", Path(temp) / "driver.err"
+            subprocess.run(
+                ["open", "-W", "-n", "--stdout", str(stdout), "--stderr", str(stderr),
+                 str(contents.parent), "--args", str(dwell), str(rounds), *titles],
+                capture_output=True, text=True, check=True,
+                timeout=30 + (dwell + 10) * len(titles) * rounds,
+            )
+            result = subprocess.CompletedProcess([], 0, stdout=stdout.read_text() if stdout.exists() else "")
+            if stderr.exists() and stderr.read_text().strip() and not result.stdout.strip():
+                raise SetupError(f"macOS AppKit window driver failed: {stderr.read_text()}")
+    except (OSError, subprocess.SubprocessError) as exc:
+        detail = getattr(exc, "stderr", None) or str(exc)
+        raise SetupError(f"macOS AppKit window driver failed: {detail}") from exc
+    try:
+        log = json.loads(result.stdout)
+        expected = list(titles) * rounds + [None]
+        if [row["title"] for row in log] != expected:
+            raise ValueError("incomplete focus sequence")
+        times = [float(row["at"]) for row in log]
+        if any(end <= start for start, end in zip(times, times[1:])):
+            raise ValueError("focus timestamps are not increasing")
+    except (ValueError, KeyError, TypeError) as exc:
+        raise SetupError(f"macOS window driver returned an invalid log: {exc}") from exc
+    return log
+
+
 def check_window_events(
     events: Sequence[Dict[str, object]],
     driver_log: Sequence[Dict[str, object]],
@@ -607,7 +647,8 @@ def window_activity(
     window_ids = buckets.get("aw-watcher-window_") or []
     if not window_ids:
         return {"failures": ["no window bucket to check simulated activity against"]}
-    driver_log = drive_windows_x11(ACTIVITY_TITLES, dwell)
+    driver = drive_windows_macos if sys.platform == "darwin" else drive_windows_x11
+    driver_log = driver(ACTIVITY_TITLES, dwell)
 
     def check(events, log):
         return check_window_events(events, log, titles_recorded=edition != "research")
@@ -974,8 +1015,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--drive-windows",
         type=float,
         metavar="DWELL",
-        help="Tier 1 (Linux/X11): after observing, focus three titled windows for DWELL seconds each, "
-        "twice, and require matching window events (needs xdotool, xmessage and an EWMH window manager)",
+        help="Tier 1: focus three titled windows twice for DWELL seconds and require matching events. "
+        "Linux needs xdotool, xmessage and an EWMH window manager; macOS uses the Swift/AppKit driver.",
     )
     p.add_argument(
         "--drive-afk",

@@ -1833,12 +1833,16 @@ jobs:
             exit 1
           fi
           # Tier 1 (tags and nightly): also drive window focus changes and an
-          # input/idle/input schedule, and check the window and afk buckets
-          # recorded them. Linux Qt only for now.
+          # input/idle/input schedule, and check the watcher buckets. macOS
+          # Qt has window activity; its AFK input driver is not implemented yet.
           tier1=()
-          if [[ "$RUNNER_OS" == Linux && "$APP" == qt ]] \
+          if [[ "$APP" == qt ]] \
               && [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_REF" == refs/tags/* ]]; then
-            tier1=(--drive-windows 10 --drive-afk 20)
+            if [[ "$RUNNER_OS" == Linux ]]; then
+              tier1=(--drive-windows 10 --drive-afk 20)
+            elif [[ "$RUNNER_OS" == macOS ]]; then
+              tier1=(--drive-windows 10)
+            fi
           fi
           # On a tag every bundled server must report the tagged version, so a
           # stale server in the bundle fails here. Research tags share it.

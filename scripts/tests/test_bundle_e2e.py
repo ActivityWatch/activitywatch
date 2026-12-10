@@ -525,3 +525,55 @@ def test_afk_config_is_written_for_both_editions(tmp_path):
     paths = e2e.write_afk_config(tmp_path, 15)
     assert {p.parts[-3] for p in paths} == {"activitywatch", "activitywatch-research"}
     assert all("timeout = 15\n" in p.read_text() for p in paths)
+
+
+@pytest.mark.parametrize("platform,driver", [("linux", "drive_windows_x11"), ("darwin", "drive_windows_macos")])
+def test_window_activity_dispatches_to_the_native_driver(monkeypatch, platform, driver):
+    monkeypatch.setattr(e2e.sys, "platform", platform)
+    log = [{"title": "alpha", "at": 1}, {"title": None, "at": 2}]
+    calls = []
+    monkeypatch.setattr(e2e, driver, lambda titles, dwell: calls.append((titles, dwell)) or log, raising=False)
+    monkeypatch.setattr(e2e, "poll_checked_events", lambda *a: ([], []))
+    report = e2e.window_activity("http://localhost", {"aw-watcher-window_": ["bucket"]}, 10)
+    assert calls == [(e2e.ACTIVITY_TITLES, 10)]
+    assert report["driver_log"] == log
+
+
+def test_macos_driver_uses_appkit_and_returns_the_focus_log(monkeypatch):
+    import json
+    import subprocess
+    calls = []
+    expected = [{"title": "alpha", "at": 1}, {"title": None, "at": 11}]
+    def run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        if cmd[0] == "open":
+            Path(cmd[cmd.index("--stdout") + 1]).write_text(json.dumps(expected))
+        return subprocess.CompletedProcess(cmd, 0, stdout="")
+    monkeypatch.setattr(e2e.subprocess, "run", run)
+    assert e2e.drive_windows_macos(["alpha"], 10, rounds=1) == expected
+    assert calls[0][0][0] == "swiftc"
+    assert calls[1][0][-3:] == ["10", "1", "alpha"]
+    assert calls[1][0][:3] == ["open", "-W", "-n"]
+    assert any(arg.endswith("WindowDriver.app") for arg in calls[1][0])
+    assert calls[1][1]["timeout"] > 10
+
+
+@pytest.mark.parametrize("output", ["not-json", "[]", '[{"title":"alpha","at":1}]'])
+def test_macos_driver_refuses_incomplete_logs(monkeypatch, output):
+    import subprocess
+    def run(cmd, **kwargs):
+        if cmd[0] == "open":
+            Path(cmd[cmd.index("--stdout") + 1]).write_text(output)
+        return subprocess.CompletedProcess(cmd, 0, stdout="")
+    monkeypatch.setattr(e2e.subprocess, "run", run)
+    with pytest.raises(e2e.SetupError, match="log"):
+        e2e.drive_windows_macos(["alpha"], 10, rounds=1)
+
+
+def test_macos_driver_classifies_focus_failure_as_setup(monkeypatch):
+    import subprocess
+    def fail(cmd, **kwargs):
+        raise subprocess.CalledProcessError(2, cmd, stderr="AppKit did not activate alpha within 10s")
+    monkeypatch.setattr(e2e.subprocess, "run", fail)
+    with pytest.raises(e2e.SetupError, match="activate"):
+        e2e.drive_windows_macos(["alpha"], 10, rounds=1)
