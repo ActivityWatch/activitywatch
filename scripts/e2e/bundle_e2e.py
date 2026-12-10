@@ -836,6 +836,13 @@ def window_activity(
         "driver_log": driver_log,
         "event_count": len(events),
         "titles_seen": titles,
+        # The events themselves, so a failed coverage check shows which span was
+        # missing (the macOS legs flake on one interval in a few runs).
+        "events": [
+            {"timestamp": e.get("timestamp"), "duration": e.get("duration"),
+             "title": (e.get("data") or {}).get("title"), "app": (e.get("data") or {}).get("app")}
+            for e in events
+        ],
         "failures": [f for f in failures if f not in known_gaps],
         "known_gaps": known_gaps,
     }

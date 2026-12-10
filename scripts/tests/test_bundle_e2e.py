@@ -639,6 +639,18 @@ def test_window_activity_dispatches_to_the_native_driver(monkeypatch, platform, 
     assert report["driver_log"] == log
 
 
+
+def test_window_activity_reports_the_events_it_checked(monkeypatch):
+    monkeypatch.setattr(e2e.sys, "platform", "linux")
+    monkeypatch.setattr(e2e, "drive_windows_x11", lambda titles, dwell: [{"title": "alpha", "at": 1}, {"title": None, "at": 2}])
+    event = {"timestamp": "2026-12-10T05:11:18+00:00", "duration": 9.5, "data": {"title": "alpha", "app": "WindowDriver"}}
+    monkeypatch.setattr(e2e, "poll_checked_events", lambda *a: ([event], ["incomplete"]))
+    report = e2e.window_activity("http://localhost", {"aw-watcher-window_": ["bucket"]}, 10)
+    assert report["events"] == [
+        {"timestamp": "2026-12-10T05:11:18+00:00", "duration": 9.5, "title": "alpha", "app": "WindowDriver"}
+    ]
+    assert report["failures"] == ["incomplete"]
+
 def test_macos_driver_uses_appkit_and_returns_the_focus_log(monkeypatch):
     import json
     import subprocess
