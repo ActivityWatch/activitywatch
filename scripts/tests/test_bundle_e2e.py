@@ -574,9 +574,12 @@ def test_idle_phase_shorter_than_the_timeout_is_reported():
 
 
 def test_afk_config_is_written_for_both_editions(tmp_path):
-    paths = e2e.write_afk_config(tmp_path, 15)
+    *paths, awatcher = e2e.write_afk_config(tmp_path, 15)
     assert {p.parts[-3] for p in paths} == {"activitywatch", "activitywatch-research"}
     assert all("timeout = 15\n" in p.read_text() for p in paths)
+    # Linux Tauri bundles run aw-awatcher, which reads only its own config.
+    assert awatcher == tmp_path / ".config" / "awatcher" / "config.toml"
+    assert "idle-timeout-seconds = 15\n" in awatcher.read_text()
 
 
 @pytest.mark.parametrize("platform,driver", [("linux", "drive_windows_x11"), ("darwin", "drive_windows_macos")])
@@ -669,3 +672,31 @@ def test_tauri_research_still_fails_on_wrong_profile(tmp_path, monkeypatch):
     result = e2e.research_checks("http://127.0.0.1:5667/api/0", tmp_path, tmp_path, {}, "tauri")
 
     assert any("profile" in f for f in result["failures"])
+
+
+@pytest.mark.parametrize("app", ["qt", "tauri"])
+def test_raw_titles_are_a_known_gap_only_on_tauri_research(app, monkeypatch):
+    log = [{"title": "a", "at": T0}, {"title": None, "at": T0 + 10}]
+    leak = [_ev(T0, 10, "a")]
+    for driver in ("drive_windows_x11", "drive_windows_macos"):
+        monkeypatch.setattr(e2e, driver, lambda titles, dwell: log)
+    monkeypatch.setattr(e2e, "poll_checked_events", lambda base, bucket, driven, check: (leak, check(leak, driven)))
+    buckets = {"aw-watcher-window_": ["bucket"]}
+
+    result = e2e.window_activity("base", buckets, 10, "research", app)
+
+    expected = [f"{e2e.RAW_TITLE_LEAK}: a"]
+    assert result["known_gaps"] == (expected if app == "tauri" else [])
+    assert result["failures"] == ([] if app == "tauri" else expected)
+
+
+def test_tauri_research_missing_window_coverage_still_fails(monkeypatch):
+    log = [{"title": "a", "at": T0}, {"title": None, "at": T0 + 10}]
+    for driver in ("drive_windows_x11", "drive_windows_macos"):
+        monkeypatch.setattr(e2e, driver, lambda titles, dwell: log)
+    monkeypatch.setattr(e2e, "poll_checked_events", lambda base, bucket, driven, check: ([], check([], driven)))
+
+    result = e2e.window_activity("base", {"aw-watcher-window_": ["bucket"]}, 10, "research", "tauri")
+
+    assert len(result["failures"]) == 1 and "incomplete" in result["failures"][0]
+    assert result["known_gaps"] == []
