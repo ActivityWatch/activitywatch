@@ -262,14 +262,17 @@ def test_setup_exe_outside_windows_is_a_setup_error(tmp_path):
         e2e.unpack(f, tmp_path / "out")
 
 
+REAL_OS_NAME = os.name
+
+
 def _fake_windows(monkeypatch, run):
     """Make `_install_inno` believe it is on Windows for the duration of the fake installer only.
 
-    pathlib picks its flavour from os.name, so it must read "posix" everywhere else.
+    pathlib picks its flavour from os.name, so it must read the real value everywhere else.
     """
 
     def wrapped(cmd, **kw):
-        monkeypatch.setattr(e2e.os, "name", "posix")
+        monkeypatch.setattr(e2e.os, "name", REAL_OS_NAME)
         try:
             return run(cmd, **kw)
         finally:
@@ -297,7 +300,7 @@ def test_setup_exe_installs_silently_per_user_into_the_workdir(tmp_path, monkeyp
     try:
         root = e2e.unpack(f, out)
     finally:
-        monkeypatch.setattr(e2e.os, "name", "posix")
+        monkeypatch.setattr(e2e.os, "name", REAL_OS_NAME)
     assert root == out
     assert {"/VERYSILENT", "/CURRENTUSER", "/NORESTART", "/SUPPRESSMSGBOXES"} <= set(seen["cmd"])
     assert f"/DIR={out / 'installed'}" in seen["cmd"]
@@ -318,7 +321,7 @@ def test_setup_exe_failure_reports_the_install_log(tmp_path, monkeypatch):
         try:
             e2e.unpack(f, out)
         finally:
-            monkeypatch.setattr(e2e.os, "name", "posix")
+            monkeypatch.setattr(e2e.os, "name", REAL_OS_NAME)
 
 
 def test_deb_refuses_a_system_install_without_the_opt_in(tmp_path, monkeypatch):
@@ -331,6 +334,7 @@ def test_deb_refuses_a_system_install_without_the_opt_in(tmp_path, monkeypatch):
         e2e.unpack(f, tmp_path / "out")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX symlinks and geteuid")
 def test_deb_installs_then_links_the_entry_point(tmp_path, monkeypatch):
     f = tmp_path / "activitywatch-tauri-v0.14.3-linux-x86_64.deb"
     f.write_bytes(b"")
@@ -360,6 +364,7 @@ def test_deb_installs_then_links_the_entry_point(tmp_path, monkeypatch):
     assert e2e.find_entrypoint(root, "tauri").name == "aw-tauri"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX geteuid")
 def test_deb_install_failure_reports_apt_output(tmp_path, monkeypatch):
     f = tmp_path / "activitywatch-v0.14.3-linux-x86_64.deb"
     f.write_bytes(b"")
@@ -753,7 +758,7 @@ def test_afk_schedule_is_input_idle_input(monkeypatch):
 
 
 def test_windows_afk_driver_refuses_other_platforms(monkeypatch):
-    monkeypatch.setattr(e2e.os, "name", "posix")
+    monkeypatch.setattr(e2e.os, "name", REAL_OS_NAME)
     with pytest.raises(e2e.SetupError):
         e2e.drive_afk_windows(20)
 

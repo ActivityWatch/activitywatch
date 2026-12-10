@@ -181,7 +181,7 @@ def _install_inno(installer: Path, dest: Path) -> None:
         try:
             tail = " | ".join(log.read_text(errors="replace").splitlines()[-5:])
         except OSError:
-            pass
+            tail = ""  # no install log (it never started): report the exit code alone
         raise SetupError(f"{installer.name}: installer exited {proc.returncode}; {tail or 'no install log'}")
 
 

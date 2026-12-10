@@ -1882,6 +1882,13 @@ jobs:
           while IFS= read -r a; do
             name="$(basename "$a")"
             echo "::group::$name"
+            if [[ "$RUNNER_OS" == Windows ]]; then
+              # Windows' known folders ignore the harness's redirected HOME, so
+              # a previous artifact's server database and logs live in the
+              # runner's real profile. Without this, the installer boot would
+              # find the zip run's watcher buckets and pass on them.
+              rm -rf "$LOCALAPPDATA"/activitywatch* "$APPDATA"/activitywatch* 2>/dev/null || true
+            fi
             # An installer is booted (Tier 0) but not driven: the zip legs
             # already cover the same files under Tier 1, and the install is
             # what differs.
