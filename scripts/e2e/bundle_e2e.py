@@ -12,6 +12,8 @@ aw-tauri, never the server directly), and asserts for a while that:
 - no crash/restart lines appear in the logs;
 - a SIGTERM to the entry point leaves no child process behind (POSIX; for an
   AppImage, the signal goes to the app the AppImage runtime started);
+- with --restart-check, a second launch of the same install serves every
+  watcher event the first run had committed (no data lost on shutdown);
 - research builds neither import nor change an existing standard install
   (Linux and macOS);
 - research builds run the research profile, sanitise exports, refuse the
@@ -54,6 +56,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from collections import defaultdict
 from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
@@ -443,7 +446,12 @@ def seed_standard_install(home: Path, platform: str = sys.platform) -> None:
         data = home / ".local" / "share"
     server = data / "activitywatch" / "aw-server"
     server.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(str(server / "peewee-sqlite.v2.db"))
+    db_path = server / "peewee-sqlite.v2.db"
+    if db_path.exists():
+        # Do not overwrite evidence or reuse history that a previous research
+        # launch may already have imported. A new run needs a fresh seed.
+        raise SetupError(f"standard-install seed already exists at {db_path}; use a fresh --workdir")
+    db = sqlite3.connect(str(db_path))
     try:
         with db:
             db.execute(
@@ -1434,6 +1442,131 @@ def afk_activity(base: str, buckets: Dict[str, List[str]], timeout: float) -> Di
     }
 
 
+# aw-server-rust checks its 15 s commit interval after handling a datastore
+# request, not on a timer. A forced kill loses the open batch.
+RESTART_SETTLE = 20
+
+
+def settle_writes(base: str, seconds: float) -> None:
+    time.sleep(seconds)
+    # /info never touches the datastore. The first bucket read triggers the
+    # interval check but its response precedes commit; a second read crosses
+    # that commit boundary on the single worker before we stop the process.
+    get_json(f"{base}/buckets/")
+    get_json(f"{base}/buckets/")
+
+
+def wait_for_server(proc: subprocess.Popen, base: str, timeout: float) -> Optional[Dict[str, object]]:
+    """Poll /info until it answers; None if the entry point exits or time runs out."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return None
+        try:
+            return get_json(f"{base}/info")
+        except (urllib.error.URLError, OSError, ValueError):
+            time.sleep(1)
+    return None
+
+
+PersistedEvent = Tuple[float, str, float]
+
+
+def event_key(event: Dict[str, object]) -> PersistedEvent:
+    return (
+        round(_iso_to_epoch(str(event["timestamp"])), 3),
+        json.dumps(event.get("data"), sort_keys=True),
+        float(event.get("duration", 0)),  # type: ignore[arg-type]
+    )
+
+
+def persisted_events(base: str, bucket_ids: Sequence[str]) -> Dict[str, List[PersistedEvent]]:
+    # No limit parameter: both servers then return every event.
+    return {
+        b: sorted(event_key(e) for e in get_json(f"{base}/buckets/{urllib.parse.quote(b)}/events", timeout=10))
+        for b in bucket_ids
+    }
+
+
+def check_persisted(
+    before: Dict[str, List[PersistedEvent]], after: Dict[str, List[PersistedEvent]]
+) -> List[str]:
+    if not any(before.values()):
+        return ["restart check had no events to compare: the snapshot before shutdown was empty"]
+    failures = []
+    for bucket_id, keys in sorted(before.items()):
+        if bucket_id not in after:
+            failures.append(f"bucket {bucket_id} is gone after a restart")
+            continue
+        old = defaultdict(list)
+        new = defaultdict(list)
+        for start, data, duration in keys:
+            old[start, data].append(duration)
+        for start, data, duration in after[bucket_id]:
+            new[start, data].append(duration)
+        missing = sum(max(0, len(durations) - len(new[key])) for key, durations in old.items())
+        if missing:
+            failures.append(
+                f"{missing} of {len(keys)} event(s) in {bucket_id} are gone after a restart"
+            )
+        # Heartbeats can grow, but recorded time must never shrink. Pair equal
+        # identities largest-first so duplicate events cannot reuse one match.
+        shrunk = sum(
+            after_duration + 1e-6 < before_duration
+            for key, durations in old.items()
+            for before_duration, after_duration in zip(
+                sorted(durations, reverse=True), sorted(new[key], reverse=True)
+            )
+        )
+        if shrunk:
+            failures.append(f"{shrunk} event(s) in {bucket_id} lost duration after a restart")
+    return failures
+
+
+def restart_check(
+    entry: Path,
+    app: str,
+    env: Dict[str, str],
+    log_path: Path,
+    port: int,
+    before: Dict[str, List[PersistedEvent]],
+    args: argparse.Namespace,
+) -> Dict[str, object]:
+    """Launch the same install again and require the events snapshotted before shutdown."""
+    result: Dict[str, object] = {
+        "buckets": len(before),
+        "events_before": sum(len(v) for v in before.values()),
+        "failures": [],
+    }
+    failures: List[str] = result["failures"]  # type: ignore[assignment]
+    deadline = time.monotonic() + args.shutdown_timeout
+    while port_in_use(port) and time.monotonic() < deadline:
+        time.sleep(0.5)
+    if port_in_use(port):
+        failures.append(f"port {port} still answers {args.shutdown_timeout:.0f}s after shutdown; cannot restart")
+        return result
+    base = f"http://127.0.0.1:{port}/api/0"
+    start = time.monotonic()
+    proc = launch(entry, app, env, log_path, gui=not args.no_gui)
+    try:
+        if wait_for_server(proc, base, args.startup_timeout) is None:
+            failures.append(
+                f"server did not answer within {args.startup_timeout:.0f}s of a restart"
+                + (f" (entry point exited {proc.poll()})" if proc.poll() is not None else "")
+            )
+            return result
+        result["server_up_after_s"] = round(time.monotonic() - start, 1)
+        present = set(get_json(f"{base}/buckets/"))
+        if args.edition == "research" and os.name != "nt" and SENTINEL_BUCKET in present:
+            failures.append("research server imported the standard install's history after a restart")
+        failures.extend(check_persisted(before, persisted_events(base, [b for b in before if b in present])))
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        failures.append(f"could not read the restarted server: {e}")
+    finally:
+        result["shutdown"] = shutdown(proc, args.shutdown_timeout, appimage=entry.name.endswith(".AppImage"))
+    return result
+
+
 def launch(entry: Path, app: str, env: Dict[str, str], log_path: Path, gui: bool) -> subprocess.Popen:
     args = [str(entry)]
     if app == "qt":
@@ -1565,16 +1698,9 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
     base = f"http://127.0.0.1:{port}/api/0"
     start = time.monotonic()
     proc = launch(entry, app, env, entry_log, gui=not args.no_gui)
+    snapshot: Optional[Dict[str, List[PersistedEvent]]] = None
     try:
-        info = None
-        while time.monotonic() - start < args.startup_timeout:
-            if proc.poll() is not None:
-                break
-            try:
-                info = get_json(f"{base}/info")
-                break
-            except (urllib.error.URLError, OSError, ValueError):
-                time.sleep(1)
+        info = wait_for_server(proc, base, args.startup_timeout)
         if info is None:
             failures.append(
                 f"server did not answer {base}/info within {args.startup_timeout:.0f}s"
@@ -1634,8 +1760,20 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
                 if gaps:
                     warnings: List[str] = report.setdefault("warnings", [])  # type: ignore[assignment]
                     warnings.extend(f"{TAURI_RESEARCH_GAP}: {gap}" for gap in gaps)
+            if args.restart_check and not down_polls and proc.poll() is None:
+                try:
+                    # Refresh after all drivers: the browser creates its bucket
+                    # after the initial AFK/window observation loop.
+                    snapshot = persisted_events(base, sorted(get_json(f"{base}/buckets/")))
+                    settle_writes(base, args.restart_settle)
+                except (urllib.error.URLError, OSError, ValueError) as e:
+                    failures.append(f"restart check could not read the events before shutdown: {e}")
             if proc.poll() is not None and (
-                args.drive_windows or args.check_web_ui or args.drive_afk or args.drive_web_extension
+                args.drive_windows
+                or args.check_web_ui
+                or args.drive_afk
+                or args.drive_web_extension
+                or args.restart_check
             ):
                 failures.append(f"entry point exited with {proc.poll()} during Tier 1 checks")
             if down_polls:
@@ -1643,10 +1781,26 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
             missing = [p for p, ids in buckets.items() if not ids] if buckets else list(args.bucket_prefix)
             if missing:
                 failures.append(f"no bucket with prefix {', '.join(missing)} after {args.duration:.0f}s")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        failures.append(f"could not complete running-server checks: {e}")
     finally:
         report["shutdown"] = shutdown(proc, args.shutdown_timeout, appimage=entry.name.endswith(".AppImage"))
 
-    # Compared after shutdown so that writes on exit count too.
+    restart_log = workdir / "entrypoint-restart-output.log"
+    if snapshot is not None:
+        # Pass the resolved edition (which may have come from the artifact name).
+        restart_args = argparse.Namespace(**vars(args))
+        restart_args.edition = edition
+        report["restart"] = restart_check(entry, app, env, restart_log, port, snapshot, restart_args)
+        failures.extend(report["restart"]["failures"])  # type: ignore[index]
+        again = report["restart"].get("shutdown")  # type: ignore[union-attr]
+        if isinstance(again, dict) and again.get("surviving_children"):
+            failures.append(
+                f"{len(again['surviving_children'])} child process(es) survived SIGTERM after the restart"
+            )
+
+    # Compared after shutdown (and the restart) so that writes on exit, and a
+    # second start's legacy import, count too.
     if standard_before is not None:
         changes = snapshot_changes(standard_before, snapshot_standard_dirs(home))
         report["standard_install_changes"] = changes
@@ -1669,6 +1823,8 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
             )
 
     log_dirs = [entry_log, home, *[Path(p) for p in args.log_dir]]
+    if restart_log.exists():
+        log_dirs.insert(1, restart_log)
     if os.name == "nt" and os.environ.get("LOCALAPPDATA"):
         # Windows resolves user dirs through the known-folder API, not the
         # redirected env vars, so the logs land in the runner's real profile.
@@ -1689,6 +1845,8 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
         # The entry point's own output usually names the cause (a missing
         # shared library, a crash) when nothing else in the report does.
         report["entrypoint_output_tail"] = output_tail(entry_log)
+        if restart_log.exists():
+            report["restart_output_tail"] = output_tail(restart_log)
     report["passed"] = not failures
     return report
 
@@ -1742,6 +1900,18 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "Chromium-family browser ($AW_E2E_EXTENSION_BROWSER; branded Chrome ignores --load-extension), "
         "open local pages and require each in the aw-watcher-web bucket",
     )
+    p.add_argument(
+        "--restart-check",
+        action="store_true",
+        help="snapshot every watcher event, wait --restart-settle seconds, shut down, launch the same "
+        "install again and require every snapshotted event back (data lost or a database broken on shutdown)",
+    )
+    p.add_argument(
+        "--restart-settle",
+        type=float,
+        default=RESTART_SETTLE,
+        help="seconds between the snapshot and shutdown; longer than aw-server-rust's 15 s commit interval",
+    )
     p.add_argument("--web-dwell", type=float, default=8, help="seconds per page for --drive-web-extension")
     p.add_argument("--log-dir", action="append", default=[], help="extra dir to scan for crash lines")
     p.add_argument("--workdir", help="where to unpack and keep logs (default: a temp dir)")
@@ -1757,7 +1927,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         report = run(args)
         code = 0 if report["passed"] else 1
-    except (SetupError, subprocess.SubprocessError, OSError) as e:
+    except (SetupError, subprocess.SubprocessError, OSError, zipfile.BadZipFile, tarfile.TarError) as e:
         report = {"artifact": args.artifact, "passed": False, "setup_error": str(e)}
         code = 2
     text = json.dumps(report, indent=2, sort_keys=True)

@@ -1825,6 +1825,19 @@ jobs:
           DISPLAY=:99 openbox > /tmp/openbox.log 2>&1 &
           echo "DISPLAY=:99" >> "$GITHUB_ENV"
 
+      - name: Install the Linux ARM browser
+        # Chrome for Testing has no Linux ARM build. Playwright distributes
+        # Chromium for arm64, so the bundled-web-UI check needs no image default.
+        if: runner.os == 'Linux' && runner.arch == 'ARM64' && (github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/'))
+        run: |
+          python3 -m pip install playwright==1.58.0
+          python3 -m playwright install --with-deps chromium
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              print(f"AW_E2E_BROWSER={p.chromium.executable_path}")
+          PY
+
       - name: Fetch the browser extension and a browser that loads it
         # Tier 1 on Linux also loads the latest published aw-watcher-web
         # against the bundled server. Branded Chrome ignores --load-extension
@@ -1920,12 +1933,15 @@ jobs:
           # leg's check of the same watcher (ActivityWatch/aw-watcher-window#183).
           # Linux standard bundles also load aw-watcher-web (fetched above) and
           # require its bucket to record each page the harness opens.
+          # Every Tier 1 leg then restarts the app and requires every watcher
+          # event recorded before shutdown back (data lost or a database broken
+          # on exit; Windows force-kills, so this also covers a hard stop).
           tier1=()
           if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_REF" == refs/tags/* ]]; then
             if [[ "$RUNNER_OS" == macOS && "$APP" == tauri ]]; then
-              tier1=(--drive-afk 20 --check-web-ui)
+              tier1=(--drive-afk 20 --check-web-ui --restart-check)
             else
-              tier1=(--drive-windows 10 --drive-afk 20 --check-web-ui)
+              tier1=(--drive-windows 10 --drive-afk 20 --check-web-ui --restart-check)
             fi
           fi
           # On a tag every bundled server must report the tagged version, so a
@@ -1993,6 +2009,7 @@ jobs:
           path: |
             e2e/*.json
             e2e/*/entrypoint-output.log
+            e2e/*/entrypoint-restart-output.log
             e2e/*/browser-output.log
             e2e/*/home/**/*.log
             e2e/crash-reports/*
