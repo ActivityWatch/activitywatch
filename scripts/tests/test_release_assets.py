@@ -35,3 +35,19 @@ def test_e2e_reports_are_not_release_assets(tmp_path):
     patterns = steps[publish]["with"]["files"].split()
     published = {p for pattern in patterns for p in tmp_path.glob(pattern) if p.is_file()}
     assert published == {bundle}
+
+
+def test_tagged_e2e_version_matches_each_bundled_server():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+    steps = workflow["jobs"]["e2e-tier0"]["steps"]
+    run = next(step["run"] for step in steps if "version=()" in step.get("run", ""))
+    version_script = "version=()" + run.split("version=()", 1)[1].split("status=0", 1)[0]
+    for tag in ("v0.14.3", "v0.14.0b5-research"):
+        for app in ("qt", "tauri"):
+            result = subprocess.run(
+                ["bash", "-euc", version_script + '\nprintf "%s\\n" "${version[@]}"'],
+                env={"GITHUB_REF": f"refs/tags/{tag}", "GITHUB_REF_NAME": tag, "APP": app},
+                capture_output=True, text=True, check=True,
+            )
+            expected = tag.removesuffix("-research") if app == "qt" else tag
+            assert result.stdout.splitlines() == ["--expect-version", expected]

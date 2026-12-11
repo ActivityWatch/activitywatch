@@ -4,6 +4,7 @@ import io
 import os
 import plistlib
 import stat
+import subprocess
 import sys
 import time
 import zipfile
@@ -17,6 +18,11 @@ SPEC = importlib.util.spec_from_file_location("bundle_e2e", SCRIPT)
 assert SPEC and SPEC.loader
 e2e = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(e2e)
+
+
+@pytest.fixture(autouse=True)
+def isolate_windows_profile(monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
 
 
 @pytest.mark.parametrize(
@@ -174,28 +180,26 @@ def test_unpacked_zip_keeps_exec_bits(tmp_path):
     assert e2e.find_entrypoint(root, "qt") == root / "activitywatch" / "aw-qt"
 
 
-
-def test_zipfile_fallback_chmods_the_written_path_not_the_member_name(tmp_path, monkeypatch):
-    # The fallback (Windows, or no unzip) must not chmod outside dest: extract()
-    # strips "..", but the raw member name still points at the parent dir.
-    monkeypatch.setattr(e2e.shutil, "which", lambda _name: None)
-    outside = tmp_path / "victim"
-    outside.write_text("")
-    outside.chmod(0o600)
-    archive = tmp_path / "a.zip"
+@pytest.mark.skipif(os.name == "nt", reason="exec bits are POSIX-only")
+def test_zip_fallback_permissions_stay_on_the_sanitized_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(e2e.shutil, "which", lambda _: None)
+    victim = tmp_path / "victim"
+    victim.write_text("outside")
+    victim.chmod(0o600)
+    archive = tmp_path / "bundle.zip"
     with zipfile.ZipFile(archive, "w") as zf:
         info = zipfile.ZipInfo("../victim")
         info.external_attr = (stat.S_IFREG | 0o755) << 16
-        zf.writestr(info, "x")
-    dest = tmp_path / "out"
-    dest.mkdir()
-    e2e._extract_zip(archive, dest)
-    assert (dest / "victim").read_text() == "x"
-    if os.name != "nt":
-        assert stat.S_IMODE(outside.stat().st_mode) == 0o600
+        zf.writestr(info, "inside")
+    root = e2e.unpack(archive, tmp_path / "out")
+    assert victim.read_text() == "outside"
+    assert stat.S_IMODE(victim.stat().st_mode) == 0o600
+    assert (root / "victim").read_text() == "inside"
+    assert stat.S_IMODE((root / "victim").stat().st_mode) == 0o755
+
 
 def test_unsupported_artifact_is_a_setup_error(tmp_path):
-    f = tmp_path / "activitywatch-v0.14.3-linux-x86_64.deb"
+    f = tmp_path / "activitywatch-v0.14.3-linux-x86_64.rpm"
     f.write_bytes(b"")
     with pytest.raises(e2e.SetupError, match="unsupported"):
         e2e.unpack(f, tmp_path / "out")
@@ -314,6 +318,140 @@ def test_dmg_outside_macos_is_a_setup_error(tmp_path):
     f = tmp_path / "activitywatch-v0.14.3-macos-arm64.dmg"
     f.write_bytes(b"")
     with pytest.raises(e2e.SetupError, match="macOS"):
+        e2e.unpack(f, tmp_path / "out")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="setup.exe is runnable on Windows")
+def test_setup_exe_outside_windows_is_a_setup_error(tmp_path):
+    f = tmp_path / "activitywatch-v0.14.3-windows-x86_64-setup.exe"
+    f.write_bytes(b"")
+    with pytest.raises(e2e.SetupError, match="Windows"):
+        e2e.unpack(f, tmp_path / "out")
+
+
+REAL_OS_NAME = os.name
+
+
+def _fake_windows(monkeypatch, run):
+    """Make `_install_inno` believe it is on Windows for the duration of the fake installer only.
+
+    pathlib picks its flavour from os.name, so it must read the real value everywhere else.
+    """
+
+    def wrapped(cmd, **kw):
+        monkeypatch.setattr(e2e.os, "name", REAL_OS_NAME)
+        try:
+            return run(cmd, **kw)
+        finally:
+            monkeypatch.setattr(e2e.os, "name", "nt")
+
+    monkeypatch.setattr(e2e.subprocess, "run", wrapped)
+    monkeypatch.setattr(e2e.os, "name", "nt")
+
+
+def test_setup_exe_installs_silently_per_user_into_the_workdir(tmp_path, monkeypatch):
+    f = tmp_path / "activitywatch-v0.14.3-windows-x86_64-setup.exe"
+    f.write_bytes(b"")
+    seen = {}
+
+    def run(cmd, **kw):
+        seen["cmd"] = cmd
+        target = next(a for a in cmd if a.startswith("/DIR=")).removeprefix("/DIR=")
+        Path(target).mkdir(parents=True)
+        (Path(target) / "aw-qt.exe").write_bytes(b"")
+        (Path(target) / "aw-qt.exe").chmod(0o755)  # find_entrypoint checks the exec bit off Windows
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    _fake_windows(monkeypatch, run)
+    out = tmp_path / "work" / "unpacked"
+    try:
+        root = e2e.unpack(f, out)
+    finally:
+        monkeypatch.setattr(e2e.os, "name", REAL_OS_NAME)
+    assert root == out
+    assert {"/VERYSILENT", "/CURRENTUSER", "/NORESTART", "/SUPPRESSMSGBOXES"} <= set(seen["cmd"])
+    assert f"/DIR={out / 'installed'}" in seen["cmd"]
+    assert e2e.find_entrypoint(root, "qt") == out / "installed" / "aw-qt.exe"
+
+
+def test_setup_exe_failure_reports_the_install_log(tmp_path, monkeypatch):
+    f = tmp_path / "activitywatch-v0.14.3-windows-x86_64-setup.exe"
+    f.write_bytes(b"")
+    out = tmp_path / "work" / "unpacked"
+
+    def run(cmd, **kw):
+        (out.parent / f"{f.stem}-install.log").write_text("line1\nRolling back changes.\n")
+        return subprocess.CompletedProcess(cmd, 5, "", "")
+
+    _fake_windows(monkeypatch, run)
+    with pytest.raises(e2e.SetupError, match="exited 5.*Rolling back"):
+        try:
+            e2e.unpack(f, out)
+        finally:
+            monkeypatch.setattr(e2e.os, "name", REAL_OS_NAME)
+
+
+def test_deb_refuses_a_system_install_without_the_opt_in(tmp_path, monkeypatch):
+    f = tmp_path / "activitywatch-tauri-v0.14.3-linux-x86_64.deb"
+    f.write_bytes(b"")
+    monkeypatch.setattr(e2e.sys, "platform", "linux")
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.delenv("AW_E2E_ALLOW_SYSTEM_INSTALL", raising=False)
+    with pytest.raises(e2e.SetupError, match="AW_E2E_ALLOW_SYSTEM_INSTALL"):
+        e2e.unpack(f, tmp_path / "out")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX symlinks and geteuid")
+def test_deb_installs_then_links_the_entry_point(tmp_path, monkeypatch):
+    f = tmp_path / "activitywatch-tauri-v0.14.3-linux-x86_64.deb"
+    f.write_bytes(b"")
+    exe = tmp_path / "usr" / "bin" / "aw-tauri"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"")
+    exe.chmod(0o755)
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        out = ""
+        if "dpkg-deb" in cmd:
+            if "--extract" in cmd:
+                preset = Path(cmd[-1]) / "usr" / "share" / "activitywatch" / "webui.js"
+                preset.parent.mkdir(parents=True)
+                preset.write_bytes(e2e.RESEARCH_PRESET_ID)
+            else:
+                out = "aw-tauri\n"
+        elif "dpkg" in cmd:
+            out = f"/usr/bin\n{exe}\n"
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    monkeypatch.setattr(e2e.sys, "platform", "linux")
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setenv("AW_E2E_ALLOW_SYSTEM_INSTALL", "1")
+    monkeypatch.setattr(e2e.subprocess, "run", run)
+    root = e2e.unpack(f, tmp_path / "out")
+    install = next(c for c in calls if "apt-get" in c)
+    assert install[-2:] == ["-y", str(f.resolve())]
+    assert (root / "installed" / "aw-tauri").resolve() == exe.resolve()
+    assert e2e.find_entrypoint(root, "tauri").name == "aw-tauri"
+    assert e2e.bundle_contains(root, e2e.RESEARCH_PRESET_ID)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX geteuid")
+def test_deb_install_failure_reports_apt_output(tmp_path, monkeypatch):
+    f = tmp_path / "activitywatch-v0.14.3-linux-x86_64.deb"
+    f.write_bytes(b"")
+
+    def run(cmd, **kw):
+        if "apt-get" in cmd:
+            return subprocess.CompletedProcess(cmd, 100, "", "E: Unable to locate package\n")
+        return subprocess.CompletedProcess(cmd, 0, "activitywatch\n", "")
+
+    monkeypatch.setattr(e2e.sys, "platform", "linux")
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setenv("AW_E2E_ALLOW_SYSTEM_INSTALL", "1")
+    monkeypatch.setattr(e2e.subprocess, "run", run)
+    with pytest.raises(e2e.SetupError, match="apt-get exited 100.*Unable to locate"):
         e2e.unpack(f, tmp_path / "out")
 
 
@@ -589,7 +727,7 @@ def test_focus_too_short_for_boundary_slack_is_not_silently_accepted(length):
 
 def test_window_event_timestamps_with_nanoseconds_parse():
     assert e2e._iso_to_epoch("2026-12-09T15:00:00.123456789+00:00") == pytest.approx(
-        e2e._iso_to_epoch("2026-12-09T15:00:00.123456Z")
+        e2e._iso_to_epoch("2026-12-09T15:00:00.123456Z"), rel=0, abs=1e-6
     )
 
 
@@ -733,9 +871,10 @@ def test_afk_schedule_is_input_idle_input(monkeypatch):
 
 
 def test_windows_afk_driver_refuses_other_platforms(monkeypatch):
-    monkeypatch.setattr(e2e.os, "name", "posix")
-    with pytest.raises(e2e.SetupError):
-        e2e.drive_afk_windows(20)
+    with monkeypatch.context() as platform:
+        platform.setattr(e2e.os, "name", "posix")
+        with pytest.raises(e2e.SetupError):
+            e2e.drive_afk_windows(20)
 
 
 @pytest.mark.parametrize("platform,driver", [("linux", "drive_afk_x11"), ("win32", "drive_afk_windows"), ("darwin", "drive_afk_macos")])
