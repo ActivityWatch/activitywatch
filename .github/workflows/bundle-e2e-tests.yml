@@ -1,0 +1,31 @@
+name: Bundle E2E harness tests
+on:
+  pull_request:
+    paths:
+      - 'scripts/e2e/**'
+      - 'scripts/package/package-appimage.sh'
+      - 'scripts/tests/test_bundle_e2e.py'
+      - '.github/workflows/bundle-e2e-tests.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'scripts/e2e/**'
+      - 'scripts/package/package-appimage.sh'
+      - 'scripts/tests/test_bundle_e2e.py'
+      - '.github/workflows/bundle-e2e-tests.yml'
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'  # match the release E2E job; 3.9 resolves to 3.9.13 (no tarfile filters) on macOS/Windows
+      - run: pip install pytest
+      - run: python3 -m pytest scripts/tests/test_bundle_e2e.py -q
