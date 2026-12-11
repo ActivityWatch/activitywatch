@@ -471,7 +471,7 @@ jobs:
         run: python3 -m pytest scripts/tests/test_emit_research_category_preset.py -q
 
       - name: Test updater channel isolation and release versions
-        run: python3 -m pytest scripts/tests/test_generate_latest_json.py scripts/tests/test_configure_tauri_release.py scripts/tests/test_tauri_bundle_version.py -q
+        run: python3 -m pytest scripts/tests/test_generate_latest_json.py scripts/tests/test_configure_tauri_release.py scripts/tests/test_tauri_bundle_version.py scripts/tests/test_release_assets.py -q
 
       - name: Test host-ABI gate
         run: python3 -m pytest scripts/tests/test_host_abi_gate.py -q
@@ -1752,6 +1752,235 @@ jobs:
             dist/activitywatch-*.*
             dist/updater/*
 
+  e2e-tier0:
+    # Launch every packaged artifact the way a user would and check that it
+    # actually runs (scripts/e2e/bundle_e2e.py). Nothing else here executes a
+    # bundle: v0.14.0b5-research shipped Linux/Windows zips without aw-server
+    # and aw-qt crash-looped on a participant's machine. `release` needs this.
+    name: Bundle E2E Tier 0 (${{ matrix.leg || matrix.os }}, ${{ matrix.app }})${{ needs.nightly-submodules.outputs.latest == 'true' && ' [latest submodules]' || '' }}
+    needs: [nightly-submodules, build-qt, build-qt-manylinux-2-28, build-tauri]
+    if: >-
+      !cancelled()
+      && (needs.build-qt.result == 'success' || needs.build-tauri.result == 'success')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        # `artifacts` matches the standard and (when built) research upload
+        # of the same build leg; every bundle found is booted in turn. The
+        # Intel macOS, Linux ARM Tauri and manylinux legs are built only on the
+        # full matrix (not on PRs without `ci:full`), so they are booted only
+        # then. manylinux is `optional`: the nightly builds it only when a
+        # submodule moved, so off a tag a missing artifact is not a failure.
+        # windows-11-arm Tauri is experimental and not gated.
+        include: ${{ fromJSON((github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')) && '[{"os":"ubuntu-22.04","app":"qt","artifacts":"builds-ubuntu-22.04-py*"},{"os":"windows-latest","app":"qt","artifacts":"builds-windows-latest-py*"},{"os":"macos-latest","app":"qt","artifacts":"builds-macos-latest-py*"},{"os":"ubuntu-24.04","app":"tauri","artifacts":"builds-tauri-ubuntu-24.04-py*"},{"os":"windows-latest","app":"tauri","artifacts":"builds-tauri-windows-latest-py*"},{"os":"macos-latest","app":"tauri","artifacts":"builds-tauri-macos-latest-py*"}]' || '[{"os":"ubuntu-22.04","app":"qt","artifacts":"builds-ubuntu-22.04-py*"},{"os":"windows-latest","app":"qt","artifacts":"builds-windows-latest-py*"},{"os":"macos-latest","app":"qt","artifacts":"builds-macos-latest-py*"},{"os":"ubuntu-24.04","app":"tauri","artifacts":"builds-tauri-ubuntu-24.04-py*"},{"os":"windows-latest","app":"tauri","artifacts":"builds-tauri-windows-latest-py*"},{"os":"macos-latest","app":"tauri","artifacts":"builds-tauri-macos-latest-py*"},{"os":"macos-15-intel","app":"qt","artifacts":"builds-macos-15-intel-py*"},{"os":"ubuntu-22.04","app":"qt","artifacts":"builds-manylinux_2_28-qt-py*","optional":true,"leg":"manylinux_2_28"},{"os":"ubuntu-24.04-arm","app":"tauri","artifacts":"builds-tauri-ubuntu-24.04-arm-py*"},{"os":"macos-15-intel","app":"tauri","artifacts":"builds-tauri-macos-15-intel-py*"}]') }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ${{ matrix.artifacts }}
+          path: dist
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install a virtual display
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libxcb-cursor0 libxkbcommon-x11-0 libegl1 openbox xdotool x11-utils
+          # The Tauri AppImage leaves the display-server libs to the host, as
+          # every desktop install has them; the runner image does not.
+          if [[ "${{ matrix.app }}" == tauri ]]; then
+            sudo apt-get install -y libwayland-server0 libwayland-client0 libwayland-cursor0 libwayland-egl1 libgbm1
+          fi
+          # A display with a window manager, as on a desktop: aw-watcher-window
+          # reads _NET_ACTIVE_WINDOW, which only an EWMH window manager sets.
+          # Background processes outlive the step, so later steps reuse it.
+          Xvfb :99 -screen 0 1280x800x24 +extension MIT-SCREEN-SAVER > /tmp/xvfb.log 2>&1 &
+          sleep 2
+          DISPLAY=:99 openbox > /tmp/openbox.log 2>&1 &
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+
+      - name: Fetch the browser extension and a browser that loads it
+        # Tier 1 on Linux also loads the latest published aw-watcher-web
+        # against the bundled server. Branded Chrome ignores --load-extension
+        # since 137, so this uses Chrome for Testing (no Linux ARM build).
+        if: runner.os == 'Linux' && runner.arch == 'X64' && (github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/'))
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          out=$(npx -y @puppeteer/browsers install chrome@stable --path "$RUNNER_TEMP/cft")
+          echo "$out"
+          echo "AW_E2E_EXTENSION_BROWSER=$(echo "$out" | tail -1 | cut -d' ' -f2-)" >> "$GITHUB_ENV"
+          gh release download --repo ActivityWatch/aw-watcher-web -p chrome.zip -D "$RUNNER_TEMP"
+          unzip -q "$RUNNER_TEMP/chrome.zip" -d "$RUNNER_TEMP/aw-watcher-web"
+          echo "AW_E2E_WEB_EXTENSION=$RUNNER_TEMP/aw-watcher-web" >> "$GITHUB_ENV"
+          # The store package carries the public key that gives the unpacked
+          # copy the store extension ID, the only chrome-extension:// origin
+          # aw-server-rust allows by default.
+          curl -fsSL -o "$RUNNER_TEMP/aw-watcher-web.crx" \
+            "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=140.0&acceptformat=crx3&x=id%3Dnglaklhklhcoonedhgnpgddginnjdadi%26uc"
+          echo "AW_E2E_EXTENSION_CRX=$RUNNER_TEMP/aw-watcher-web.crx" >> "$GITHUB_ENV"
+
+      - name: Boot each bundle
+        env:
+          APP: ${{ matrix.app }}
+          OPTIONAL: ${{ matrix.optional || false }}
+          AW_E2E_ALLOW_SYSTEM_INSTALL: '1'
+        run: |
+          set -euo pipefail
+          # The user-facing archive per platform: the zip, except Tauri on
+          # Linux, where the AppImage is the self-contained download, and
+          # macOS, where users install the .app from the .dmg (the macOS zips
+          # are a flat layout no user launches, and aw-tauri only finds its
+          # modules under the .app's Contents/Resources).
+          if [[ "$APP" == tauri && "$RUNNER_OS" == Linux ]]; then
+            pattern='activitywatch-tauri*-linux-*.AppImage'
+          elif [[ "$RUNNER_OS" == macOS && "$APP" == tauri ]]; then
+            pattern='activitywatch-tauri*.dmg'
+          elif [[ "$RUNNER_OS" == macOS ]]; then
+            pattern='activitywatch-*.dmg'
+          elif [[ "$APP" == tauri ]]; then
+            pattern='activitywatch-tauri*.zip'
+          else
+            pattern='activitywatch-*.zip'
+          fi
+          # macOS ships bash 3.2: no mapfile, and empty arrays trip `set -u`.
+          find dist -path '*/updater/*' -prune -o -type f -name "$pattern" -print | sort > e2e-artifacts.txt
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            # Windows users download either the zip or the Inno Setup installer.
+            # The installer lays files down differently (per-user, under a
+            # chosen directory), so boot it too.
+            find dist -path '*/updater/*' -prune -o -type f -name 'activitywatch*-setup.exe' -print | sort >> e2e-artifacts.txt
+          fi
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            # Qt ships both a zip and an AppImage (also on manylinux); their
+            # runtime/library layouts differ, so boot both. Tauri already
+            # selected its AppImage above.
+            if [[ "$APP" == qt ]]; then
+              find dist -path '*/updater/*' -prune -o -type f -name 'activitywatch*-linux-*.AppImage' -print | sort >> e2e-artifacts.txt
+            fi
+            # The .deb installs where a user's would (aw-tauri reads its modules
+            # from /usr/lib/aw-tauri), so it needs the opt-in below: this runner
+            # is thrown away.
+            find dist -path '*/updater/*' -prune -o -type f -name 'activitywatch*-linux-*.deb' -print | sort >> e2e-artifacts.txt
+          fi
+          if [[ "$APP" == qt ]]; then
+            # Each row downloads only its own build leg, so manylinux zips
+            # appear only in the manylinux row.
+            grep -v -e tauri e2e-artifacts.txt > e2e-qt.txt || true
+            mv e2e-qt.txt e2e-artifacts.txt
+          else
+            grep -e tauri e2e-artifacts.txt > e2e-tauri.txt || true
+            mv e2e-tauri.txt e2e-artifacts.txt
+          fi
+          if [[ ! -s e2e-artifacts.txt && "$OPTIONAL" == true && "$GITHUB_REF" != refs/tags/* ]]; then
+            echo "::notice::no $APP artifact matching $pattern under dist/; this leg was not built on this run"
+            exit 0
+          fi
+          if [[ ! -s e2e-artifacts.txt ]]; then
+            echo "::error::no $APP artifact matching $pattern under dist/"
+            find dist -type f | sort
+            exit 1
+          fi
+          # Tier 1 (tags and nightly): also drive window focus changes and an
+          # input/idle/input schedule, and check the watcher buckets. Linux
+          # covers Qt and Tauri (aw-awatcher). It also opens the bundled web UI
+          # in the runner's headless Chrome and requires the Buckets page to
+          # list those buckets. macOS and Windows Qt and Windows Tauri have
+          # window and AFK activity and the same browser check (each verified on
+          # a hosted runner against the published v0.14.3 bundle). macOS Tauri
+          # runs the same Python watchers as macOS Qt, so it gets AFK and the
+          # browser check; window driving there would only repeat the macOS Qt
+          # leg's check of the same watcher (ActivityWatch/aw-watcher-window#183).
+          # Linux standard bundles also load aw-watcher-web (fetched above) and
+          # require its bucket to record each page the harness opens.
+          tier1=()
+          if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_REF" == refs/tags/* ]]; then
+            if [[ "$RUNNER_OS" == macOS && "$APP" == tauri ]]; then
+              tier1=(--drive-afk 20 --check-web-ui)
+            else
+              tier1=(--drive-windows 10 --drive-afk 20 --check-web-ui)
+            fi
+          fi
+          # On a tag every bundled server must report the tagged version, so a
+          # stale server in the bundle fails here. Research tags share it.
+          version=()
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            expected_version="$GITHUB_REF_NAME"
+            # Qt embeds the filename version; Tauri embeds the original tag,
+            # including the research suffix (AW_VERSION above).
+            if [[ "$APP" == qt ]]; then expected_version="${expected_version%-research}"; fi
+            version=(--expect-version "$expected_version")
+          fi
+          status=0
+          while IFS= read -r a; do
+            name="$(basename "$a")"
+            echo "::group::$name"
+            if [[ "$RUNNER_OS" == Windows ]]; then
+              # Windows' known folders ignore the harness's redirected HOME, so
+              # a previous artifact's server database and logs live in the
+              # runner's real profile. Without this, the installer boot would
+              # find the zip run's watcher buckets and pass on them.
+              rm -rf "$LOCALAPPDATA"/activitywatch* "$APPDATA"/activitywatch* 2>/dev/null || true
+            fi
+            # An installer is booted (Tier 0) but not driven: the zip legs
+            # already cover the same files under Tier 1, and the install is
+            # what differs.
+            t1=(${tier1[@]+"${tier1[@]}"})
+            if [[ "$name" == *-setup.exe || "$name" == *.deb ]]; then t1=(); fi
+            # The extension talks to port 5600, so research bundles (5667) skip it.
+            if [[ ${#t1[@]} -gt 0 && -n "${AW_E2E_WEB_EXTENSION:-}" && "$name" != *research* ]]; then
+              t1+=(--drive-web-extension "$AW_E2E_WEB_EXTENSION")
+            fi
+            python3 scripts/e2e/bundle_e2e.py "$a" --app "$APP" ${t1[@]+"${t1[@]}"} ${version[@]+"${version[@]}"} \
+              --workdir "e2e/$name" --report "e2e/$name.json" < /dev/null || status=1
+            if [[ "$name" == *.deb ]]; then
+              # Standard and research debs share a package name; apt would treat
+              # the second as already installed.
+              sudo apt-get purge -y "$(dpkg-deb -f "$a" Package)" > /dev/null || true
+            fi
+            echo "::endgroup::"
+          done < e2e-artifacts.txt
+          exit "$status"
+
+      - name: Show macOS crash reports
+        if: failure() && runner.os == 'macOS'
+        run: |
+          # A crashing entry point writes no log of its own; macOS keeps the
+          # report under the runner's real home, not the isolated one.
+          mkdir -p e2e/crash-reports
+          find ~/Library/Logs/DiagnosticReports -maxdepth 1 -type f -iname 'aw-*' \
+            -exec cp {} e2e/crash-reports/ \; 2>/dev/null || true
+          for f in e2e/crash-reports/*; do
+            [[ -f "$f" ]] || continue
+            echo "::group::$(basename "$f")"
+            head -c 20000 "$f"
+            echo "::endgroup::"
+          done
+
+      - name: Upload E2E reports and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-tier0-${{ matrix.leg || matrix.os }}-${{ matrix.app }}
+          path: |
+            e2e/*.json
+            e2e/*/entrypoint-output.log
+            e2e/*/browser-output.log
+            e2e/*/home/**/*.log
+            e2e/crash-reports/*
+          if-no-files-found: warn
+
   release-notes:
     name: Generate release notes
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -1876,7 +2105,8 @@ jobs:
       && needs.build-qt-manylinux-2-28.result == 'success'
       && needs.build-tauri.result == 'success'
       && needs.release-notes.result == 'success'
-    needs: [build-qt, build-qt-manylinux-2-28, build-tauri, release-notes]
+      && needs.e2e-tier0.result == 'success'
+    needs: [build-qt, build-qt-manylinux-2-28, build-tauri, e2e-tier0, release-notes]
     runs-on: ubuntu-latest
     steps:
       # Pin checkout in this contents-write job so a moved v7 tag cannot
@@ -1889,6 +2119,12 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: dist
+
+      # The step above also downloads the e2e-tier0 reports. They are named after
+      # the bundle they tested (activitywatch-*.dmg.json), so the release glob
+      # below would publish them as release downloads.
+      - name: Drop e2e test reports
+        run: rm -rf dist/e2e-*
 
       - name: Display structure of downloaded files
         run: ls -R
