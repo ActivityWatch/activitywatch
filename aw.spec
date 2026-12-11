@@ -5,7 +5,11 @@ import os
 import platform
 import shlex
 import subprocess
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(".") / "scripts" / "package"))
+from bundle_version import cf_bundle_version, release_version
 
 import aw_core
 import flask_restx
@@ -63,13 +67,8 @@ def build_collect(analysis, name, console=True, entitlements=None):
     )
 
 
-# Get the current release version
-current_release = subprocess.run(
-    shlex.split("git describe --tags --abbrev=0"),
-    stdout=subprocess.PIPE,
-    stderr=subprocess.STDOUT,
-    encoding="utf8",
-).stdout.strip()
+# Get the current release version (same source of truth as the other packaging scripts)
+current_release = release_version()
 print("bundling activitywatch version " + current_release)
 
 # Get entitlements and codesign identity
@@ -265,7 +264,7 @@ if platform.system() == "Darwin":
             "CFBundleIconFile": "logo.icns",
             "NSAppleEventsUsageDescription": "Please grant access to use Apple Events",
             # This could be set to a more specific version string (including the commit id, for example)
-            "CFBundleVersion": current_release.lstrip("v"),
+            "CFBundleVersion": cf_bundle_version(current_release),
             # Replaced by the 'version' kwarg above
             # "CFBundleShortVersionString": current_release.lstrip('v'),
         },
