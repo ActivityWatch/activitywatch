@@ -712,10 +712,35 @@ def test_research_legacy_import_is_enabled_for_the_research_profile(tmp_path: Pa
     )
     relevant = [
         p for p in patcher.PROFILE_PATCHES_QT
-        if p.path == rel and "auto_legacy_import" in p.old
+        if p.path == rel and "let auto_legacy_import" in p.old
     ]
     patcher.apply_patches(tmp_path, relevant)
     assert path.read_text(encoding="utf-8") == (
         '    // The research build imports only its own Python database.\n'
         '    let auto_legacy_import = opts.dbpath.is_none() && profile == "research";\n'
     )
+
+
+def test_research_skips_the_default_database_recovery_probe(tmp_path: Path):
+    """Research must not resolve or open the standard install's database.
+
+    migrated_v0140_default_database() creates ~/.local/share/activitywatch and
+    reads the default profile's sqlite.db; enabling auto_legacy_import for
+    research would otherwise run it (found by the bundle E2E gate, #1598).
+    """
+    rel = "aw-server-rust/aw-server/src/main.rs"
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    # Independent startup fixture from the pinned aw-server-rust main.rs.
+    path.write_text(
+        "    let recover_v0140_import = auto_legacy_import && dirs::migrated_v0140_default_database();\n",
+        encoding="utf-8",
+    )
+    relevant = [
+        p for p in patcher.PROFILE_PATCHES_QT
+        if p.path == rel and "recover_v0140_import" in p.old
+    ]
+    patcher.apply_patches(tmp_path, relevant)
+    text = path.read_text(encoding="utf-8")
+    assert "migrated_v0140_default_database" not in text
+    assert "    let recover_v0140_import = false;\n" in text
