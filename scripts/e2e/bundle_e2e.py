@@ -104,10 +104,12 @@ def _extract_zip(archive: Path, dest: Path) -> None:
         return
     with zipfile.ZipFile(archive) as zf:
         for info in zf.infolist():
-            zf.extract(info, dest)
+            # chmod the path extract() actually wrote: it strips ".." and
+            # absolute components that info.filename still carries.
+            written = zf.extract(info, dest)
             mode = info.external_attr >> 16
             if mode and not info.is_dir():
-                os.chmod(dest / info.filename, stat.S_IMODE(mode))
+                os.chmod(written, stat.S_IMODE(mode))
 
 
 def _extract_tar(tf: tarfile.TarFile, dest: Path) -> None:
@@ -615,7 +617,13 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
     if os.name == "nt" and os.environ.get("LOCALAPPDATA"):
         # Windows resolves user dirs through the known-folder API, not the
         # redirected env vars, so the logs land in the runner's real profile.
-        log_dirs += sorted(Path(os.environ["LOCALAPPDATA"]).glob("activitywatch*"))
+        # Scan only this edition's dir: the job boots several bundles in turn,
+        # and another edition's crash lines must not count against this one.
+        profile = Path(os.environ["LOCALAPPDATA"]) / (
+            "activitywatch-research" if edition == "research" else "activitywatch"
+        )
+        if profile.is_dir():
+            log_dirs.append(profile)
     report["log_dirs_scanned"] = [str(p) for p in log_dirs]
     log_hits = scan_logs(log_dirs)
     report["log_hits"] = log_hits

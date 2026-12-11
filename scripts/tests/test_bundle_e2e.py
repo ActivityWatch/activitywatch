@@ -129,6 +129,26 @@ def test_unpacked_zip_keeps_exec_bits(tmp_path):
     assert e2e.find_entrypoint(root, "qt") == root / "activitywatch" / "aw-qt"
 
 
+
+def test_zipfile_fallback_chmods_the_written_path_not_the_member_name(tmp_path, monkeypatch):
+    # The fallback (Windows, or no unzip) must not chmod outside dest: extract()
+    # strips "..", but the raw member name still points at the parent dir.
+    monkeypatch.setattr(e2e.shutil, "which", lambda _name: None)
+    outside = tmp_path / "victim"
+    outside.write_text("")
+    outside.chmod(0o600)
+    archive = tmp_path / "a.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        info = zipfile.ZipInfo("../victim")
+        info.external_attr = (stat.S_IFREG | 0o755) << 16
+        zf.writestr(info, "x")
+    dest = tmp_path / "out"
+    dest.mkdir()
+    e2e._extract_zip(archive, dest)
+    assert (dest / "victim").read_text() == "x"
+    if os.name != "nt":
+        assert stat.S_IMODE(outside.stat().st_mode) == 0o600
+
 def test_unsupported_artifact_is_a_setup_error(tmp_path):
     f = tmp_path / "activitywatch-v0.14.3-linux-x86_64.deb"
     f.write_bytes(b"")
@@ -232,13 +252,13 @@ def test_app_bundle_is_launched_through_its_bundle_executable(tmp_path):
     assert e2e.find_entrypoint(tmp_path, "tauri") == exe
 
 
+@pytest.mark.skipif(os.name == "nt", reason="exec bits are not checked on Windows")
 def test_app_bundle_without_info_plist_falls_back_to_name_search(tmp_path):
     exe = tmp_path / "ActivityWatch.app" / "Contents" / "MacOS" / "aw-qt"
     exe.parent.mkdir(parents=True)
     exe.write_text("#!/bin/sh\n")
     exe.chmod(0o755)
-    if os.name != "nt":
-        assert e2e.find_entrypoint(tmp_path, "qt") == exe
+    assert e2e.find_entrypoint(tmp_path, "qt") == exe
 
 
 @pytest.mark.skipif(sys.platform == "darwin", reason="hdiutil exists on macOS")
