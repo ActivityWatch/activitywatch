@@ -104,6 +104,16 @@ if not aw_server_rust_bin.exists():
     skip_rust = True
     print("Skipping Rust build because aw-server-rust binary not found.")
 
+# Research Edition ships only aw-server-rust (see PACKAGEABLES in the Makefile):
+# it is the only server with the export sanitizer, and a bundled Python
+# aw-server could be started from aw-qt's tray Modules menu.
+research_edition = os.environ.get("AW_RESEARCH_EDITION", "").lower() == "true"
+if research_edition and skip_rust:
+    raise SystemExit(
+        "ERROR: Research Edition needs the aw-server-rust binary; refusing to "
+        "build a bundle with no server"
+    )
+
 
 aw_qt_a = build_analysis(
     "aw-qt",
@@ -114,7 +124,7 @@ aw_qt_a = build_analysis(
         (aw_qt_location / "media", "aw_qt/media"),
     ],
 )
-aw_server_a = build_analysis(
+aw_server_a = None if research_edition else build_analysis(
     "aw-server",
     aws_location,
     datas=[
@@ -198,12 +208,13 @@ aw_notify_a = None if skip_aw_notify else build_analysis(
 # MERGE takes a bit weird arguments, it wants tuples which consists of
 # the analysis paired with the script name and the bin name
 merge_args = [
-    (aw_server_a, "aw-server", "aw-server"),
     (aw_qt_a, "aw-qt", "aw-qt"),
     (aw_watcher_afk_a, "aw-watcher-afk", "aw-watcher-afk"),
     (aw_watcher_window_a, "aw-watcher-window", "aw-watcher-window"),
     (aw_watcher_input_a, "aw-watcher-input", "aw-watcher-input"),
 ]
+if aw_server_a is not None:
+    merge_args.insert(0, (aw_server_a, "aw-server", "aw-server"))
 if aw_notify_a is not None:
     merge_args.append((aw_notify_a, "aw-notify", "aw-notify"))
 
@@ -211,7 +222,7 @@ MERGE(*merge_args)
 
 
 # aw-server
-aws_coll = build_collect(aw_server_a, "aw-server")
+aws_coll = build_collect(aw_server_a, "aw-server") if aw_server_a is not None else None
 
 # aw-watcher-window
 aww_coll = build_collect(aw_watcher_window_a, "aw-watcher-window")
@@ -235,11 +246,7 @@ aw_notify_coll = build_collect(aw_notify_a, "aw-notify") if aw_notify_a is not N
 
 if platform.system() == "Darwin":
     bundle_args = [
-        awq_coll,
-        aws_coll,
-        aww_coll,
-        awa_coll,
-        awi_coll,
+        c for c in (awq_coll, aws_coll, aww_coll, awa_coll, awi_coll) if c is not None
     ]
     if aw_notify_coll is not None:
         bundle_args.append(aw_notify_coll)

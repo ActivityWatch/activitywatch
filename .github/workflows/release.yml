@@ -464,6 +464,11 @@ jobs:
           cp aw-qt/aw_qt/config.py "$RUNNER_TEMP/aw_qt_config.py"
           python3 scripts/patch_research_edition_awqt.py "$RUNNER_TEMP/aw_qt_config.py"
 
+      # Research bundles ship only aw-server-rust (the sanitized server): a
+      # bundled Python aw-server would be startable from aw-qt's tray menu.
+      - name: Test research bundles leave out the Python aw-server
+        run: python3 -m pytest scripts/tests/test_makefile_research_packageables.py -q
+
       # The web-UI preset emitter is stdlib-only and must stay 3.9-compatible:
       # the release job runs it before any dependency is installed. It also
       # guards the study-facing geography-free TOML against drift.
