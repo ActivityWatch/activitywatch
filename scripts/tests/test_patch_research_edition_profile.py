@@ -367,20 +367,23 @@ def test_tauri_uninstall_cleans_only_its_edition_login_values(tmp_path: Path, re
         WINDOWS_REAL_FILES["tauri"],
         patcher.WINDOWS_PATCHES_TAURI if research else [],
     )
-    # Resolve the Inno macro used by both deletion entries, like the compiler.
+    # Resolve the Inno macros used by the uninstall code, like the preprocessor.
     defines = dict(re.findall(r'^#define (\w+) "([^"\n]+)"$', text, re.MULTILINE))
-    registry = text.split("[Registry]\n", 1)[1].split("\n[", 1)[0]
-    entries = [line for line in registry.splitlines() if line.startswith("Root:")]
-    assert len(entries) == 2
+    code = re.sub(r"\{#(\w+)\}", lambda m: defines[m[1]], text.split("[Code]\n", 1)[1])
     expected = "aw-tauri-research-edition" if research else "aw-tauri"
-    for entry in entries:
-        expanded = re.sub(r"\{#(\w+)\}", lambda m: defines[m[1]], entry)
-        assert f'ValueName: "{expected}";' in expanded
-        assert "Root: HKCU;" in expanded
-        assert "ValueType: none;" in expanded
-        assert "Flags: uninsdeletevalue" in expanded
-    assert 'Subkey: "Software\\Microsoft\\Windows\\CurrentVersion\\Run";' in registry
-    assert 'Subkey: "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";' in registry
+    assert f"AutostartName = '{expected}';" in code
+    assert "RunKey = 'Software\\Microsoft\\Windows\\CurrentVersion\\Run';" in code
+    assert (
+        "StartupApprovedKey = "
+        "'Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run';"
+    ) in code
+    # Deletion is gated on the Run command pointing at this installation, so a
+    # portable copy registered under the same name keeps its login item.
+    guard = code.index("ExpandConstant('{app}\\aw-tauri.exe')")
+    assert guard < code.index("RegDeleteValue(HKCU, RunKey, AutostartName);")
+    assert guard < code.index("RegDeleteValue(HKCU, StartupApprovedKey, AutostartName);")
+    # No unconditional uninsdeletevalue entry may remain.
+    assert "uninsdeletevalue" not in text
 
 
 def test_windows_research_installers_do_not_collide_with_each_other(tmp_path: Path):

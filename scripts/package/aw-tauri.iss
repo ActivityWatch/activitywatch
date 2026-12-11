@@ -54,16 +54,33 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 Name: "{userstartup}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: StartMenuEntry;
 
-[Registry]
-; aw-tauri registers its own login item at runtime (tauri-plugin-autostart), so the
-; installer never created these values and would leave them behind. MyAutostartName
-; matches the runtime name; the Research Edition build patches it to its own identity.
-; ValueType: none creates nothing on install; uninsdeletevalue removes the value on
-; uninstall. StartupApproved holds Task Manager's enabled/disabled flag.
-; HKCU cleanup covers only the account running the uninstaller, not other users of an
-; all-users install. Named-profile login items are also outside this cleanup.
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "{#MyAutostartName}"; Flags: uninsdeletevalue
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"; ValueType: none; ValueName: "{#MyAutostartName}"; Flags: uninsdeletevalue
-
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+// aw-tauri registers its own login item at runtime (tauri-plugin-autostart), so the
+// installer never created these values and would leave them behind. MyAutostartName
+// matches the runtime name; the Research Edition build patches it to its own identity.
+// Delete only when the Run command points at this installation: a portable copy that
+// registered the same name keeps launching at sign-in. StartupApproved holds Task
+// Manager's enabled/disabled flag for the same value.
+// HKCU cleanup covers only the account running the uninstaller, not other users of an
+// all-users install. Named-profile login items are also outside this cleanup.
+const
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  StartupApprovedKey = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run';
+  AutostartName = '{#MyAutostartName}';
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Command: String;
+begin
+  if CurUninstallStep <> usUninstall then
+    Exit;
+  if RegQueryStringValue(HKCU, RunKey, AutostartName, Command) and
+     (Pos(Lowercase(ExpandConstant('{app}\{#MyAppExeName}')), Lowercase(Command)) > 0) then
+  begin
+    RegDeleteValue(HKCU, RunKey, AutostartName);
+    RegDeleteValue(HKCU, StartupApprovedKey, AutostartName);
+  end;
+end;
