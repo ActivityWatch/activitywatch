@@ -191,6 +191,19 @@ PROFILE_PATCHES_QT: List[Patch] = [
         f'    let auto_legacy_import = opts.dbpath.is_none() && profile == "{RESEARCH_PROFILE}";\n',
         "enable first-start legacy import for research, matching its redirected Python DB root",
     ),
+    # With auto_legacy_import now true for research, the Windows v0.14.0
+    # recovery probe would run too. It resolves the *default* profile's data
+    # dir (creating ~/.local/share/activitywatch/aw-server-rust) and opens the
+    # standard install's database; a pending recovery flag there would force a
+    # re-import into the research database. The research build never had a
+    # v0.14.0 Roaming database, so it has nothing to recover.
+    Patch(
+        "aw-server-rust/aw-server/src/main.rs",
+        "    let recover_v0140_import = auto_legacy_import && dirs::migrated_v0140_default_database();\n",
+        "    // The research build never probes the standard install's database.\n"
+        "    let recover_v0140_import = false;\n",
+        "skip the v0.14.0 recovery probe of the default profile's database",
+    ),
     # aw-server-rust imports the Python aw-server database once, on first
     # start, from a path hardcoded to the standard ``activitywatch`` root. In
     # the research build that would pull a participant's standard-install
