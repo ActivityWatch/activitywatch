@@ -468,6 +468,16 @@ WINDOWS_PATCHES_QT: List[Patch] = [
         "OutputBaseFilename=activitywatch-research-setup\n",
         "Inno Qt setup .exe filename",
     ),
+    Patch(
+        "scripts/package/activitywatch-setup.iss",
+        "[Files]\n",
+        "; Remove the obsolete Python server on research upgrades. Only its\n"
+        "; program directory is removed; participant data lives outside {app}.\n"
+        "[InstallDelete]\n"
+        'Type: filesandordirs; Name: "{app}\\aw-server"\n'
+        "\n[Files]\n",
+        "Inno Qt research upgrade removes the obsolete Python server",
+    ),
 ]
 
 WINDOWS_PATCHES_TAURI: List[Patch] = [

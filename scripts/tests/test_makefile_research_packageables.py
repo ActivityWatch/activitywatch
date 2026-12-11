@@ -33,7 +33,16 @@ def _make(*args: str, research: bool) -> subprocess.CompletedProcess[str]:
     env = {
         k: v
         for k, v in os.environ.items()
-        if k not in ("AW_RESEARCH_EDITION", "TAURI_BUILD", "SKIP_SERVER_RUST")
+        if k
+        not in (
+            "AW_RESEARCH_EDITION",
+            "TAURI_BUILD",
+            "SKIP_SERVER_RUST",
+            "MAKEFLAGS",
+            "MAKEOVERRIDES",
+            "MFLAGS",
+            "MAKELEVEL",
+        )
     }
     if research:
         env["AW_RESEARCH_EDITION"] = "true"
@@ -70,6 +79,13 @@ def test_research_build_packages_only_aw_server_rust() -> None:
     modules = _packageables(research=True)
     assert "aw-server" not in modules
     assert "aw-server-rust" in modules
+
+
+def test_probe_ignores_parent_make_overrides(monkeypatch) -> None:
+    monkeypatch.setenv("MAKEFLAGS", " -- AW_RESEARCH_EDITION=true TAURI_BUILD=true")
+    monkeypatch.setenv("MAKEOVERRIDES", "AW_RESEARCH_EDITION=true TAURI_BUILD=true")
+    test_standard_build_packages_both_servers()
+    test_research_build_packages_only_aw_server_rust()
 
 
 def test_research_build_refuses_to_skip_the_rust_server() -> None:
