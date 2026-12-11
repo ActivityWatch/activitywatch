@@ -360,6 +360,42 @@ def test_windows_research_upgrade_removes_only_the_obsolete_server(tmp_path: Pat
     assert entries == ['Type: filesandordirs; Name: "{app}\\aw-server"']
 
 
+@pytest.mark.parametrize("research", [False, True])
+def test_tauri_uninstall_cleans_only_its_edition_login_values(tmp_path: Path, research: bool):
+    text = _patch_real_file(
+        tmp_path,
+        WINDOWS_REAL_FILES["tauri"],
+        patcher.WINDOWS_PATCHES_TAURI if research else [],
+    )
+    # Resolve the Inno macros used by the uninstall code, like the preprocessor.
+    defines = dict(re.findall(r'^#define (\w+) "([^"\n]+)"$', text, re.MULTILINE))
+    code = re.sub(r"\{#(\w+)\}", lambda m: defines[m[1]], text.split("[Code]\n", 1)[1])
+    expected = "aw-tauri-research-edition" if research else "aw-tauri"
+    assert f"AutostartName = '{expected}';" in code
+    assert "RunKey = 'Software\\Microsoft\\Windows\\CurrentVersion\\Run';" in code
+    assert (
+        "StartupApprovedKey = "
+        "'Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run';"
+    ) in code
+    # Deletion is gated on the Run command pointing at this installation (either
+    # installed copy of the exe), so a portable copy registered under the same name
+    # keeps its login item. Both deletes sit inside that one guarded block and
+    # nowhere else.
+    for path in ("{app}\\aw-tauri.exe", "{app}\\aw-tauri\\aw-tauri.exe"):
+        assert f"Pos(Lowercase(ExpandConstant('{path}')), Command) > 0" in code
+    assert (
+        "  if RegQueryStringValue(HKCU, RunKey, AutostartName, Command) and\n"
+        "     PointsAtThisInstall(Command) then\n"
+        "  begin\n"
+        "    RegDeleteValue(HKCU, RunKey, AutostartName);\n"
+        "    RegDeleteValue(HKCU, StartupApprovedKey, AutostartName);\n"
+        "  end;\n"
+    ) in code
+    assert code.count("RegDeleteValue(") == 2
+    # No unconditional uninsdeletevalue entry may remain.
+    assert "uninsdeletevalue" not in text
+
+
 def test_windows_research_installers_do_not_collide_with_each_other(tmp_path: Path):
     """Qt-research and Tauri-research are also distinct products from each other."""
     qt = _patch_real_file(
