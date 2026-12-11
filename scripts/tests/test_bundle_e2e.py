@@ -1,0 +1,1053 @@
+import importlib.util
+import io
+import os
+import plistlib
+import stat
+import subprocess
+import sys
+import time
+import zipfile
+from pathlib import Path
+
+import pytest
+
+
+SCRIPT = Path(__file__).parents[1] / "e2e" / "bundle_e2e.py"
+SPEC = importlib.util.spec_from_file_location("bundle_e2e", SCRIPT)
+assert SPEC and SPEC.loader
+e2e = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(e2e)
+
+
+@pytest.fixture(autouse=True)
+def isolate_windows_profile(monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
+
+
+@pytest.mark.parametrize(
+    "name,app,edition",
+    [
+        ("activitywatch-v0.14.3-linux-x86_64.zip", "qt", "standard"),
+        ("activitywatch-research-v0.14.0b5-linux-x86_64.zip", "qt", "research"),
+        ("activitywatch-tauri-v0.14.3-linux-x86_64.zip", "tauri", "standard"),
+        ("activitywatch-tauri-research-v0.14.0b5-windows-x86_64.zip", "tauri", "research"),
+    ],
+)
+def test_detects_app_and_edition_from_release_names(name, app, edition):
+    assert e2e.detect_app(name) == app
+    assert e2e.detect_edition(name) == edition
+
+
+def test_research_runs_on_its_own_port():
+    assert e2e.default_port("standard") == 5600
+    assert e2e.default_port("research") == 5667
+
+
+@pytest.mark.parametrize(
+    "reported,expected,ok",
+    [
+        ("v0.14.3", "v0.14.3", True),
+        ("v0.14.3 (rust)", "0.14.3", True),
+        ("v0.14.0b5", "v0.14.0b5", True),
+        ("v0.14.2", "v0.14.3", False),
+        ("", "v0.14.3", False),
+    ],
+)
+def test_version_matches(reported, expected, ok):
+    assert e2e.version_matches(reported, expected) is ok
+
+
+def test_b5_missing_server_log_line_is_a_failure():
+    log = (
+        "2026-12-09 11:52:40 [INFO ]: Starting module aw-watcher-afk  (aw_qt.manager:214)\n"
+        "2026-12-09 11:52:40 [ERROR]: Module aw-server not found  (aw_qt.manager:383)\n"
+    )
+    assert e2e.scan_text(log) == [
+        "2026-12-09 11:52:40 [ERROR]: Module aw-server not found  (aw_qt.manager:383)"
+    ]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Traceback (most recent call last):",
+        "thread 'main' panicked at src/main.rs:10:5:",
+        "Module aw-watcher-window quit unexpectedly after 3 auto-restart attempts",
+    ],
+)
+def test_crash_lines_are_failures(line):
+    assert e2e.scan_text(f"ok\n{line}\nok\n") == [line]
+
+
+def test_healthy_log_has_no_hits():
+    assert e2e.scan_text("[WARNING]: window_prop was None\n[INFO ]: Stopped module aw-server\n") == []
+
+
+def test_scan_logs_reads_log_files_only(tmp_path):
+    (tmp_path / "log").mkdir()
+    (tmp_path / "log" / "aw-qt.log").write_text("Module aw-server not found\n")
+    (tmp_path / "log" / "data.db").write_bytes(b"Traceback (most recent call last)")
+    hits = e2e.scan_logs([tmp_path])
+    assert list(hits) == [str(tmp_path / "log" / "aw-qt.log")]
+
+
+def test_find_entrypoint_prefers_shallowest_executable(tmp_path):
+    top = tmp_path / "activitywatch" / "aw-qt"
+    deep = tmp_path / "activitywatch" / "lib" / "aw-qt"
+    for p in (deep, top):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("#!/bin/sh\n")
+        p.chmod(0o755)
+    assert e2e.find_entrypoint(tmp_path, "qt") == top
+
+
+@pytest.mark.skipif(os.name == "nt", reason="exec bits are POSIX-only")
+def test_find_entrypoint_ignores_non_executable(tmp_path):
+    p = tmp_path / "activitywatch" / "aw-qt"
+    p.parent.mkdir(parents=True)
+    p.write_text("not executable")
+    with pytest.raises(e2e.SetupError):
+        e2e.find_entrypoint(tmp_path, "qt")
+
+
+def test_missing_entrypoint_is_a_setup_error(tmp_path):
+    (tmp_path / "activitywatch").mkdir()
+    with pytest.raises(e2e.SetupError, match="aw-tauri"):
+        e2e.find_entrypoint(tmp_path, "tauri")
+
+
+def test_appimage_is_its_own_entrypoint(tmp_path):
+    src = tmp_path / "activitywatch-v0.14.3-linux-x86_64.AppImage"
+    src.write_bytes(b"\x7fELF")
+    root = e2e.unpack(src, tmp_path / "out")
+    entry = e2e.find_entrypoint(root, "qt")
+    assert entry.name == src.name
+    assert os.access(entry, os.X_OK)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="exec bits are POSIX-only")
+def test_unpacked_zip_keeps_exec_bits(tmp_path):
+    archive = tmp_path / "activitywatch-v0.14.3-linux-x86_64.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        info = zipfile.ZipInfo("activitywatch/aw-qt")
+        info.external_attr = (stat.S_IFREG | 0o755) << 16
+        zf.writestr(info, "#!/bin/sh\n")
+    root = e2e.unpack(archive, tmp_path / "out")
+    assert e2e.find_entrypoint(root, "qt") == root / "activitywatch" / "aw-qt"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="exec bits are POSIX-only")
+def test_zip_fallback_permissions_stay_on_the_sanitized_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(e2e.shutil, "which", lambda _: None)
+    victim = tmp_path / "victim"
+    victim.write_text("outside")
+    victim.chmod(0o600)
+    archive = tmp_path / "bundle.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        info = zipfile.ZipInfo("../victim")
+        info.external_attr = (stat.S_IFREG | 0o755) << 16
+        zf.writestr(info, "inside")
+    root = e2e.unpack(archive, tmp_path / "out")
+    assert victim.read_text() == "outside"
+    assert stat.S_IMODE(victim.stat().st_mode) == 0o600
+    assert (root / "victim").read_text() == "inside"
+    assert stat.S_IMODE((root / "victim").stat().st_mode) == 0o755
+
+
+def test_unsupported_artifact_is_a_setup_error(tmp_path):
+    f = tmp_path / "activitywatch-v0.14.3-linux-x86_64.rpm"
+    f.write_bytes(b"")
+    with pytest.raises(e2e.SetupError, match="unsupported"):
+        e2e.unpack(f, tmp_path / "out")
+
+
+def test_isolated_env_points_user_dirs_at_home(tmp_path):
+    env = e2e.isolated_env(tmp_path, base={"PATH": "/usr/bin", "HOME": "/home/real"})
+    assert env["PATH"] == "/usr/bin"
+    assert env["HOME"] == str(tmp_path)
+    assert env["XDG_DATA_HOME"].startswith(str(tmp_path))
+    assert env["LOCALAPPDATA"].startswith(str(tmp_path))
+    assert env["AW_DISABLE_AUTO_UPDATE"] == "1"
+    assert Path(env["XDG_CONFIG_HOME"]).is_dir()
+
+
+def test_matching_buckets_by_prefix():
+    ids = ["aw-watcher-afk_host", "aw-watcher-window_host", "aw-watcher-web-chrome"]
+    assert e2e.matching_buckets(ids, ["aw-watcher-afk_", "aw-watcher-input_"]) == {
+        "aw-watcher-afk_": ["aw-watcher-afk_host"],
+        "aw-watcher-input_": [],
+    }
+
+
+def test_parse_ps_groups_excludes_other_groups_and_zombies():
+    out = "  100   100 Ssl\n  101   100 S\n  102   100 Z\n  200   200 S\n"
+    assert e2e.parse_ps_groups(out, 100) == [100, 101]
+
+
+def test_missing_artifact_exits_2(tmp_path, capsys):
+    assert e2e.main([str(tmp_path / "nope.zip"), "--report", str(tmp_path / "r.json")]) == 2
+    assert '"setup_error"' in (tmp_path / "r.json").read_text()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses a POSIX shell script as the entry point")
+def test_entry_point_that_never_serves_fails(tmp_path, monkeypatch):
+    # Stands in for the b5 bundle: aw-qt starts, the server never comes up.
+    root = tmp_path / "bundle" / "activitywatch"
+    root.mkdir(parents=True)
+    entry = root / "aw-qt"
+    entry.write_text("#!/bin/sh\necho 'Module aw-server not found'\nexec sleep 60\n")
+    entry.chmod(0o755)
+    port = 5999
+    monkeypatch.setattr(e2e, "port_in_use", lambda p: False)
+    def refused(_url):
+        raise e2e.urllib.error.URLError("test server never starts")
+    monkeypatch.setattr(e2e, "get_json", refused)
+    code = e2e.main(
+        [
+            str(tmp_path / "bundle"),
+            "--port",
+            str(port),
+            "--startup-timeout",
+            "2",
+            "--shutdown-timeout",
+            "5",
+            "--workdir",
+            str(tmp_path / "work"),
+            "--report",
+            str(tmp_path / "r.json"),
+        ]
+    )
+    report = (tmp_path / "r.json").read_text()
+    assert code == 1
+    assert "did not answer" in report
+    assert "Module aw-server not found" in report
+
+
+def test_bundle_contains_finds_needle_across_chunk_boundary(tmp_path):
+    f = tmp_path / "aw-server-rust"
+    f.write_bytes(b"x" * 10 + b"research-study" + b"y" * 10)
+    assert e2e._file_contains(f, b"research-study", chunk=16)
+    assert e2e.bundle_contains(tmp_path, b"research-study")
+    assert not e2e.bundle_contains(tmp_path, b"missing-preset")
+
+
+def test_dirs_named_matches_exact_names_only(tmp_path):
+    (tmp_path / ".local" / "share" / "activitywatch-research").mkdir(parents=True)
+    assert e2e.dirs_named(tmp_path, "activitywatch") == []
+    (tmp_path / ".cache" / "activitywatch").mkdir(parents=True)
+    assert e2e.dirs_named(tmp_path, "activitywatch") == [tmp_path / ".cache" / "activitywatch"]
+
+
+def _make_app(root: Path, bundle: str, exe: str) -> Path:
+    contents = root / bundle / "Contents"
+    (contents / "MacOS").mkdir(parents=True)
+    (contents / "Resources").mkdir()
+    with open(contents / "Info.plist", "wb") as f:
+        plistlib.dump({"CFBundleExecutable": exe}, f)
+    path = contents / "MacOS" / exe
+    path.write_text("#!/bin/sh\n")
+    path.chmod(0o755)
+    return path
+
+
+def test_app_bundle_is_launched_through_its_bundle_executable(tmp_path):
+    # A flat aw-tauri next to the .app is shallower, but the .app is what a
+    # user launches, and only it resolves modules from Contents/Resources.
+    flat = tmp_path / "aw-tauri"
+    flat.write_text("#!/bin/sh\n")
+    flat.chmod(0o755)
+    exe = _make_app(tmp_path, "ActivityWatch.app", "aw-tauri")
+    assert e2e.find_entrypoint(tmp_path, "tauri") == exe
+
+
+def test_app_bundle_without_info_plist_falls_back_to_name_search(tmp_path):
+    exe = tmp_path / "ActivityWatch.app" / "Contents" / "MacOS" / "aw-qt"
+    exe.parent.mkdir(parents=True)
+    exe.write_text("#!/bin/sh\n")
+    exe.chmod(0o755)
+    if os.name != "nt":
+        assert e2e.find_entrypoint(tmp_path, "qt") == exe
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="hdiutil exists on macOS")
+def test_dmg_outside_macos_is_a_setup_error(tmp_path):
+    f = tmp_path / "activitywatch-v0.14.3-macos-arm64.dmg"
+    f.write_bytes(b"")
+    with pytest.raises(e2e.SetupError, match="macOS"):
+        e2e.unpack(f, tmp_path / "out")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="setup.exe is runnable on Windows")
+def test_setup_exe_outside_windows_is_a_setup_error(tmp_path):
+    f = tmp_path / "activitywatch-v0.14.3-windows-x86_64-setup.exe"
+    f.write_bytes(b"")
+    with pytest.raises(e2e.SetupError, match="Windows"):
+        e2e.unpack(f, tmp_path / "out")
+
+
+REAL_OS_NAME = os.name
+
+
+def _fake_windows(monkeypatch, run):
+    """Make `_install_inno` believe it is on Windows for the duration of the fake installer only.
+
+    pathlib picks its flavour from os.name, so it must read the real value everywhere else.
+    """
+
+    def wrapped(cmd, **kw):
+        monkeypatch.setattr(e2e.os, "name", REAL_OS_NAME)
+        try:
+            return run(cmd, **kw)
+        finally:
+            monkeypatch.setattr(e2e.os, "name", "nt")
+
+    monkeypatch.setattr(e2e.subprocess, "run", wrapped)
+    monkeypatch.setattr(e2e.os, "name", "nt")
+
+
+def test_setup_exe_installs_silently_per_user_into_the_workdir(tmp_path, monkeypatch):
+    f = tmp_path / "activitywatch-v0.14.3-windows-x86_64-setup.exe"
+    f.write_bytes(b"")
+    seen = {}
+
+    def run(cmd, **kw):
+        seen["cmd"] = cmd
+        target = next(a for a in cmd if a.startswith("/DIR=")).removeprefix("/DIR=")
+        Path(target).mkdir(parents=True)
+        (Path(target) / "aw-qt.exe").write_bytes(b"")
+        (Path(target) / "aw-qt.exe").chmod(0o755)  # find_entrypoint checks the exec bit off Windows
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    _fake_windows(monkeypatch, run)
+    out = tmp_path / "work" / "unpacked"
+    try:
+        root = e2e.unpack(f, out)
+    finally:
+        monkeypatch.setattr(e2e.os, "name", REAL_OS_NAME)
+    assert root == out
+    assert {"/VERYSILENT", "/CURRENTUSER", "/NORESTART", "/SUPPRESSMSGBOXES"} <= set(seen["cmd"])
+    assert f"/DIR={out / 'installed'}" in seen["cmd"]
+    assert e2e.find_entrypoint(root, "qt") == out / "installed" / "aw-qt.exe"
+
+
+def test_setup_exe_failure_reports_the_install_log(tmp_path, monkeypatch):
+    f = tmp_path / "activitywatch-v0.14.3-windows-x86_64-setup.exe"
+    f.write_bytes(b"")
+    out = tmp_path / "work" / "unpacked"
+
+    def run(cmd, **kw):
+        (out.parent / f"{f.stem}-install.log").write_text("line1\nRolling back changes.\n")
+        return subprocess.CompletedProcess(cmd, 5, "", "")
+
+    _fake_windows(monkeypatch, run)
+    with pytest.raises(e2e.SetupError, match="exited 5.*Rolling back"):
+        try:
+            e2e.unpack(f, out)
+        finally:
+            monkeypatch.setattr(e2e.os, "name", REAL_OS_NAME)
+
+
+def test_deb_refuses_a_system_install_without_the_opt_in(tmp_path, monkeypatch):
+    f = tmp_path / "activitywatch-tauri-v0.14.3-linux-x86_64.deb"
+    f.write_bytes(b"")
+    monkeypatch.setattr(e2e.sys, "platform", "linux")
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.delenv("AW_E2E_ALLOW_SYSTEM_INSTALL", raising=False)
+    with pytest.raises(e2e.SetupError, match="AW_E2E_ALLOW_SYSTEM_INSTALL"):
+        e2e.unpack(f, tmp_path / "out")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX symlinks and geteuid")
+def test_deb_installs_then_links_the_entry_point(tmp_path, monkeypatch):
+    f = tmp_path / "activitywatch-tauri-v0.14.3-linux-x86_64.deb"
+    f.write_bytes(b"")
+    exe = tmp_path / "usr" / "bin" / "aw-tauri"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"")
+    exe.chmod(0o755)
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        out = ""
+        if "dpkg-deb" in cmd:
+            if "--extract" in cmd:
+                preset = Path(cmd[-1]) / "usr" / "share" / "activitywatch" / "webui.js"
+                preset.parent.mkdir(parents=True)
+                preset.write_bytes(e2e.RESEARCH_PRESET_ID)
+            else:
+                out = "aw-tauri\n"
+        elif "dpkg" in cmd:
+            out = f"/usr/bin\n{exe}\n"
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    monkeypatch.setattr(e2e.sys, "platform", "linux")
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setenv("AW_E2E_ALLOW_SYSTEM_INSTALL", "1")
+    monkeypatch.setattr(e2e.subprocess, "run", run)
+    root = e2e.unpack(f, tmp_path / "out")
+    install = next(c for c in calls if "apt-get" in c)
+    assert install[-2:] == ["-y", str(f.resolve())]
+    assert (root / "installed" / "aw-tauri").resolve() == exe.resolve()
+    assert e2e.find_entrypoint(root, "tauri").name == "aw-tauri"
+    assert e2e.bundle_contains(root, e2e.RESEARCH_PRESET_ID)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX geteuid")
+def test_deb_install_failure_reports_apt_output(tmp_path, monkeypatch):
+    f = tmp_path / "activitywatch-v0.14.3-linux-x86_64.deb"
+    f.write_bytes(b"")
+
+    def run(cmd, **kw):
+        if "apt-get" in cmd:
+            return subprocess.CompletedProcess(cmd, 100, "", "E: Unable to locate package\n")
+        return subprocess.CompletedProcess(cmd, 0, "activitywatch\n", "")
+
+    monkeypatch.setattr(e2e.sys, "platform", "linux")
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setenv("AW_E2E_ALLOW_SYSTEM_INSTALL", "1")
+    monkeypatch.setattr(e2e.subprocess, "run", run)
+    with pytest.raises(e2e.SetupError, match="apt-get exited 100.*Unable to locate"):
+        e2e.unpack(f, tmp_path / "out")
+
+
+@pytest.mark.parametrize(
+    "status,content_type,served",
+    [
+        (200, "text/csv; charset=utf-8", True),
+        (200, "", True),
+        (200, "text/html; charset=utf-8", False),  # web UI fallback page, not an export
+        (403, "text/plain", False),
+        (404, "application/json", False),
+    ],
+)
+def test_serves_export(status, content_type, served):
+    assert e2e.serves_export(status, content_type) is served
+
+
+def test_output_tail_returns_last_lines(tmp_path):
+    log = tmp_path / "out.log"
+    log.write_text("".join(f"line {i}\n" for i in range(100)))
+    assert e2e.output_tail(log, lines=2) == ["line 98", "line 99"]
+    assert e2e.output_tail(tmp_path / "missing.log") == []
+
+
+def test_untouched_standard_install_has_no_changes(tmp_path):
+    # The AFK driver config lands under the standard dirs before the snapshot.
+    e2e.write_afk_config(tmp_path, 20)
+    e2e.seed_standard_install(tmp_path, platform="linux")
+    before = e2e.snapshot_standard_dirs(tmp_path)
+    (tmp_path / ".local" / "share" / "activitywatch-research").mkdir()
+    assert e2e.snapshot_changes(before, e2e.snapshot_standard_dirs(tmp_path)) == []
+
+
+def test_standard_install_writes_are_reported(tmp_path):
+    e2e.seed_standard_install(tmp_path, platform="darwin")
+    server = tmp_path / "Library" / "Application Support" / "activitywatch" / "aw-server"
+    before = e2e.snapshot_standard_dirs(tmp_path)
+    db = server / "peewee-sqlite.v2.db"
+    db.write_bytes(db.read_bytes() + b"x")
+    (server / "new.db").write_bytes(b"")
+    (tmp_path / ".cache" / "activitywatch").mkdir(parents=True)
+    prefix = "Library/Application Support/activitywatch/aw-server"
+    assert e2e.snapshot_changes(before, e2e.snapshot_standard_dirs(tmp_path)) == [
+        "created .cache/activitywatch",
+        f"created {prefix}/new.db",
+        f"modified {prefix}/peewee-sqlite.v2.db",
+    ]
+
+
+def test_research_checks_report_an_imported_standard_bucket(tmp_path, monkeypatch):
+    responses = {
+        "base/info": {"profile": "research"},
+        "base/buckets/": {e2e.SENTINEL_BUCKET: {}},
+    }
+    monkeypatch.setattr(e2e, "get_json", lambda url: responses[url])
+    monkeypatch.setattr(e2e.urllib.request, "urlopen", lambda url, timeout: io.BytesIO(b"{}"))
+    (tmp_path / "home" / "activitywatch-research").mkdir(parents=True)
+    result = e2e.research_checks("base", tmp_path, tmp_path / "home", {})
+    imported = "research server imported the standard install's history"
+    assert (imported in result["failures"]) == (os.name != "nt")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows known folders do not follow the isolated home")
+@pytest.mark.parametrize("has_database", [False, True])
+def test_research_storage_requires_server_database_not_harness_config(tmp_path, monkeypatch, has_database):
+    home = tmp_path / "home"
+    e2e.write_afk_config(home, 5)
+    if has_database:
+        db = home / ".local" / "share" / "activitywatch-research" / "aw-server-rust" / "sqlite.db"
+        db.parent.mkdir(parents=True)
+        db.write_bytes(b"server-created database")
+    responses = {"base/info": {"profile": "research"}, "base/buckets/": {}}
+    monkeypatch.setattr(e2e, "get_json", lambda url: responses[url])
+    monkeypatch.setattr(e2e.urllib.request, "urlopen", lambda url, timeout: io.BytesIO(b"{}"))
+    monkeypatch.setattr(e2e, "bundle_contains", lambda *_: True)
+    result = e2e.research_checks("base", tmp_path, home, {})
+    assert bool(result["failures"]) is not has_database
+    if not has_database:
+        assert "database" in result["failures"][0]
+
+
+def test_failed_run_reports_entry_point_output(tmp_path, monkeypatch):
+    entry = tmp_path / "bundle" / "activitywatch" / "aw-qt"
+    entry.parent.mkdir(parents=True)
+    entry.write_text("#!/bin/sh\necho 'aw-qt: error while loading shared libraries: libfoo.so.0'\nexit 127\n")
+    entry.chmod(0o755)
+    if os.name == "nt":
+        pytest.skip("shell-script entry point")
+    monkeypatch.setattr(e2e, "port_in_use", lambda port: False)
+    args = e2e.parse_args(
+        [str(tmp_path / "bundle"), "--app", "qt", "--port", "5999", "--startup-timeout", "3",
+         "--workdir", str(tmp_path / "work"), "--shutdown-timeout", "2"]
+    )
+    report = e2e.run(args)
+    assert report["passed"] is False
+    assert any("libfoo.so.0" in line for line in report["entrypoint_output_tail"])
+
+
+def _tar_with(tmp_path, name, **attrs):
+    import io
+    import tarfile
+
+    archive = tmp_path / "a.tar.gz"
+    with tarfile.open(archive, "w:gz") as tf:
+        info = tarfile.TarInfo(name)
+        for k, v in attrs.items():
+            setattr(info, k, v)
+        data = b"x" if info.isfile() else b""
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+    return archive
+
+
+@pytest.mark.parametrize(
+    "name,attrs",
+    [
+        ("../escape.txt", {}),
+        ("link", {"type": __import__("tarfile").SYMTYPE, "linkname": "../../etc/passwd"}),
+    ],
+)
+def test_tar_members_outside_the_destination_are_refused(tmp_path, name, attrs):
+    archive = _tar_with(tmp_path, name, **attrs)
+    with pytest.raises(e2e.SetupError):
+        e2e.unpack(archive, tmp_path / "out")
+    assert not (tmp_path / "escape.txt").exists()
+
+
+def test_tar_members_inside_the_destination_extract(tmp_path):
+    archive = _tar_with(tmp_path, "activitywatch/aw-qt")
+    root = e2e.unpack(archive, tmp_path / "out")
+    assert (root / "activitywatch" / "aw-qt").read_bytes() == b"x"
+
+
+def test_tar_without_extraction_filters_is_refused(tmp_path, monkeypatch):
+    # No unfiltered fallback: an interpreter without the "data" filter is a setup error.
+    import tarfile
+
+    monkeypatch.delattr(tarfile, "data_filter", raising=False)
+    with pytest.raises(e2e.SetupError, match="extraction filters"):
+        e2e.unpack(_tar_with(tmp_path, "activitywatch/aw-qt"), tmp_path / "out")
+    assert not (tmp_path / "out" / "activitywatch").exists()
+
+
+def test_parse_ps_names_keeps_full_command_lines():
+    out = "  101 /tmp/x/aw-tauri --flag\n  102 aw-watcher-afk\n junk\n"
+    assert e2e.parse_ps_names(out) == {101: "/tmp/x/aw-tauri --flag", 102: "aw-watcher-afk"}
+
+
+def _runtime_like_entry(tmp_path):
+    # Stands in for the AppImage runtime under APPIMAGE_EXTRACT_AND_RUN: it forks
+    # the app, waits for it, and dies on SIGTERM without passing it on.
+    entry = tmp_path / "app.AppImage"
+    entry.write_text("#!/bin/sh\nsleep 60 &\nwait\n")
+    entry.chmod(0o755)
+    proc = e2e.launch(entry, "tauri", dict(os.environ), tmp_path / "out.log", gui=True)
+    deadline = time.monotonic() + 10
+    while not e2e.children_of(proc.pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert e2e.children_of(proc.pid), "the stand-in runtime never started its app"
+    return proc
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+def test_sigterm_to_appimage_runtime_orphans_the_app(tmp_path):
+    proc = _runtime_like_entry(tmp_path)
+    result = e2e.shutdown(proc, timeout=3)
+    assert result["entry_exited"] and len(result["surviving_children"]) == 1
+    assert "sleep" in next(iter(result["surviving_commands"].values()))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+def test_appimage_shutdown_signals_the_app_not_the_runtime(tmp_path):
+    proc = _runtime_like_entry(tmp_path)
+    result = e2e.shutdown(proc, timeout=5, appimage=True)
+    assert "sleep" in next(iter(result["signalled"].values()))
+    assert result["entry_exited"] and result["surviving_children"] == []
+
+
+def _ev(start, duration, title):
+    from datetime import datetime, timezone
+
+    ts = datetime.fromtimestamp(start, tz=timezone.utc).isoformat()
+    return {"timestamp": ts, "duration": duration, "data": {"app": "xterm", "title": title}}
+
+
+T0 = 1_765_000_000.0
+DRIVER_LOG = [
+    {"title": "a", "at": T0},
+    {"title": "b", "at": T0 + 10},
+    {"title": None, "at": T0 + 20},
+]
+
+
+def test_window_events_matching_the_driver_log_pass():
+    events = [_ev(T0 + 0.4, 9.5, "a"), _ev(T0 + 10.3, 9.0, "b")]
+    assert e2e.check_window_events(events, DRIVER_LOG) == []
+
+
+def test_window_events_missing_a_focused_title_fail():
+    events = [_ev(T0 + 0.4, 19.5, "a")]
+    failures = e2e.check_window_events(events, DRIVER_LOG)
+    assert len(failures) == 1 and "'b'" in failures[0]
+
+
+def test_window_event_outside_the_focus_interval_does_not_count():
+    # A 'b' event an hour later is not evidence that 'b' was seen when focused.
+    events = [_ev(T0 + 0.4, 9.5, "a"), _ev(T0 + 3600, 9.0, "b")]
+    assert any("'b'" in f for f in e2e.check_window_events(events, DRIVER_LOG))
+
+
+def test_negative_and_overlapping_window_events_fail():
+    events = [_ev(T0, 15.0, "a"), _ev(T0 + 2, 9.0, "b"), _ev(T0 + 12, -1.0, "b")]
+    failures = e2e.check_window_events(events, DRIVER_LOG)
+    assert any("negative duration" in f for f in failures)
+    assert any("overlap" in f for f in failures)
+
+
+def test_window_event_starting_well_after_its_focus_fails():
+    # 4s after the 'b' interval ends is a timing error, not poll rounding.
+    events = [_ev(T0 + 0.4, 9.5, "a"), _ev(T0 + 24, 5.0, "b")]
+    assert any("'b'" in f for f in e2e.check_window_events(events, DRIVER_LOG))
+
+
+def test_research_window_events_cover_focus_without_titles():
+    # Research builds record "excluded" in place of raw titles.
+    events = [_ev(T0 + 0.4, 9.5, "excluded"), _ev(T0 + 10.3, 9.0, "excluded")]
+    assert e2e.check_window_events(events, DRIVER_LOG, titles_recorded=False) == []
+    # The same events fail the standard check: they carry no driven title.
+    assert len(e2e.check_window_events(events, DRIVER_LOG)) == 2
+
+
+def test_research_window_events_with_raw_titles_leak():
+    events = [_ev(T0 + 0.4, 9.5, "a"), _ev(T0 + 10.3, 9.0, "excluded")]
+    failures = e2e.check_window_events(events, DRIVER_LOG, titles_recorded=False)
+    assert failures == ["research build recorded raw window titles: a"]
+
+
+def test_research_window_gap_still_fails():
+    events = [_ev(T0 + 0.4, 5.0, "excluded")]
+    failures = e2e.check_window_events(events, DRIVER_LOG, titles_recorded=False)
+    assert len(failures) == 2
+    assert any("'a' focus" in failure for failure in failures)
+    assert any("'b' focus" in failure for failure in failures)
+
+
+@pytest.mark.parametrize("titles_recorded", [True, False])
+@pytest.mark.parametrize("start,duration", [(0, 0.1), (9.5, 0.1), (4, 0.1)])
+def test_window_tiny_overlap_does_not_prove_sustained_activity(titles_recorded, start, duration):
+    title = "a" if titles_recorded else "excluded"
+    events = [_ev(T0 + start, duration, title), _ev(T0 + 10, 10, "b" if titles_recorded else "excluded")]
+    failures = e2e.check_window_events(events, DRIVER_LOG, titles_recorded=titles_recorded)
+    assert len(failures) == 1 and "'a' focus" in failures[0]
+
+
+def test_window_union_of_adjacent_spans_covers_the_focus_interior():
+    events = [_ev(T0 + 0.5, 4.5, "a"), _ev(T0 + 5, 4.5, "a"), _ev(T0 + 10.5, 9, "b")]
+    assert e2e.check_window_events(events, DRIVER_LOG) == []
+
+
+def test_window_gap_in_focus_interior_is_not_covered():
+    events = [_ev(T0, 3, "a"), _ev(T0 + 7, 3, "a"), _ev(T0 + 10, 10, "b")]
+    failures = e2e.check_window_events(events, DRIVER_LOG)
+    assert len(failures) == 1 and "'a' focus" in failures[0]
+
+
+@pytest.mark.parametrize("length", [3.0, 4.0])
+def test_focus_too_short_for_boundary_slack_is_not_silently_accepted(length):
+    log = [{"title": "a", "at": T0}, {"title": None, "at": T0 + length}]
+    failures = e2e.check_window_events([_ev(T0, length, "a")], log)
+    assert len(failures) == 1 and "too short" in failures[0]
+
+
+
+def test_window_event_timestamps_with_nanoseconds_parse():
+    assert e2e._iso_to_epoch("2026-12-09T15:00:00.123456789+00:00") == pytest.approx(
+        e2e._iso_to_epoch("2026-12-09T15:00:00.123456Z"), rel=0, abs=1e-6
+    )
+
+
+def test_window_driver_refuses_without_a_display(monkeypatch):
+    monkeypatch.delenv("DISPLAY", raising=False)
+    with pytest.raises(e2e.SetupError):
+        e2e.drive_windows_x11(["a"], 1.0)
+
+
+def _afk(start, duration, status):
+    from datetime import datetime, timezone
+
+    ts = datetime.fromtimestamp(start, tz=timezone.utc).isoformat()
+    return {"timestamp": ts, "duration": duration, "data": {"status": status}}
+
+
+AFK_LOG = [
+    {"title": "not-afk", "at": T0},
+    {"title": "afk", "at": T0 + 10},
+    {"title": "not-afk", "at": T0 + 40},
+    {"title": None, "at": T0 + 50},
+]
+
+
+def test_afk_events_following_the_schedule_pass():
+    # The watcher backdates afk to the last input, so afk starts at ~T0+10.
+    events = [_afk(T0 - 5, 15.0, "not-afk"), _afk(T0 + 10, 30.5, "afk"), _afk(T0 + 40.5, 9.5, "not-afk")]
+    assert e2e.check_afk_events(events, AFK_LOG, timeout=15) == []
+
+
+def test_afk_sliver_events_do_not_satisfy_a_phase():
+    # A watcher that records an instant of the right status and stops must not pass.
+    events = [_afk(T0 - 5, 0.0, "not-afk"), _afk(T0 + 10, 0.0, "afk"), _afk(T0 + 40.5, 0.0, "not-afk")]
+    failures = e2e.check_afk_events(events, AFK_LOG, timeout=15)
+    assert any("no 'afk' afk event covering" in f for f in failures)
+    assert any("no 'not-afk' afk event covering" in f for f in failures)
+
+
+def test_afk_events_split_by_a_heartbeat_still_cover_the_phase():
+    events = [_afk(T0 - 5, 15.0, "not-afk"), _afk(T0 + 10, 15.0, "afk"), _afk(T0 + 25, 15.5, "afk"), _afk(T0 + 40.5, 9.5, "not-afk")]
+    assert e2e.check_afk_events(events, AFK_LOG, timeout=15) == []
+
+
+def test_afk_never_declared_fails():
+    events = [_afk(T0 - 5, 55.0, "not-afk")]
+    failures = e2e.check_afk_events(events, AFK_LOG, timeout=15)
+    assert len(failures) == 1 and "'afk'" in failures[0]
+
+
+def test_afk_stuck_after_input_resumes_fails():
+    events = [_afk(T0 - 5, 15.0, "not-afk"), _afk(T0 + 10, 40.0, "afk")]
+    failures = e2e.check_afk_events(events, AFK_LOG, timeout=15)
+    assert len(failures) == 1 and "'not-afk'" in failures[0]
+
+
+def test_idle_phase_shorter_than_the_timeout_is_reported():
+    log = [{"title": "afk", "at": T0}, {"title": None, "at": T0 + 10}]
+    assert "too short" in e2e.check_afk_events([], log, timeout=15)[0]
+
+
+def test_afk_config_is_written_for_both_editions(tmp_path):
+    *paths, awatcher = e2e.write_afk_config(tmp_path, 15)
+    # activitywatch-default: aw-tauri starts the Python watchers (macOS/Windows)
+    # under the "default" profile.
+    assert {p.parts[-3] for p in paths} == {"activitywatch", "activitywatch-research", "activitywatch-default"}
+    assert all("timeout = 15\n" in p.read_text() for p in paths)
+    # Linux Tauri bundles run aw-awatcher, which reads only its own config.
+    assert awatcher == tmp_path / ".config" / "awatcher" / "config.toml"
+    assert "idle-timeout-seconds = 15\n" in awatcher.read_text()
+
+
+def test_afk_config_also_lands_in_the_windows_known_folder(tmp_path):
+    local = tmp_path / "Local"
+    paths = e2e.write_afk_config(tmp_path / "home", 15, local_appdata=local)
+    std = local / "activitywatch" / "activitywatch" / "aw-watcher-afk" / "aw-watcher-afk.toml"
+    research = local / "activitywatch-research" / "activitywatch-research" / "aw-watcher-afk" / "aw-watcher-afk.toml"
+    tauri = local / "activitywatch-default" / "activitywatch-default" / "aw-watcher-afk" / "aw-watcher-afk.toml"
+    assert std in paths and research in paths and tauri in paths
+    assert "timeout = 15\n" in research.read_text()
+    # aw-awatcher stays last so callers can still unpack it.
+    assert paths[-1].name == "config.toml"
+
+
+def test_afk_config_is_written_where_macos_looks(tmp_path, monkeypatch):
+    monkeypatch.setattr(e2e.sys, "platform", "darwin")
+    paths = e2e.write_afk_config(tmp_path, 15)
+    want = tmp_path / "Library" / "Application Support" / "activitywatch-research" / "aw-watcher-afk" / "aw-watcher-afk.toml"
+    assert want in paths and "timeout = 15\n" in want.read_text()
+    tauri = tmp_path / "Library" / "Application Support" / "activitywatch-default" / "aw-watcher-afk" / "aw-watcher-afk.toml"
+    assert tauri in paths
+
+
+def test_afk_schedule_is_input_idle_input(monkeypatch):
+    slept = []
+    monkeypatch.setattr(e2e.time, "sleep", slept.append)
+    bursts = []
+    log = e2e._afk_schedule(bursts.append, timeout=20, active=10, margin=15)
+    assert [step["title"] for step in log] == ["not-afk", "afk", "not-afk", None]
+    assert bursts == [10, 10]
+    assert slept == [35]
+
+
+def test_windows_afk_driver_refuses_other_platforms(monkeypatch):
+    with monkeypatch.context() as platform:
+        platform.setattr(e2e.os, "name", "posix")
+        with pytest.raises(e2e.SetupError):
+            e2e.drive_afk_windows(20)
+
+
+@pytest.mark.parametrize("platform,driver", [("linux", "drive_afk_x11"), ("win32", "drive_afk_windows"), ("darwin", "drive_afk_macos")])
+def test_afk_activity_dispatches_to_the_native_driver(monkeypatch, platform, driver):
+    monkeypatch.setattr(e2e.sys, "platform", platform)
+    log = [{"title": "not-afk", "at": 1}, {"title": None, "at": 2}]
+    seen = []
+    monkeypatch.setattr(e2e, driver, lambda timeout: seen.append(timeout) or log, raising=False)
+    monkeypatch.setattr(e2e, "poll_checked_events", lambda *a, **k: ([], []))
+    out = e2e.afk_activity("http://x", {"aw-watcher-afk_": ["aw-watcher-afk_h"]}, 20)
+    assert seen == [20] and out["failures"] == []
+
+
+@pytest.mark.parametrize("platform,driver", [("linux", "drive_windows_x11"), ("darwin", "drive_windows_macos"), ("win32", "drive_windows_windows")])
+def test_window_activity_dispatches_to_the_native_driver(monkeypatch, platform, driver):
+    monkeypatch.setattr(e2e.sys, "platform", platform)
+    log = [{"title": "alpha", "at": 1}, {"title": None, "at": 2}]
+    calls = []
+    monkeypatch.setattr(e2e, driver, lambda titles, dwell: calls.append((titles, dwell)) or log, raising=False)
+    monkeypatch.setattr(e2e, "poll_checked_events", lambda *a: ([], []))
+    report = e2e.window_activity("http://localhost", {"aw-watcher-window_": ["bucket"]}, 10)
+    assert calls == [(e2e.ACTIVITY_TITLES, 10)]
+    assert report["driver_log"] == log
+
+
+
+def test_window_activity_reports_the_events_it_checked(monkeypatch):
+    monkeypatch.setattr(e2e.sys, "platform", "linux")
+    monkeypatch.setattr(e2e, "drive_windows_x11", lambda titles, dwell: [{"title": "alpha", "at": 1}, {"title": None, "at": 2}])
+    event = {"timestamp": "2026-12-10T05:11:18+00:00", "duration": 9.5, "data": {"title": "alpha", "app": "WindowDriver"}}
+    monkeypatch.setattr(e2e, "poll_checked_events", lambda *a: ([event], ["incomplete"]))
+    report = e2e.window_activity("http://localhost", {"aw-watcher-window_": ["bucket"]}, 10)
+    assert report["events"] == [
+        {"timestamp": "2026-12-10T05:11:18+00:00", "duration": 9.5, "title": "alpha", "app": "WindowDriver"}
+    ]
+    assert report["failures"] == ["incomplete"]
+
+def test_macos_driver_uses_appkit_and_returns_the_focus_log(monkeypatch):
+    import json
+    import subprocess
+    calls = []
+    expected = [{"title": "alpha", "at": 1}, {"title": None, "at": 11}]
+    def run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        if cmd[0] == "open":
+            Path(cmd[cmd.index("--stdout") + 1]).write_text(json.dumps(expected))
+        return subprocess.CompletedProcess(cmd, 0, stdout="")
+    monkeypatch.setattr(e2e.subprocess, "run", run)
+    assert e2e.drive_windows_macos(["alpha"], 10, rounds=1) == expected
+    assert calls[0][0][0] == "swiftc"
+    assert calls[1][0][-3:] == ["10", "1", "alpha"]
+    assert calls[1][0][:3] == ["open", "-W", "-n"]
+    assert any(arg.endswith("WindowDriver.app") for arg in calls[1][0])
+    assert calls[1][1]["timeout"] > 10
+
+
+@pytest.mark.parametrize("output", ["not-json", "[]", '[{"title":"alpha","at":1}]'])
+def test_macos_driver_refuses_incomplete_logs(monkeypatch, output):
+    import subprocess
+    def run(cmd, **kwargs):
+        if cmd[0] == "open":
+            Path(cmd[cmd.index("--stdout") + 1]).write_text(output)
+        return subprocess.CompletedProcess(cmd, 0, stdout="")
+    monkeypatch.setattr(e2e.subprocess, "run", run)
+    with pytest.raises(e2e.SetupError, match="log"):
+        e2e.drive_windows_macos(["alpha"], 10, rounds=1)
+
+
+def test_macos_driver_classifies_focus_failure_as_setup(monkeypatch):
+    import subprocess
+    def fail(cmd, **kwargs):
+        raise subprocess.CalledProcessError(2, cmd, stderr="AppKit did not activate alpha within 10s")
+    monkeypatch.setattr(e2e.subprocess, "run", fail)
+    with pytest.raises(e2e.SetupError, match="activate"):
+        e2e.drive_windows_macos(["alpha"], 10, rounds=1)
+
+
+def test_windows_driver_runs_the_powershell_script_and_returns_the_focus_log(monkeypatch):
+    import json
+    import subprocess
+    calls = []
+    expected = [{"title": "alpha", "at": 1}, {"title": None, "at": 11}]
+    def run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(expected), stderr="")
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: "powershell" if name == "powershell" else None)
+    monkeypatch.setattr(e2e.subprocess, "run", run)
+    assert e2e.drive_windows_windows(["alpha"], 10, rounds=1) == expected
+    cmd = calls[0][0]
+    assert cmd[0] == "powershell" and cmd[-3:] == ["10", "1", "alpha"]
+    assert Path(cmd[cmd.index("-File") + 1]).name == "windows_windows.ps1"
+    assert Path(cmd[cmd.index("-File") + 1]).is_file()
+    assert calls[0][1]["timeout"] > 10
+
+
+@pytest.mark.parametrize("output", ["not-json", "[]", '[{"title":"alpha","at":1}]'])
+def test_windows_driver_refuses_incomplete_logs(monkeypatch, output):
+    import subprocess
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: "powershell")
+    monkeypatch.setattr(
+        e2e.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=output, stderr="")
+    )
+    with pytest.raises(e2e.SetupError, match="log"):
+        e2e.drive_windows_windows(["alpha"], 10, rounds=1)
+
+
+def test_windows_driver_classifies_focus_failure_as_setup(monkeypatch):
+    import subprocess
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: "powershell")
+    monkeypatch.setattr(
+        e2e.subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 3, stdout="", stderr="window alpha never became the foreground window"),
+    )
+    with pytest.raises(e2e.SetupError, match="foreground"):
+        e2e.drive_windows_windows(["alpha"], 10, rounds=1)
+
+
+def test_windows_driver_needs_powershell(monkeypatch):
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: None)
+    with pytest.raises(e2e.SetupError, match="powershell"):
+        e2e.drive_windows_windows(["alpha"], 10, rounds=1)
+
+
+@pytest.mark.parametrize("app", ["qt", "tauri"])
+def test_tauri_research_privacy_checks_are_known_gaps(app, tmp_path, monkeypatch):
+    """A leaky export fails Qt research but is a named known gap on Tauri."""
+    import io
+
+    home = tmp_path / "home"
+    database = home / ".local" / "share" / "activitywatch-research" / "aw-server-rust" / "sqlite.db"
+    database.parent.mkdir(parents=True)
+    database.write_bytes(b"db")
+    monkeypatch.setattr(e2e.socket, "gethostname", lambda: "leaky-host")
+    monkeypatch.setattr(e2e, "get_json", lambda url, timeout=3.0: {"profile": "research"})
+    monkeypatch.setattr(e2e.urllib.request, "urlopen", lambda url, timeout=30: io.BytesIO(b'{"leaky-host": 1}'))
+    monkeypatch.setattr(e2e, "http_status", lambda url, timeout=10.0: (200, "text/csv"))
+    monkeypatch.setattr(e2e, "bundle_contains", lambda root, needle: True)
+    buckets = {"aw-watcher-afk_": ["aw-watcher-afk_leaky-host"]}
+
+    result = e2e.research_checks("http://127.0.0.1:5667/api/0", tmp_path, home, buckets, app)
+
+    privacy = [*result["failures"], *result["known_gaps"]]
+    assert any("real hostname" in f for f in privacy)
+    assert any("CSV export" in f for f in privacy)
+    if app == "tauri":
+        assert result["failures"] == []
+        assert len(result["known_gaps"]) == len(privacy)
+    else:
+        assert result["known_gaps"] == []
+
+
+def test_tauri_research_still_fails_on_wrong_profile(tmp_path, monkeypatch):
+    import io
+
+    monkeypatch.setattr(e2e, "get_json", lambda url, timeout=3.0: {"profile": "default"})
+    monkeypatch.setattr(e2e.urllib.request, "urlopen", lambda url, timeout=30: io.BytesIO(b"{}"))
+    monkeypatch.setattr(e2e, "bundle_contains", lambda root, needle: True)
+
+    result = e2e.research_checks("http://127.0.0.1:5667/api/0", tmp_path, tmp_path, {}, "tauri")
+
+    assert any("profile" in f for f in result["failures"])
+
+
+@pytest.mark.parametrize("app", ["qt", "tauri"])
+def test_raw_titles_are_a_known_gap_only_on_tauri_research(app, monkeypatch):
+    log = [{"title": "a", "at": T0}, {"title": None, "at": T0 + 10}]
+    leak = [_ev(T0, 10, "a")]
+    for driver in ("drive_windows_x11", "drive_windows_macos", "drive_windows_windows"):
+        monkeypatch.setattr(e2e, driver, lambda titles, dwell: log)
+    monkeypatch.setattr(e2e, "poll_checked_events", lambda base, bucket, driven, check: (leak, check(leak, driven)))
+    buckets = {"aw-watcher-window_": ["bucket"]}
+
+    result = e2e.window_activity("base", buckets, 10, "research", app)
+
+    expected = [f"{e2e.RAW_TITLE_LEAK}: a"]
+    assert result["known_gaps"] == (expected if app == "tauri" else [])
+    assert result["failures"] == ([] if app == "tauri" else expected)
+
+
+def test_tauri_research_missing_window_coverage_still_fails(monkeypatch):
+    log = [{"title": "a", "at": T0}, {"title": None, "at": T0 + 10}]
+    for driver in ("drive_windows_x11", "drive_windows_macos", "drive_windows_windows"):
+        monkeypatch.setattr(e2e, driver, lambda titles, dwell: log)
+    monkeypatch.setattr(e2e, "poll_checked_events", lambda base, bucket, driven, check: ([], check([], driven)))
+
+    result = e2e.window_activity("base", {"aw-watcher-window_": ["bucket"]}, 10, "research", "tauri")
+
+    assert len(result["failures"]) == 1 and "incomplete" in result["failures"][0]
+    assert result["known_gaps"] == []
+
+
+RENDERED_BUCKETS = (
+    "<html><head><title>ActivityWatch</title><script src='/js/index.js'></script></head><body>"
+    "<noscript>We're sorry but the ActivityWatch Web UI doesn't work properly without JavaScript</noscript>"
+    "<nav><a>Activity</a><a>Timeline</a></nav><h3>Buckets</h3>"
+    "<div>aw-watcher-afk_host</div><div>aw-watcher-window_host</div></body></html>"
+)
+BUCKETS = ["aw-watcher-afk_host", "aw-watcher-window_host"]
+
+
+def test_web_ui_dom_with_all_buckets_passes():
+    assert e2e.check_web_ui_dom(RENDERED_BUCKETS, BUCKETS) == []
+
+
+def test_web_ui_dom_before_javascript_runs_fails():
+    unrendered = (
+        "<html><head><script src='/js/index.js'></script></head><body>"
+        "<noscript>aw-watcher-afk_host aw-watcher-window_host Buckets Timeline</noscript>"
+        "<div id='app'></div></body></html>"
+    )
+    failures = e2e.check_web_ui_dom(unrendered, BUCKETS)
+    assert any("JavaScript did not run" in f for f in failures)
+    assert any("does not list" in f for f in failures)
+
+
+def test_web_ui_dom_missing_a_bucket_names_it():
+    dom = RENDERED_BUCKETS.replace("aw-watcher-window_host", "")
+    failures = e2e.check_web_ui_dom(dom, BUCKETS)
+    assert failures == ["web UI Buckets page does not list: aw-watcher-window_host"]
+
+
+def test_web_ui_check_requires_a_browser(monkeypatch, tmp_path):
+    monkeypatch.setenv("AW_E2E_BROWSER", "/nonexistent/browser")
+    with pytest.raises(e2e.SetupError, match="Chromium-family browser"):
+        e2e.web_ui_check("http://127.0.0.1:1", BUCKETS, tmp_path)
+
+
+def test_web_ui_check_runs_the_browser_headless_and_checks_the_dump(monkeypatch, tmp_path):
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        return e2e.subprocess.CompletedProcess(cmd, 0, stdout=RENDERED_BUCKETS, stderr="")
+
+    monkeypatch.setattr(e2e.subprocess, "run", fake_run)
+    result = e2e.web_ui_check("http://127.0.0.1:5600", BUCKETS, tmp_path, browser="chrome")
+    assert result["failures"] == []
+    assert "--dump-dom" in seen["cmd"] and "--headless=new" in seen["cmd"]
+    assert seen["cmd"][-1] == "http://127.0.0.1:5600/#/buckets"
+
+
+@pytest.mark.parametrize("stdout,code", [("", 0), (RENDERED_BUCKETS, 1)])
+def test_web_ui_check_fails_when_the_browser_fails(monkeypatch, tmp_path, stdout, code):
+    monkeypatch.setattr(
+        e2e.subprocess,
+        "run",
+        lambda cmd, **kw: e2e.subprocess.CompletedProcess(cmd, code, stdout=stdout, stderr="boom"),
+    )
+    result = e2e.web_ui_check("http://127.0.0.1:5600", BUCKETS, tmp_path, browser="chrome")
+    assert result["failures"] and "browser exited" in result["failures"][0]
+
+
+def test_web_ui_check_reports_a_render_timeout(monkeypatch, tmp_path):
+    def hang(cmd, **kw):
+        raise e2e.subprocess.TimeoutExpired(cmd, 1)
+
+    monkeypatch.setattr(e2e.subprocess, "run", hang)
+    result = e2e.web_ui_check("http://127.0.0.1:5600", BUCKETS, tmp_path, browser="chrome", timeout=1)
+    assert "did not finish rendering" in result["failures"][0]
