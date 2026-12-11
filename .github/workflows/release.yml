@@ -1805,12 +1805,19 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb libxcb-cursor0 libxkbcommon-x11-0 libegl1
+          sudo apt-get install -y xvfb libxcb-cursor0 libxkbcommon-x11-0 libegl1 openbox xdotool x11-utils
           # The Tauri AppImage leaves the display-server libs to the host, as
           # every desktop install has them; the runner image does not.
           if [[ "${{ matrix.app }}" == tauri ]]; then
             sudo apt-get install -y libwayland-server0 libwayland-client0 libwayland-cursor0 libwayland-egl1 libgbm1
           fi
+          # A display with a window manager, as on a desktop: aw-watcher-window
+          # reads _NET_ACTIVE_WINDOW, which only an EWMH window manager sets.
+          # Background processes outlive the step, so later steps reuse it.
+          Xvfb :99 -screen 0 1280x800x24 +extension MIT-SCREEN-SAVER > /tmp/xvfb.log 2>&1 &
+          sleep 2
+          DISPLAY=:99 openbox > /tmp/openbox.log 2>&1 &
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
 
       - name: Boot each bundle
         env:
@@ -1851,14 +1858,35 @@ jobs:
             find dist -type f | sort
             exit 1
           fi
-          display=""
-          if [[ "$RUNNER_OS" == Linux ]]; then display="xvfb-run -a"; fi
+          # Tier 1 (tags and nightly): also drive window focus changes and an
+          # input/idle/input schedule, and check the watcher buckets. Linux
+          # covers Qt and Tauri (aw-awatcher). It also opens the bundled web UI
+          # in the runner's headless Chrome and requires the Buckets page to
+          # list those buckets. macOS and Windows Qt and Windows Tauri have
+          # window and AFK activity and the same browser check (each verified on
+          # a hosted runner against the published v0.14.3 bundle). macOS Tauri
+          # runs the same Python watchers as macOS Qt, so it gets AFK and the
+          # browser check; window driving there would only repeat the macOS Qt
+          # leg's check of the same watcher (ActivityWatch/aw-watcher-window#183).
+          tier1=()
+          if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_REF" == refs/tags/* ]]; then
+            if [[ "$RUNNER_OS" == macOS && "$APP" == tauri ]]; then
+              tier1=(--drive-afk 20 --check-web-ui)
+            else
+              tier1=(--drive-windows 10 --drive-afk 20 --check-web-ui)
+            fi
+          fi
+          # On a tag every bundled server must report the tagged version, so a
+          # stale server in the bundle fails here. Research tags share it.
+          version=()
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            version=(--expect-version "${GITHUB_REF_NAME%-research}")
+          fi
           status=0
           while IFS= read -r a; do
             name="$(basename "$a")"
             echo "::group::$name"
-            # shellcheck disable=SC2086 # $display is a word list by design
-            $display python3 scripts/e2e/bundle_e2e.py "$a" --app "$APP" \
+            python3 scripts/e2e/bundle_e2e.py "$a" --app "$APP" ${tier1[@]+"${tier1[@]}"} ${version[@]+"${version[@]}"} \
               --workdir "e2e/$name" --report "e2e/$name.json" < /dev/null || status=1
             echo "::endgroup::"
           done < e2e-artifacts.txt

@@ -12,6 +12,8 @@ aw-tauri, never the server directly), and asserts for a while that:
 - no crash/restart lines appear in the logs;
 - a SIGTERM to the entry point leaves no child process behind (POSIX; for an
   AppImage, the signal goes to the app the AppImage runtime started);
+- research builds neither import nor change an existing standard install
+  (Linux and macOS);
 - research builds run the research profile, sanitise exports, refuse the
   per-bucket CSV export, keep their files under activitywatch-research and
   ship the research-study category preset.
@@ -29,6 +31,7 @@ Stdlib only, so it runs on any runner without installing the app's deps.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import plistlib
@@ -36,6 +39,7 @@ import re
 import shutil
 import signal
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -43,10 +47,13 @@ import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
+from datetime import datetime
+from html.parser import HTMLParser
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 STANDARD_PORT = 5600
 RESEARCH_PORT = 5667
@@ -319,6 +326,65 @@ def dirs_named(root: Path, name: str) -> List[Path]:
     return sorted(p for p in root.rglob(name) if p.is_dir())
 
 
+# A research participant may already run ActivityWatch. The research build must
+# not import that history (it would end up in the study export) or touch it.
+SENTINEL_BUCKET = "aw-e2e-standard-sentinel"
+
+
+def seed_standard_install(home: Path, platform: str = sys.platform) -> None:
+    """Put a Python aw-server database with one event where a standard install has it.
+
+    This is the file aw-server-rust's legacy import reads.
+    """
+    if platform == "darwin":
+        data = home / "Library" / "Application Support"
+    else:
+        data = home / ".local" / "share"
+    server = data / "activitywatch" / "aw-server"
+    server.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(str(server / "peewee-sqlite.v2.db"))
+    try:
+        with db:
+            db.execute(
+                "CREATE TABLE bucketmodel (key INTEGER PRIMARY KEY, id TEXT, created TEXT,"
+                " name TEXT, type TEXT, client TEXT, hostname TEXT)"
+            )
+            db.execute(
+                "CREATE TABLE eventmodel (id INTEGER PRIMARY KEY, bucket_id INTEGER,"
+                " timestamp TEXT, duration REAL, datastr TEXT)"
+            )
+            db.execute(
+                "INSERT INTO bucketmodel VALUES (1, ?, '2026-01-01T00:00:00+00:00', NULL,"
+                " 'currentwindow', 'aw-e2e', 'aw-e2e-host')",
+                (SENTINEL_BUCKET,),
+            )
+            db.execute(
+                "INSERT INTO eventmodel VALUES (1, 1, '2026-01-01T00:00:00+00:00', 5.0, ?)",
+                (json.dumps({"app": "aw-e2e", "title": "private history"}),),
+            )
+    finally:
+        db.close()
+
+
+def snapshot_standard_dirs(home: Path) -> Dict[str, str]:
+    """Every dir and file under the standard install's dirs, with file hashes."""
+    snapshot: Dict[str, str] = {}
+    for top in dirs_named(home, "activitywatch"):
+        for path in [top, *top.rglob("*")]:
+            digest = "dir" if path.is_dir() else hashlib.sha256(path.read_bytes()).hexdigest()
+            snapshot[path.relative_to(home).as_posix()] = digest
+    return snapshot
+
+
+def snapshot_changes(before: Dict[str, str], after: Dict[str, str]) -> List[str]:
+    changes = []
+    for path in sorted(set(before) | set(after)):
+        if before.get(path) != after.get(path):
+            verb = "created" if path not in before else "removed" if path not in after else "modified"
+            changes.append(f"{verb} {path}")
+    return changes
+
+
 def _file_contains(path: Path, needle: bytes, chunk: int = 1 << 20) -> bool:
     tail = b""
     with open(path, "rb") as f:
@@ -354,24 +420,119 @@ def serves_export(status: int, content_type: str) -> bool:
     return 200 <= status < 300 and not content_type.lower().startswith("text/html")
 
 
-def files_under(dirs: Sequence[Path], limit: int = 20) -> List[str]:
-    """Up to `limit` files under `dirs`, so a report names what was written where."""
-    found: List[str] = []
-    for d in dirs:
-        for f in sorted(d.rglob("*")):
-            if f.is_file():
-                found.append(str(f))
-                if len(found) >= limit:
-                    return found
-    return found
-
-
 def output_tail(path: Path, lines: int = 40) -> List[str]:
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return []
     return text.splitlines()[-lines:]
+
+
+BROWSER_NAMES = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome", "msedge")
+BROWSER_PATHS = (
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+)
+
+
+def find_browser() -> Optional[str]:
+    """A Chromium-family browser: $AW_E2E_BROWSER, then PATH, then the usual install paths."""
+    override = os.environ.get("AW_E2E_BROWSER")
+    if override:
+        return override if Path(override).exists() or shutil.which(override) else None
+    for name in BROWSER_NAMES:
+        found = shutil.which(name)
+        if found:
+            return found
+    return next((p for p in BROWSER_PATHS if Path(p).exists()), None)
+
+
+class _VisibleText(HTMLParser):
+    """Text a user would see: no script, style or <noscript> fallback."""
+
+    HIDDEN = {"script", "style", "noscript", "title"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: List[str] = []
+        self._hidden = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.HIDDEN:
+            self._hidden += 1
+
+    def handle_endtag(self, tag):
+        if tag in self.HIDDEN and self._hidden:
+            self._hidden -= 1
+
+    def handle_data(self, data):
+        if not self._hidden and data.strip():
+            self.parts.append(data.strip())
+
+
+def visible_text(dom: str) -> str:
+    parser = _VisibleText()
+    parser.feed(dom)
+    return " ".join(parser.parts)
+
+
+def check_web_ui_dom(dom: str, bucket_ids: Sequence[str]) -> List[str]:
+    """The rendered Buckets page must show the app shell and every bucket the watchers made.
+
+    Visible text only: the server's static HTML already contains the <noscript>
+    fallback and the bundle's script URLs, so a page whose JavaScript never ran
+    would otherwise look fine.
+    """
+    text = visible_text(dom)
+    failures = []
+    if "Buckets" not in text:
+        failures.append("web UI did not render the Buckets page (the bundled JavaScript did not run)")
+    elif "Timeline" not in text:
+        failures.append("web UI rendered without its navigation menu")
+    missing = [b for b in bucket_ids if b not in text]
+    if missing:
+        failures.append(f"web UI Buckets page does not list: {', '.join(missing)}")
+    return failures
+
+
+def web_ui_check(
+    server_url: str,
+    bucket_ids: Sequence[str],
+    workdir: Path,
+    browser: Optional[str] = None,
+    budget_ms: int = 15000,
+    timeout: float = 90,
+) -> Dict[str, object]:
+    """Open the bundled web UI in a real headless browser and read the page it renders."""
+    browser = browser or find_browser()
+    if not browser:
+        raise SetupError("--check-web-ui needs a Chromium-family browser on PATH (or $AW_E2E_BROWSER)")
+    profile = workdir / "browser-profile"
+    profile.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        browser,
+        "--headless=new",
+        "--no-sandbox",
+        "--disable-gpu",
+        f"--user-data-dir={profile}",
+        f"--virtual-time-budget={budget_ms}",
+        "--dump-dom",
+        f"{server_url}/#/buckets",
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {"browser": browser, "failures": [f"browser did not finish rendering the web UI in {timeout:.0f}s"]}
+    except OSError as exc:
+        raise SetupError(f"could not run the browser {browser}: {exc}") from exc
+    if result.returncode != 0 or not result.stdout.strip():
+        return {
+            "browser": browser,
+            "failures": [f"browser exited {result.returncode} without a page: {result.stderr.strip()[-300:]}"],
+        }
+    return {"browser": browser, "failures": check_web_ui_dom(result.stdout, bucket_ids)}
 
 
 # Tauri compiles aw-server-rust from the git revision in aw-tauri's Cargo.lock,
@@ -416,17 +577,18 @@ def research_checks(
                 f"per-bucket CSV export of {bucket} returned {status} ({content_type or 'no content type'}), expected refusal"
             )
 
-    # Data, config and logs live under activitywatch-research, never under the
-    # standard install's directories. Windows ignores the redirected env vars.
+    # Data, config and logs live under activitywatch-research. The standard
+    # install's dirs are compared after shutdown, in run(). Windows ignores the
+    # redirected env vars.
     if os.name != "nt":
-        standard_dirs = dirs_named(home, "activitywatch")
-        standard = [str(p) for p in standard_dirs]
-        details["standard_dirs_written"] = standard
-        details["standard_dir_files"] = files_under(standard_dirs)
-        if standard:
-            privacy.append(f"research run wrote under the standard dirs: {', '.join(standard)}")
-        if not dirs_named(home, "activitywatch-research"):
-            failures.append("no activitywatch-research data/config/log dir was created")
+        if SENTINEL_BUCKET in get_json(f"{base}/buckets/"):
+            failures.append("research server imported the standard install's history")
+        databases = [
+            directory / "aw-server-rust" / "sqlite.db"
+            for directory in dirs_named(home, "activitywatch-research")
+        ]
+        if not any(path.is_file() and path.stat().st_size > 0 for path in databases):
+            failures.append("no aw-server-rust database was created under activitywatch-research")
 
     # An AppImage's files are inside compressed squashfs, so only check unpacked bundles.
     if any(root.glob("*.AppImage")):
@@ -439,6 +601,460 @@ def research_checks(
     details["failures"] = failures
     details["known_gaps"] = known_gaps
     return details
+
+
+# --- Tier 1: simulated activity -------------------------------------------
+#
+# The Linux driver opens one xmessage window per title (no pty needed, unlike
+# xterm, so it also works in sandboxes) and focuses them in turn with
+# xdotool, logging when each focus took effect. aw-watcher-window reads
+# _NET_ACTIVE_WINDOW, so the X display needs an EWMH window manager (openbox
+# in CI). The assertions compare the window bucket's events against the
+# driver's own log, never against sleeps.
+
+ACTIVITY_TITLES = ("aw-e2e-alpha", "aw-e2e-beta", "aw-e2e-gamma")
+RAW_TITLE_LEAK = "research build recorded raw window titles"
+
+
+def _iso_to_epoch(ts: str) -> float:
+    ts = ts.replace("Z", "+00:00")
+    # The server emits up to nanosecond precision; fromisoformat takes micro.
+    ts = re.sub(r"(\.\d{6})\d+", r"\1", ts)
+    return datetime.fromisoformat(ts).timestamp()
+
+
+def drive_windows_x11(titles: Sequence[str], dwell: float, rounds: int = 2) -> List[Dict[str, object]]:
+    """Focus each titled window for `dwell` seconds, `rounds` times over.
+
+    Returns the driver log: one {"title", "at"} entry per focus, `at` in epoch
+    seconds, taken after xdotool confirmed the activation (--sync).
+    """
+    if os.name == "nt" or sys.platform == "darwin" or not os.environ.get("DISPLAY"):
+        raise SetupError("the window driver needs an X11 DISPLAY")
+    for tool in ("xdotool", "xmessage", "xprop"):
+        if not shutil.which(tool):
+            raise SetupError(f"the window driver needs {tool} on PATH")
+    procs = [
+        subprocess.Popen(
+            ["xmessage", "-title", t, "-timeout", str(int(dwell * len(titles) * rounds + 60)), t],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        for t in titles
+    ]
+    log: List[Dict[str, object]] = []
+    try:
+        wids: Dict[str, str] = {}
+        deadline = time.monotonic() + 20
+        while len(wids) < len(titles) and time.monotonic() < deadline:
+            for t in titles:
+                if t in wids:
+                    continue
+                out = subprocess.run(
+                    ["xdotool", "search", "--name", f"^{re.escape(t)}$"], capture_output=True, text=True
+                ).stdout.split()
+                if out:
+                    wids[t] = out[0]
+            time.sleep(0.5)
+        if len(wids) < len(titles):
+            raise SetupError(f"windows never mapped: {sorted(set(titles) - set(wids))}")
+        # xmessage sets only the legacy WM_NAME. Desktop toolkits also set the
+        # EWMH _NET_WM_NAME, which is the only title aw-awatcher (Tauri) reads.
+        for t, wid in wids.items():
+            subprocess.run(
+                ["xprop", "-id", wid, "-f", "_NET_WM_NAME", "8u", "-set", "_NET_WM_NAME", t],
+                check=True,
+                timeout=10,
+            )
+        for _ in range(rounds):
+            for t in titles:
+                try:
+                    subprocess.run(["xdotool", "windowactivate", "--sync", wids[t]], check=True, timeout=10)
+                except subprocess.TimeoutExpired as e:
+                    raise SetupError(f"window manager did not activate {t!r} within 10s") from e
+                log.append({"title": t, "at": time.time()})
+                time.sleep(dwell)
+        log.append({"title": None, "at": time.time()})  # end marker
+    finally:
+        for proc in procs:
+            proc.terminate()
+        for proc in procs:
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    return log
+
+
+def drive_windows_macos(titles: Sequence[str], dwell: float, rounds: int = 2) -> List[Dict[str, object]]:
+    """Use AppKit-owned windows: Apple Events would prompt for runner consent."""
+    script = Path(__file__).with_name("macos_windows.swift")
+    try:
+        # AppKit activation needs an application bundle, not swift's interpreter.
+        with tempfile.TemporaryDirectory(prefix="aw-e2e-driver-") as temp:
+            contents = Path(temp) / "WindowDriver.app" / "Contents"
+            executable = contents / "MacOS" / "WindowDriver"
+            executable.parent.mkdir(parents=True)
+            with (contents / "Info.plist").open("wb") as stream:
+                plistlib.dump({"CFBundleExecutable": "WindowDriver", "CFBundleIdentifier": "net.activitywatch.e2e.windows",
+                               "CFBundleName": "WindowDriver", "CFBundlePackageType": "APPL"}, stream)
+            subprocess.run(["swiftc", str(script), "-o", str(executable)],
+                           capture_output=True, text=True, check=True, timeout=60)
+            stdout, stderr = Path(temp) / "driver.json", Path(temp) / "driver.err"
+            subprocess.run(
+                ["open", "-W", "-n", "--stdout", str(stdout), "--stderr", str(stderr),
+                 str(contents.parent), "--args", str(dwell), str(rounds), *titles],
+                capture_output=True, text=True, check=True,
+                timeout=30 + (dwell + 10) * len(titles) * rounds,
+            )
+            result = subprocess.CompletedProcess([], 0, stdout=stdout.read_text() if stdout.exists() else "")
+            if stderr.exists() and stderr.read_text().strip() and not result.stdout.strip():
+                raise SetupError(f"macOS AppKit window driver failed: {stderr.read_text()}")
+    except (OSError, subprocess.SubprocessError) as exc:
+        detail = getattr(exc, "stderr", None) or str(exc)
+        raise SetupError(f"macOS AppKit window driver failed: {detail}") from exc
+    return _parse_driver_log(result.stdout, titles, rounds, "macOS")
+
+
+def _parse_driver_log(stdout: str, titles: Sequence[str], rounds: int, label: str) -> List[Dict[str, object]]:
+    """Validate a native driver's JSON focus log: full sequence, increasing times."""
+    try:
+        log = json.loads(stdout)
+        expected = list(titles) * rounds + [None]
+        if [row["title"] for row in log] != expected:
+            raise ValueError("incomplete focus sequence")
+        times = [float(row["at"]) for row in log]
+        if any(end <= start for start, end in zip(times, times[1:])):
+            raise ValueError("focus timestamps are not increasing")
+    except (ValueError, KeyError, TypeError) as exc:
+        raise SetupError(f"{label} window driver returned an invalid log: {exc}") from exc
+    return log
+
+
+def drive_windows_windows(titles: Sequence[str], dwell: float, rounds: int = 2) -> List[Dict[str, object]]:
+    """WinForms windows focused from PowerShell; each focus is confirmed via GetForegroundWindow."""
+    script = Path(__file__).with_name("windows_windows.ps1")
+    shell = shutil.which("powershell") or shutil.which("pwsh")
+    if not shell:
+        raise SetupError("the Windows window driver needs powershell on PATH")
+    try:
+        result = subprocess.run(
+            [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), str(dwell), str(rounds), *titles],
+            capture_output=True, text=True, timeout=60 + (dwell + 10) * len(titles) * rounds,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        partial = getattr(exc, "stderr", None) or b""
+        if isinstance(partial, bytes):
+            partial = partial.decode(errors="replace")
+        raise SetupError(f"Windows window driver failed: {exc} {partial.strip()[-500:]}") from exc
+    if result.returncode != 0:
+        raise SetupError(f"Windows window driver exited {result.returncode}: {result.stderr.strip()[:500]}")
+    return _parse_driver_log(result.stdout, titles, rounds, "Windows")
+
+
+def check_window_events(
+    events: Sequence[Dict[str, object]],
+    driver_log: Sequence[Dict[str, object]],
+    slack: float = 2.0,
+    titles_recorded: bool = True,
+) -> List[str]:
+    """Compare window-bucket events with the driver log.
+
+    Every focus interval's interior [at + slack, next at - slack] must be
+    covered by the union of events carrying that title. Events must have
+    non-negative durations, and no two events may overlap beyond `slack`.
+    `slack` covers the watcher's 1s poll plus rounding at focus boundaries;
+    it does not excuse gaps inside a stable focus interval.
+
+    Research builds discard raw titles (they record "excluded" or a study
+    category), so with `titles_recorded=False` any event covers an interval and
+    no event may carry one of the driven titles: that would be a privacy leak.
+    """
+    failures: List[str] = []
+    spans = []
+    for e in events:
+        try:
+            start = _iso_to_epoch(str(e["timestamp"]))
+            duration = float(e.get("duration", 0))  # type: ignore[arg-type]
+        except (KeyError, TypeError, ValueError):
+            failures.append(f"unparseable window event: {e!r}")
+            continue
+        if duration < 0:
+            failures.append(f"negative duration {duration} at {e['timestamp']}")
+        data = e.get("data") or {}
+        title = data.get("title") if isinstance(data, dict) else None
+        spans.append((start, start + max(duration, 0.0), title))
+    spans.sort(key=lambda s: s[0])
+    for (s1, e1, t1), (s2, _e2, t2) in zip(spans, spans[1:]):
+        if e1 - s2 > slack:
+            failures.append(f"events overlap by {e1 - s2:.1f}s: {t1!r} and {t2!r}")
+    for step, nxt in zip(driver_log, driver_log[1:]):
+        title, lo, hi = step["title"], float(step["at"]), float(nxt["at"])  # type: ignore[arg-type]
+        if title is None:
+            continue
+        covered_until = lo + slack
+        required_until = hi - slack
+        if required_until <= covered_until:
+            failures.append(f"{title!r} focus is too short to check with {slack:.1f}s boundary slack")
+            continue
+        for start, end, recorded_title in spans:
+            if (titles_recorded and recorded_title != title) or end <= covered_until:
+                continue
+            if start > covered_until + 1e-6:
+                break
+            covered_until = end
+            if covered_until >= required_until:
+                break
+        if covered_until < required_until:
+            what = repr(title) if titles_recorded else "any"
+            failures.append(f"incomplete {what} window coverage during the {title!r} focus at {lo:.0f}-{hi:.0f}")
+    if not titles_recorded:
+        driven = {step["title"] for step in driver_log if step["title"] is not None}
+        leaked = sorted({str(t) for _s, _e, t in spans if t in driven})
+        if leaked:
+            failures.append(f"{RAW_TITLE_LEAK}: {', '.join(leaked)}")
+    return failures
+
+
+def window_activity(
+    base: str, buckets: Dict[str, List[str]], dwell: float, edition: str = "standard", app: str = "qt"
+) -> Dict[str, object]:
+    """Tier 1: drive window focus changes and check the window bucket saw them."""
+    window_ids = buckets.get("aw-watcher-window_") or []
+    if not window_ids:
+        return {"failures": ["no window bucket to check simulated activity against"]}
+    driver = {"darwin": drive_windows_macos, "win32": drive_windows_windows}.get(sys.platform, drive_windows_x11)
+    driver_log = driver(ACTIVITY_TITLES, dwell)
+
+    def check(events, log):
+        return check_window_events(events, log, titles_recorded=edition != "research")
+
+    events, failures = poll_checked_events(base, window_ids[0], driver_log, check)
+    titles = sorted({str((e.get("data") or {}).get("title")) for e in events})
+    # Raw titles are one more privacy property Tauri research does not have yet
+    # (see TAURI_RESEARCH_GAP). Missing or overlapping events still fail.
+    known_gaps = [f for f in failures if app == "tauri" and f.startswith(RAW_TITLE_LEAK)]
+    return {
+        "driver_log": driver_log,
+        "event_count": len(events),
+        "titles_seen": titles,
+        # The events themselves, so a failed coverage check shows which span was
+        # missing (the macOS legs flake on one interval in a few runs).
+        "events": [
+            {"timestamp": e.get("timestamp"), "duration": e.get("duration"),
+             "title": (e.get("data") or {}).get("title"), "app": (e.get("data") or {}).get("app")}
+            for e in events
+        ],
+        "failures": [f for f in failures if f not in known_gaps],
+        "known_gaps": known_gaps,
+    }
+
+
+def poll_checked_events(base: str, bucket_id: str, driver_log, check, wait: float = 30):
+    """Read the bucket's events since the driver started until `check` passes.
+
+    aw-client pre-merges queued heartbeats and commits a state only once it has
+    lasted commit_interval (or changed), so the last phase lands seconds late.
+    Returns (events, failures) from the last read.
+    """
+    since = datetime.fromtimestamp(float(driver_log[0]["at"]) - 5).astimezone().isoformat()
+    query = urllib.parse.urlencode({"start": since, "limit": 1000})
+    url = f"{base}/buckets/{urllib.parse.quote(bucket_id)}/events?{query}"
+    deadline = time.monotonic() + wait
+    while True:
+        events = get_json(url, timeout=10)
+        failures = check(events, driver_log)
+        if not failures or time.monotonic() >= deadline:
+            return events, failures
+        time.sleep(2)
+
+
+# aw-tauri starts the Python watchers under the "default" profile, so their
+# config root is activitywatch-default (measured on hosted macOS/Windows runners).
+AFK_CONFIG_ROOTS = ("activitywatch", "activitywatch-research", "activitywatch-default")
+
+
+def write_afk_config(
+    home: Path, timeout: float, poll_time: float = 1, local_appdata: Optional[Path] = None
+) -> List[Path]:
+    """Shorten the AFK timeout (default 180s) in the isolated home.
+
+    Written before launch for aw-watcher-afk (Qt bundles, both editions' config
+    roots) and for aw-awatcher (Linux Tauri bundles, which read only their own
+    awatcher config). The user-visible defaults are not what this exercises, the
+    detection logic is.
+    """
+    text = f"[aw-watcher-afk]\ntimeout = {timeout:g}\npoll_time = {poll_time:g}\n"
+    written = []
+    for root in AFK_CONFIG_ROOTS:
+        path = home / ".config" / root / "aw-watcher-afk" / "aw-watcher-afk.toml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        written.append(path)
+    # Windows: the Python watchers resolve their config dir from the redirected
+    # %LOCALAPPDATA% (home/AppData/Local; measured on a hosted runner, where the
+    # default file under the real dir was ignored). Other modules use the real
+    # known folder, so write both. Hosted runners are fresh VMs.
+    local_dirs = [local_appdata] if local_appdata is not None else []
+    if local_appdata is None and os.name == "nt":
+        local_dirs = [home / "AppData" / "Local"]
+        if os.environ.get("LOCALAPPDATA"):
+            local_dirs.append(Path(os.environ["LOCALAPPDATA"]))
+    for base in local_dirs:
+        for root in AFK_CONFIG_ROOTS:
+            path = base / root / root / "aw-watcher-afk" / "aw-watcher-afk.toml"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+            written.append(path)
+    if sys.platform == "darwin":
+        for root in AFK_CONFIG_ROOTS:
+            path = home / "Library" / "Application Support" / root / "aw-watcher-afk" / "aw-watcher-afk.toml"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+            written.append(path)
+    awatcher = home / ".config" / "awatcher" / "config.toml"
+    awatcher.parent.mkdir(parents=True, exist_ok=True)
+    awatcher.write_text(
+        f"[awatcher]\nidle-timeout-seconds = {timeout:g}\npoll-time-idle-seconds = {poll_time:g}\n",
+        encoding="utf-8",
+    )
+    written.append(awatcher)
+    return written
+
+
+def _afk_schedule(burst: Callable[[float], None], timeout: float, active: float, margin: float) -> List[Dict[str, object]]:
+    """Input for `active`s, idle past `timeout`, input again; return the phase log.
+
+    The log has {"title": "not-afk"|"afk"|None, "at"} per phase, in the same
+    shape check_events() reads.
+    """
+    log: List[Dict[str, object]] = []
+    log.append({"title": "not-afk", "at": time.time()})
+    burst(active)
+    log.append({"title": "afk", "at": time.time()})
+    time.sleep(timeout + margin)
+    log.append({"title": "not-afk", "at": time.time()})
+    burst(active)
+    log.append({"title": None, "at": time.time()})
+    return log
+
+
+def _burst_x11(active: float) -> None:
+    end = time.monotonic() + active
+    x = 100
+    while time.monotonic() < end:
+        x = 300 if x == 100 else 100
+        subprocess.run(["xdotool", "mousemove", str(x), str(x)], check=True, timeout=10)
+        time.sleep(0.5)
+
+
+def _burst_windows(active: float) -> None:
+    """Relative pointer moves through mouse_event, which count as user input.
+
+    SetCursorPos does not update GetLastInputInfo; injected input does.
+    """
+    import ctypes
+
+    mouse_event = ctypes.windll.user32.mouse_event  # type: ignore[attr-defined]
+    move = 0x0001  # MOUSEEVENTF_MOVE
+    end = time.monotonic() + active
+    dx = 40
+    while time.monotonic() < end:
+        dx = -dx
+        mouse_event(move, dx, dx, 0, 0)
+        time.sleep(0.5)
+
+
+def drive_afk_macos(timeout: float, active: float = 10, margin: float = 15) -> List[Dict[str, object]]:
+    """The same schedule with real mouse-moved events posted to the HID tap."""
+    if sys.platform != "darwin":
+        raise SetupError("the macOS AFK driver only runs on macOS")
+    script = Path(__file__).with_name("macos_pointer.swift")
+    with tempfile.TemporaryDirectory(prefix="aw-e2e-pointer-") as temp:
+        binary = Path(temp) / "macos_pointer"
+        try:
+            subprocess.run(["swiftc", str(script), "-o", str(binary)], capture_output=True, text=True, check=True, timeout=120)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise SetupError(f"macOS pointer driver failed to build: {getattr(exc, 'stderr', None) or exc}") from exc
+
+        def burst(seconds: float) -> None:
+            subprocess.run([str(binary), str(seconds)], check=True, timeout=seconds + 30)
+
+        return _afk_schedule(burst, timeout, active, margin)
+
+
+def drive_afk_x11(timeout: float, active: float = 10, margin: float = 15) -> List[Dict[str, object]]:
+    """Move the pointer for `active`s, idle past `timeout`, then move again."""
+    if not os.environ.get("DISPLAY") or not shutil.which("xdotool"):
+        raise SetupError("the AFK driver needs xdotool and an X11 DISPLAY")
+    return _afk_schedule(_burst_x11, timeout, active, margin)
+
+
+def drive_afk_windows(timeout: float, active: float = 10, margin: float = 15) -> List[Dict[str, object]]:
+    """The same schedule with injected pointer moves on the interactive Windows session."""
+    if os.name != "nt":
+        raise SetupError("the Windows AFK driver only runs on Windows")
+    return _afk_schedule(_burst_windows, timeout, active, margin)
+
+
+def check_afk_events(
+    events: Sequence[Dict[str, object]], driver_log: Sequence[Dict[str, object]], timeout: float, slack: float = 5.0
+) -> List[str]:
+    """Each driver phase must be covered by an afk-bucket event of that status.
+
+    The watcher only declares afk once `timeout` has passed, and then backdates
+    the afk event to the last input, so an idle phase is checked on its tail.
+    """
+    failures: List[str] = []
+    spans = []
+    for e in events:
+        try:
+            start = _iso_to_epoch(str(e["timestamp"]))
+            duration = float(e.get("duration", 0))  # type: ignore[arg-type]
+        except (KeyError, TypeError, ValueError):
+            failures.append(f"unparseable afk event: {e!r}")
+            continue
+        data = e.get("data") or {}
+        status = data.get("status") if isinstance(data, dict) else None
+        spans.append((start, start + max(duration, 0.0), status))
+    for step, nxt in zip(driver_log, driver_log[1:]):
+        status, lo, hi = step["title"], float(step["at"]), float(nxt["at"])  # type: ignore[arg-type]
+        if status is None:
+            continue
+        if status == "afk":
+            lo = lo + timeout + slack
+        if hi - lo < 1:
+            failures.append(f"{status!r} phase too short to check ({hi - lo:.1f}s)")
+            continue
+        mid_lo, mid_hi = lo + 1, hi - 1
+        # Touching the interior is not enough: a watcher that records an instant of
+        # the right status and stops would pass. Require a second of overlap. Not the
+        # whole interior, because the afk watcher polls every 5s, so an event can start
+        # that long after the input that caused it.
+        overlap = sum(max(0.0, min(e, mid_hi) - max(s, mid_lo)) for s, e, t in spans if t == status)
+        if overlap < min(1.0, mid_hi - mid_lo):
+            failures.append(f"no {status!r} afk event covering {lo:.0f}-{hi:.0f}")
+    return failures
+
+
+def afk_activity(base: str, buckets: Dict[str, List[str]], timeout: float) -> Dict[str, object]:
+    """Tier 1: drive input then idle, and check the afk bucket followed it."""
+    afk_ids = buckets.get("aw-watcher-afk_") or []
+    if not afk_ids:
+        return {"failures": ["no afk bucket to check simulated input against"]}
+    driver = {"win32": drive_afk_windows, "darwin": drive_afk_macos}.get(sys.platform, drive_afk_x11)
+    driver_log = driver(timeout)
+    events, failures = poll_checked_events(
+        base, afk_ids[0], driver_log, lambda ev, log: check_afk_events(ev, log, timeout)
+    )
+    return {
+        "driver_log": driver_log,
+        "events": [
+            {"timestamp": e.get("timestamp"), "duration": e.get("duration"), "status": (e.get("data") or {}).get("status")}
+            for e in events
+        ],
+        "failures": failures,
+    }
 
 
 def launch(entry: Path, app: str, env: Dict[str, str], log_path: Path, gui: bool) -> subprocess.Popen:
@@ -538,6 +1154,15 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
     entry = find_entrypoint(root, app)
     home = workdir / "home"
     env = isolated_env(home)
+    # Windows' known folders ignore the redirected env, so there is no isolated
+    # standard install to seed there. Snapshot after write_afk_config, which
+    # also writes under the standard dirs.
+    standard_before: Optional[Dict[str, str]] = None
+    if args.drive_afk:
+        write_afk_config(home, args.drive_afk)
+    if edition == "research" and os.name != "nt":
+        seed_standard_install(home)
+        standard_before = snapshot_standard_dirs(home)
     entry_log = workdir / "entrypoint-output.log"
     report["entrypoint"] = str(entry)
 
@@ -583,6 +1208,18 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
                     report.setdefault("down_errors", []).append(str(e))  # type: ignore[union-attr]
             report["down_polls"] = down_polls
             report["buckets"] = buckets
+            if args.drive_windows and not down_polls and proc.poll() is None:
+                report["activity"] = window_activity(base, buckets, args.drive_windows, edition, app)
+                failures.extend(report["activity"]["failures"])  # type: ignore[index]
+                for gap in report["activity"].get("known_gaps", []):  # type: ignore[union-attr]
+                    report.setdefault("warnings", []).append(f"{TAURI_RESEARCH_GAP}: {gap}")  # type: ignore[union-attr]
+            if args.check_web_ui and not down_polls and proc.poll() is None:
+                ids = [b for found in buckets.values() for b in found]
+                report["web_ui"] = web_ui_check(f"http://127.0.0.1:{port}", ids, workdir)
+                failures.extend(report["web_ui"]["failures"])  # type: ignore[index]
+            if args.drive_afk and not down_polls and proc.poll() is None:
+                report["afk_activity"] = afk_activity(base, buckets, args.drive_afk)
+                failures.extend(report["afk_activity"]["failures"])  # type: ignore[index]
             if edition == "research" and not down_polls and proc.poll() is None:
                 try:
                     research = research_checks(base, root, home, buckets, app)
@@ -601,6 +1238,17 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
                 failures.append(f"no bucket with prefix {', '.join(missing)} after {args.duration:.0f}s")
     finally:
         report["shutdown"] = shutdown(proc, args.shutdown_timeout, appimage=entry.name.endswith(".AppImage"))
+
+    # Compared after shutdown so that writes on exit count too.
+    if standard_before is not None:
+        changes = snapshot_changes(standard_before, snapshot_standard_dirs(home))
+        report["standard_install_changes"] = changes
+        if changes:
+            message = f"research run changed the standard install: {', '.join(changes[:10])}"
+            if app == "tauri":
+                report.setdefault("warnings", []).append(f"{TAURI_RESEARCH_GAP}: {message}")  # type: ignore[union-attr]
+            else:
+                failures.append(message)
 
     shut = report["shutdown"]
     if isinstance(shut, dict):
@@ -659,6 +1307,26 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--no-gui",
         action="store_true",
         help="run aw-qt --no-gui (it then ignores SIGTERM cleanup; the default tray mode is what users run)",
+    )
+    p.add_argument(
+        "--drive-windows",
+        type=float,
+        metavar="DWELL",
+        help="Tier 1: focus three titled windows twice for DWELL seconds and require matching events. "
+        "Linux needs xdotool, xmessage and an EWMH window manager; macOS uses the Swift/AppKit driver; Windows uses the PowerShell/WinForms driver.",
+    )
+    p.add_argument(
+        "--drive-afk",
+        type=float,
+        metavar="TIMEOUT",
+        help="Tier 1 (Linux/X11, Windows and macOS): set aw-watcher-afk's timeout to TIMEOUT seconds, then move the pointer, "
+        "idle past the timeout and move again, and require not-afk/afk/not-afk events (Linux needs xdotool)",
+    )
+    p.add_argument(
+        "--check-web-ui",
+        action="store_true",
+        help="open the bundled web UI in a headless Chromium-family browser and require the Buckets page "
+        "to list the watcher buckets (needs chrome/chromium/edge on PATH, or $AW_E2E_BROWSER)",
     )
     p.add_argument("--log-dir", action="append", default=[], help="extra dir to scan for crash lines")
     p.add_argument("--workdir", help="where to unpack and keep logs (default: a temp dir)")
