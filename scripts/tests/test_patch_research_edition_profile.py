@@ -347,6 +347,19 @@ def test_windows_installer_is_a_separate_product(tmp_path: Path, target: str):
     assert "UninstallDisplayName={#MyAppName}\n" in text
 
 
+def test_windows_research_upgrade_removes_only_the_obsolete_server(tmp_path: Path):
+    rel = WINDOWS_REAL_FILES["qt"]
+    standard = (_repo_root() / rel).read_text(encoding="utf-8")
+    assert "\n[InstallDelete]\n" not in standard
+
+    research = _patch_real_file(tmp_path, rel, patcher.WINDOWS_PATCHES_QT)
+    section = research.split("\n[InstallDelete]\n", 1)[1].split("\n[", 1)[0]
+    entries = [line for line in section.splitlines() if line.startswith("Type:")]
+    # Delete the obsolete program directory only, not the install root or
+    # participant databases/configuration under their user-data directories.
+    assert entries == ['Type: filesandordirs; Name: "{app}\\aw-server"']
+
+
 def test_windows_research_installers_do_not_collide_with_each_other(tmp_path: Path):
     """Qt-research and Tauri-research are also distinct products from each other."""
     qt = _patch_real_file(
