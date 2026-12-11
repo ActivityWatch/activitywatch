@@ -630,6 +630,49 @@ def test_appimage_shutdown_signals_the_app_not_the_runtime(tmp_path):
     assert result["entry_exited"] and result["surviving_children"] == []
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux AppImage launcher")
+def test_packaged_qt_apprun_forwards_shutdown_to_the_app(tmp_path):
+    import signal
+
+    # Execute the real packaging script's AppRun generation, not a copy of it.
+    package = SCRIPT.parents[1] / "package" / "package-appimage.sh"
+    generate = package.read_text().split("# create AppRun\n", 1)[1].split("# build appimage", 1)[0]
+    appdir = tmp_path / "activitywatch"
+    appdir.mkdir()
+    subprocess.run(["bash", "-ec", generate], cwd=tmp_path, check=True)
+    app = appdir / "aw-qt"
+    app.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, signal, sys, time\n"
+        "root = pathlib.Path(__file__).parent\n"
+        "def stop(*args):\n"
+        "    (root / 'stopped').touch()\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, stop)\n"
+        "(root / 'ready').touch()\n"
+        "while True: time.sleep(0.1)\n"
+    )
+    app.chmod(0o755)
+    runtime = tmp_path / "qt.AppImage"
+    runtime.write_text(f'#!/bin/sh\n"{appdir / "AppRun"}" "$@" &\nwait\n')
+    runtime.chmod(0o755)
+    proc = e2e.launch(runtime, "qt", dict(os.environ), tmp_path / "out.log", gui=True)
+    try:
+        deadline = time.monotonic() + 10
+        while not (appdir / "ready").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert (appdir / "ready").exists(), (tmp_path / "out.log").read_text()
+        result = e2e.shutdown(proc, timeout=2, appimage=True)
+        assert (appdir / "stopped").exists(), result
+        assert result["entry_exited"] and result["surviving_children"] == []
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass  # successful shutdown already removed the process group
+        proc.wait(timeout=10)
+
+
 def _ev(start, duration, title):
     from datetime import datetime, timezone
 
@@ -756,6 +799,38 @@ def test_afk_events_following_the_schedule_pass():
     # The watcher backdates afk to the last input, so afk starts at ~T0+10.
     events = [_afk(T0 - 5, 15.0, "not-afk"), _afk(T0 + 10, 30.5, "afk"), _afk(T0 + 40.5, 9.5, "not-afk")]
     assert e2e.check_afk_events(events, AFK_LOG, timeout=15) == []
+
+
+def test_afk_transition_allows_a_delayed_poll_after_input_resumes():
+    events = [
+        _afk(T0 - 5, 15.0, "not-afk"),
+        _afk(T0 + 10, 33.0, "afk"),
+        _afk(T0 + 43, 7.0, "not-afk"),
+    ]
+    assert e2e.check_afk_events(events, AFK_LOG, timeout=15) == []
+
+
+def test_setup_error_creates_report_parent_directory(tmp_path):
+    import json
+
+    report = tmp_path / "reports" / "nested" / "result.json"
+    code = e2e.main([str(tmp_path / "missing.zip"), "--report", str(report)])
+    assert code == 2
+    data = json.loads(report.read_text())
+    assert data["passed"] is False
+    assert "artifact not found" in data["setup_error"]
+
+
+@pytest.mark.parametrize("continuous_status", ["not-afk", "afk"])
+def test_afk_contradictory_statuses_cannot_satisfy_the_schedule(continuous_status):
+    events = [
+        _afk(T0 - 5, 15.0, "not-afk"),
+        _afk(T0 + 10, 30.5, "afk"),
+        _afk(T0 + 40.5, 9.5, "not-afk"),
+        _afk(T0, 50.0, continuous_status),
+    ]
+    failures = e2e.check_afk_events(events, AFK_LOG, timeout=15)
+    assert any("contradictory" in f for f in failures)
 
 
 def test_afk_sliver_events_do_not_satisfy_a_phase():
@@ -1135,3 +1210,241 @@ def test_web_ui_check_reports_a_render_timeout(monkeypatch, tmp_path):
     monkeypatch.setattr(e2e.subprocess, "run", hang)
     result = e2e.web_ui_check("http://127.0.0.1:5600", BUCKETS, tmp_path, browser="chrome", timeout=1)
     assert "did not finish rendering" in result["failures"][0]
+
+
+def test_check_web_events_requires_every_driven_page():
+    log = [
+        {"title": "aw-e2e-web-alpha", "url": "http://127.0.0.1:1/aw-e2e-web-alpha.html", "at": 0},
+        {"title": "aw-e2e-web-beta", "url": "http://127.0.0.1:1/aw-e2e-web-beta.html", "at": 8},
+    ]
+    alpha = {"timestamp": "t", "duration": 7.5, "data": {"url": log[0]["url"], "title": "aw-e2e-web-alpha"}}
+    beta = {"timestamp": "t", "duration": 0, "data": {"url": log[1]["url"], "title": "aw-e2e-web-beta"}}
+    assert e2e.check_web_events([alpha, beta], log) == []
+    assert e2e.check_web_events([alpha], log) == [f"no web event for 'aw-e2e-web-beta' ({log[1]['url']})"]
+    wrong_title = dict(beta, data={"url": log[1]["url"], "title": "other"})
+    assert len(e2e.check_web_events([alpha, wrong_title], log)) == 1
+    assert e2e.check_web_events([alpha, beta, dict(beta, duration=-1)], log) == ["negative duration -1 at t"]
+
+
+def test_serve_pages_serves_each_title(tmp_path):
+    import urllib.request
+
+    server, urls = e2e.serve_pages(tmp_path / "pages", ("aw-e2e-web-alpha", "aw-e2e-web-beta"))
+    try:
+        for title, url in urls.items():
+            body = urllib.request.urlopen(url, timeout=5).read().decode()
+            assert f"<title>{title}</title>" in body
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_web_extension_refuses_a_non_default_port(tmp_path):
+    artifact = tmp_path / "activitywatch-v0.14.3-linux-x86_64.zip"
+    artifact.write_bytes(b"")
+    for extra in (["--edition", "research"], ["--port", "5601"]):
+        args = e2e.parse_args([str(artifact), "--drive-web-extension", str(tmp_path), *extra])
+        with pytest.raises(e2e.SetupError, match="port 5600"):
+            e2e.run(args)
+
+
+def test_extension_browser_args_load_only_the_extension(tmp_path):
+    args = e2e.extension_browser_args("chromium", tmp_path / "ext", tmp_path / "profile")
+    assert f"--load-extension={tmp_path / 'ext'}" in args
+    assert f"--disable-extensions-except={tmp_path / 'ext'}" in args
+    assert f"--user-data-dir={tmp_path / 'profile'}" in args
+
+
+def _ld(field, payload):
+    """A length-delimited protobuf field (payloads here are < 128 bytes)."""
+    return bytes([field << 3 | 2, len(payload)]) + payload
+
+
+def test_crx_public_key_picks_the_key_matching_the_id():
+    store_key, dev_key = b"store-signing-key", b"developer-key"
+    header = _ld(2, _ld(1, store_key) + _ld(2, b"sig")) + _ld(2, _ld(1, dev_key) + _ld(2, b"sig"))
+    crx = b"Cr24" + (3).to_bytes(4, "little") + len(header).to_bytes(4, "little") + header + b"PK..."
+    assert e2e.crx_public_key(crx, e2e.extension_id(dev_key)) == dev_key
+    with pytest.raises(ValueError, match="no signing key"):
+        e2e.crx_public_key(crx, "a" * 32)
+    with pytest.raises(ValueError, match="CRX3"):
+        e2e.crx_public_key(b"PK\x03\x04", "a" * 32)
+
+
+def test_extension_id_uses_the_chromium_alphabet():
+    ext_id = e2e.extension_id(b"any key")
+    assert len(ext_id) == 32 and set(ext_id) <= set("abcdefghijklmnop")
+
+
+def test_keyed_extension_adds_the_key_to_a_copy(tmp_path):
+    import base64
+    import json
+
+    src = tmp_path / "ext"
+    src.mkdir()
+    (src / "manifest.json").write_text('{"name": "aw-watcher-web"}')
+    assert e2e.keyed_extension(src, tmp_path / "copy", None) == src
+    out = e2e.keyed_extension(src, tmp_path / "copy", b"key")
+    assert json.loads((out / "manifest.json").read_text())["key"] == base64.b64encode(b"key").decode()
+    assert "key" not in json.loads((src / "manifest.json").read_text())
+
+
+def test_serve_pages_chain_to_the_next_page(tmp_path):
+    server, _urls = e2e.serve_pages(tmp_path / "pages", ("a", "b"), dwell=5)
+    server.shutdown()
+    server.server_close()
+    assert "location.href = 'b.html'" in (tmp_path / "pages" / "a.html").read_text()
+    assert "location.href" not in (tmp_path / "pages" / "b.html").read_text()
+
+
+@pytest.mark.parametrize("crx", [b"not a CRX", b"Cr24\x03\x00\x00\x00\x01\x00\x00\x00\x80"])
+def test_bad_store_crx_is_reported_as_setup_error(monkeypatch, tmp_path, crx):
+    import json
+
+    extension = tmp_path / "ext"
+    extension.mkdir()
+    (extension / "manifest.json").write_text("{}")
+    package = tmp_path / "store.crx"
+    package.write_bytes(crx)
+    monkeypatch.setenv("AW_E2E_EXTENSION_CRX", str(package))
+    monkeypatch.setenv("AW_E2E_EXTENSION_BROWSER", "chrome")
+    monkeypatch.setattr(
+        e2e, "run", lambda args: e2e.web_extension_activity("base", extension, tmp_path, 8)
+    )
+    report = tmp_path / "report.json"
+    assert e2e.main(["bundle.zip", "--report", str(report)]) == 2
+    assert "store CRX" in json.loads(report.read_text())["setup_error"]
+
+
+def test_page_visits_are_observed_by_the_server(tmp_path):
+    visits = {}
+    server, urls = e2e.serve_pages(tmp_path / "pages", ("a", "b"), visits=visits)
+    try:
+        before = time.time()
+        e2e.urllib.request.urlopen(urls["a"], timeout=5).close()
+        deadline = time.monotonic() + 2
+        while "/a.html" not in visits and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert before <= visits["/a.html"] <= time.time()
+        assert "/b.html" not in visits
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_extension_drive_waits_for_slow_start_and_uses_its_own_profile(monkeypatch, tmp_path):
+    clock = [0.0]
+    visits = {}
+    seen = {}
+
+    def sleep(seconds):
+        clock[0] += seconds
+        for i, title in enumerate(("a", "b", "c")):
+            at = 20 + i * 8
+            if clock[0] >= at:
+                visits[f"/{title}.html"] = at
+
+    class Browser:
+        returncode = None
+
+        def __init__(self, args, **kwargs):
+            seen["args"] = args
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            seen["terminated_at"] = clock[0]
+
+        def wait(self, timeout):
+            return 0
+
+    monkeypatch.setattr(e2e.time, "sleep", sleep)
+    monkeypatch.setattr(e2e.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(e2e.time, "time", lambda: clock[0])
+    monkeypatch.setattr(e2e.subprocess, "Popen", Browser)
+    urls = {title: f"http://127.0.0.1:1/{title}.html" for title in ("a", "b", "c")}
+    log = e2e.drive_web_extension("chrome", tmp_path / "ext", tmp_path, urls, 8, visits)
+    assert [step["at"] for step in log] == [20, 28, 36]
+    assert seen["terminated_at"] >= 44
+    assert f"--user-data-dir={tmp_path / 'extension-browser-profile'}" in seen["args"]
+
+
+@pytest.mark.parametrize("started", [False, True])
+def test_extension_drive_times_out_and_stops_browser(monkeypatch, tmp_path, started):
+    clock = [0.0]
+    stopped = []
+    visits = {"/a.html": 0} if started else {}
+
+    class Browser:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            stopped.append(True)
+
+        def wait(self, timeout):
+            return 0
+
+    monkeypatch.setattr(e2e.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(e2e.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr(e2e.subprocess, "Popen", Browser)
+    phase = "page navigation" if started else "startup"
+    with pytest.raises(e2e.SetupError, match=f"browser {phase} timed out.*browser-output.log"):
+        e2e.drive_web_extension(
+            "chrome", tmp_path / "ext", tmp_path,
+            {"a": "http://127.0.0.1:1/a.html", "b": "http://127.0.0.1:1/b.html"},
+            8, visits, startup_timeout=2,
+        )
+    assert stopped == [True]
+    assert clock[0] == (46 if started else 2)
+
+
+def test_installer_timeout_still_writes_setup_report(tmp_path, monkeypatch):
+    import json
+
+    def timeout(args):
+        raise subprocess.TimeoutExpired("installer", 300)
+
+    monkeypatch.setattr(e2e, "run", timeout)
+    report = tmp_path / "report.json"
+    assert e2e.main(["bundle-setup.exe", "--report", str(report)]) == 2
+    assert "timed out" in json.loads(report.read_text())["setup_error"]
+
+
+def test_entry_point_exit_during_tier1_fails(tmp_path, monkeypatch):
+    entry = tmp_path / "aw-qt"
+    entry.write_text("entry point")
+
+    class Process:
+        exited = False
+
+        def poll(self):
+            return 0 if self.exited else None
+
+    proc = Process()
+    monkeypatch.setattr(e2e, "port_in_use", lambda port: False)
+    monkeypatch.setattr(e2e, "unpack", lambda *args: tmp_path)
+    monkeypatch.setattr(e2e, "find_entrypoint", lambda *args: entry)
+    monkeypatch.setattr(e2e, "launch", lambda *args, **kwargs: proc)
+    monkeypatch.setattr(e2e, "get_json", lambda url: {"testing": False})
+    monkeypatch.setattr(e2e, "shutdown", lambda *args, **kwargs: {})
+    monkeypatch.setattr(e2e, "scan_logs", lambda *args: {})
+
+    def web_ui(*args):
+        proc.exited = True
+        return {"failures": []}
+
+    monkeypatch.setattr(e2e, "web_ui_check", web_ui)
+    args = e2e.parse_args([
+        str(tmp_path), "--app", "qt", "--duration", "0", "--check-web-ui",
+        "--workdir", str(tmp_path / "work"),
+    ])
+    args.bucket_prefix = []
+    report = e2e.run(args)
+    assert report["web_ui"]["failures"] == []
+    assert report["passed"] is False
+    assert "entry point exited with 0 during Tier 1 checks" in report["failures"]

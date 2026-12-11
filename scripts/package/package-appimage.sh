@@ -14,7 +14,7 @@ chmod +x appimagetool-x86_64.AppImage
 # create AppRun
 echo '#!/bin/sh
 DIR="$(dirname "$(readlink -f "${0}")")"
-"${DIR}"/aw-qt "$@"' > activitywatch/AppRun
+exec "${DIR}"/aw-qt "$@"' > activitywatch/AppRun
 chmod a+x ./activitywatch/AppRun
 
 # build appimage
