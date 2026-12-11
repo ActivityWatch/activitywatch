@@ -377,11 +377,21 @@ def test_tauri_uninstall_cleans_only_its_edition_login_values(tmp_path: Path, re
         "StartupApprovedKey = "
         "'Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run';"
     ) in code
-    # Deletion is gated on the Run command pointing at this installation, so a
-    # portable copy registered under the same name keeps its login item.
-    guard = code.index("ExpandConstant('{app}\\aw-tauri.exe')")
-    assert guard < code.index("RegDeleteValue(HKCU, RunKey, AutostartName);")
-    assert guard < code.index("RegDeleteValue(HKCU, StartupApprovedKey, AutostartName);")
+    # Deletion is gated on the Run command pointing at this installation (either
+    # installed copy of the exe), so a portable copy registered under the same name
+    # keeps its login item. Both deletes sit inside that one guarded block and
+    # nowhere else.
+    for path in ("{app}\\aw-tauri.exe", "{app}\\aw-tauri\\aw-tauri.exe"):
+        assert f"Pos(Lowercase(ExpandConstant('{path}')), Command) > 0" in code
+    assert (
+        "  if RegQueryStringValue(HKCU, RunKey, AutostartName, Command) and\n"
+        "     PointsAtThisInstall(Command) then\n"
+        "  begin\n"
+        "    RegDeleteValue(HKCU, RunKey, AutostartName);\n"
+        "    RegDeleteValue(HKCU, StartupApprovedKey, AutostartName);\n"
+        "  end;\n"
+    ) in code
+    assert code.count("RegDeleteValue(") == 2
     # No unconditional uninsdeletevalue entry may remain.
     assert "uninsdeletevalue" not in text
 
