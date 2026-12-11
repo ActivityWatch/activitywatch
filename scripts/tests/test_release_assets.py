@@ -90,3 +90,20 @@ def test_linux_qt_selects_zip_and_both_appimage_flavours(tmp_path):
     assert set((tmp_path / "e2e-artifacts.txt").read_text().splitlines()) == {
         f"dist/{name}" for name in names[:3]
     }
+
+
+def test_linux_arm_tier1_provisions_its_browser():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+    steps = workflow["jobs"]["e2e-tier0"]["steps"]
+    browser = next(step for step in steps if step.get("name") == "Install the Linux ARM browser")
+    assert "runner.os == 'Linux'" in browser["if"]
+    assert "runner.arch == 'ARM64'" in browser["if"]
+    assert "install --with-deps chromium" in browser["run"]
+    assert "AW_E2E_BROWSER=" in browser["run"]
+
+
+def test_apprun_edits_trigger_the_harness_tests():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/bundle-e2e-tests.yml").read_text())
+    triggers = workflow.get("on", workflow.get(True))  # PyYAML's YAML 1.1 'on'
+    for event in ("pull_request", "push"):
+        assert "scripts/package/package-appimage.sh" in triggers[event]["paths"]
