@@ -490,6 +490,9 @@ jobs:
       - name: Test submodule bump prompt
         run: python3 -m pytest scripts/tests/test_bump_submodules.py -q
 
+      - name: Test macOS bundle version, notarization and systemd symlink scripts
+        run: python3 -m pytest scripts/tests/test_bundle_version.py scripts/tests/test_notarize.py scripts/tests/test_symlink_systemd.py -q
+
       - name: Test Debian package version and staging
         run: python3 -m pytest scripts/tests/test_package_deb.py -q
 
@@ -852,7 +855,7 @@ jobs:
             xcnotary precheck "dist/${BUNDLE}.app"
             xcnotary precheck "dist/${BUNDLE}.dmg"
 
-            make dist/notarize
+            make dist/notarize APP_BUNDLE="${BUNDLE}"
           fi
           EDITION=""
           if [[ "$AW_RESEARCH_EDITION" == "true" ]]; then EDITION="-research"; fi
@@ -1642,7 +1645,7 @@ jobs:
             xcnotary precheck "dist/${BUNDLE}.app"
             xcnotary precheck "dist/${BUNDLE}.dmg"
 
-            make dist/notarize
+            make dist/notarize APP_BUNDLE="${BUNDLE}"
           fi
           EDITION=""
           if [[ "$AW_RESEARCH_EDITION" == "true" ]]; then EDITION="-research"; fi

@@ -396,11 +396,9 @@ BUNDLE_PATCHES_QT: List[Patch] = [
     ),
     Patch(
         "scripts/notarize.sh",
-        "app=dist/ActivityWatch.app\n"
-        "dmg=dist/ActivityWatch.dmg\n",
-        f"app=dist/{BUNDLE_DIR_STEM}.app\n"
-        f"dmg=dist/{BUNDLE_DIR_STEM}.dmg\n",
-        "notarization .app/.dmg paths",
+        'APP_BUNDLE="${APP_BUNDLE:-ActivityWatch}"\n',
+        'APP_BUNDLE="${APP_BUNDLE:-' + BUNDLE_DIR_STEM + '}"\n',
+        "notarization default bundle stem",
     ),
 ]
 
@@ -443,11 +441,9 @@ BUNDLE_PATCHES_TAURI: List[Patch] = [
     ),
     Patch(
         "scripts/notarize.sh",
-        "app=dist/ActivityWatch.app\n"
-        "dmg=dist/ActivityWatch.dmg\n",
-        f"app=dist/{BUNDLE_DIR_STEM}.app\n"
-        f"dmg=dist/{BUNDLE_DIR_STEM}.dmg\n",
-        "notarization .app/.dmg paths",
+        'APP_BUNDLE="${APP_BUNDLE:-ActivityWatch}"\n',
+        'APP_BUNDLE="${APP_BUNDLE:-' + BUNDLE_DIR_STEM + '}"\n',
+        "notarization default bundle stem",
     ),
 ]
 

@@ -298,7 +298,7 @@ dist/$(APP_BUNDLE).dmg: dist/$(APP_BUNDLE).app
 	done
 
 dist/notarize:
-	./scripts/notarize.sh
+	APP_BUNDLE="$(APP_BUNDLE)" ./scripts/notarize.sh
 
 package:
 	rm -rf dist

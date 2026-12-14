@@ -1,4 +1,5 @@
 #!/bin/bash
+# Exit non-zero whenever notarization or stapling fails, so CI goes red (#1575 item 3).
 
 applemail=$APPLE_EMAIL # Email address used for Apple ID
 password=$APPLE_PASSWORD # See apps-specific password https://support.apple.com/en-us/HT204397
@@ -8,8 +9,19 @@ teamid=$APPLE_TEAMID # Team idenitifer (if single developer, then set to develop
 # team ID instead.
 keychain_profile="activitywatch-$APPLE_TEAMID"
 bundleid=net.activitywatch.ActivityWatch # Match aw.spec
-app=dist/ActivityWatch.app
-dmg=dist/ActivityWatch.dmg
+APP_BUNDLE="${APP_BUNDLE:-ActivityWatch}"
+app="dist/${APP_BUNDLE}.app"
+dmg="dist/${APP_BUNDLE}.dmg"
+
+# A requested notarization must never silently skip the expected artifacts.
+if [ ! -d "$app" ]; then
+    echo "ERROR: $app not found (expected .app bundle directory)" >&2
+    exit 1
+fi
+if [ ! -f "$dmg" ]; then
+    echo "ERROR: $dmg not found (expected disk image)" >&2
+    exit 1
+fi
 
 # XCode >= 13
 run_notarytool() {
@@ -40,69 +52,35 @@ run_notarytool() {
     return $submission_exit
 }
 
-# XCode < 13 
-run_altool() {
-    dist=$1
-    # Setup the credentials for notarization
-    xcrun altool --store-password-in-keychain-item $keychain_profile -u $applemail -p $password
-    # Notarize and wait
-    echo "Notarization: starting for $dist"
-    upload=$(xcrun altool --notarize-app -t osx -f $dist --primary-bundle-id $bundleid -u $applemail --password "@keychain:$keychain_profile")
-    uuid = $(/usr/libexec/PlistBuddy -c "Print :notarization-upload:RequestUUID" $upload)
-    while true; do 
-        req=$(xcrun altool --notarization-info $uuid -u $applemail -p $password --output-format xml)
-        status=$(/usr/libexec/PlistBuddy -c "Print :notarization-info:Status" $req)
-        if [ $status != "in progress" ]; then 
-            break
-        else
-            echo "Notarization: in progress for $dist"
-        fi
-        sleep 10
-    done
-}
-
 # Staples the notarization certificate to the executable/bunldle
 run_stapler() {
     dist=$1
     xcrun stapler staple $dist
 }
 
-echo 'Detecting availability of notarization tools'
-notarization_method=exit
-# Detect if notarytool is available
-xcrun notarytool >/dev/null 2>&1
-if [ $? -eq 0 ]; then
-    echo "+ Found notarytool"
-    notarization_method=run_notarytool
-else
-    # Fallback to altool
-    xcrun -f altool >/dev/null 2>&1
-    if [ $? -eq 0 ]; then
-        echo "+ Found altool"
-        notarization_method=run_altool
-    fi
+# Apple stopped accepting altool notarization uploads in November 2023.
+# Do not fall back to its obsolete polling path when notarytool is unavailable.
+if ! xcrun notarytool >/dev/null 2>&1; then
+    echo "ERROR: notarytool is required for notarization (Xcode 13 or later)" >&2
+    exit 1
 fi
-
-if [ $notarization_method = "exit" ]; then
-    echo "- Found no tools, exiting"
-    $notarization_method
-fi
+notarization_method=run_notarytool
 
 if test -d "$app"; then
     echo "Notarizing: $app"
     zip=$app.zip
     # Turn the app into a zip file that notarization will accept
     ditto -c -k --keepParent "$app" "$zip"
-    $notarization_method "$zip"
-    run_stapler "$app"
+    $notarization_method "$zip" || { echo "Notarization failed for $zip" >&2; exit 1; }
+    run_stapler "$app" || { echo "Stapling failed for $app" >&2; exit 1; }
 else
     echo "Skipping: $app (expected .app bundle directory)"
 fi
 
 if test -f "$dmg"; then
     echo "Notarizing: $dmg"
-    $notarization_method "$dmg"
-    run_stapler "$dmg"
+    $notarization_method "$dmg" || { echo "Notarization failed for $dmg" >&2; exit 1; }
+    run_stapler "$dmg" || { echo "Stapling failed for $dmg" >&2; exit 1; }
 else
     echo "Skipping: $dmg"
 fi
