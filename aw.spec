@@ -8,7 +8,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(".") / "scripts" / "package"))
+# PyInstaller supplies SPECPATH; runpy supplies __file__ in spec tests.
+spec_dir = Path(SPECPATH) if "SPECPATH" in globals() else Path(__file__).resolve().parent
+sys.path.insert(0, str(spec_dir / "scripts" / "package"))
 from bundle_version import cf_bundle_version, release_version
 
 import aw_core
