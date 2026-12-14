@@ -31,7 +31,10 @@ Stdlib only, so it runs on any runner without installing the app's deps.
 from __future__ import annotations
 
 import argparse
+import base64
+import functools
 import hashlib
+import http.server
 import json
 import os
 import plistlib
@@ -45,6 +48,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -966,6 +970,243 @@ def poll_checked_events(base: str, bucket_id: str, driver_log, check, wait: floa
         time.sleep(2)
 
 
+WEB_PAGE_TITLES = ("aw-e2e-web-alpha", "aw-e2e-web-beta", "aw-e2e-web-gamma")
+WEB_BUCKET_PREFIX = "aw-watcher-web-"
+
+
+class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+
+def serve_pages(
+    root: Path, titles: Sequence[str], dwell: float = 0,
+    visits: Optional[Dict[str, float]] = None,
+) -> Tuple[http.server.ThreadingHTTPServer, Dict[str, str]]:
+    """Serve one static page per title on an ephemeral localhost port; returns (server, {title: url}).
+
+    With `dwell`, each page navigates to the next after `dwell` seconds, in the
+    same tab: a URL change in the active tab is what the extension records.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    for i, title in enumerate(titles):
+        nxt = titles[i + 1] if i + 1 < len(titles) else None
+        script = (
+            f"<script>setTimeout(() => {{ location.href = '{nxt}.html' }}, {int(dwell * 1000)})</script>"
+            if dwell and nxt
+            else ""
+        )
+        (root / f"{title}.html").write_text(
+            f"<!doctype html><html><head><title>{title}</title></head><body><h1>{title}</h1>{script}</body></html>\n"
+        )
+    class Handler(_QuietHandler):
+        def do_GET(self):
+            super().do_GET()
+            if visits is not None and self.path in {f"/{title}.html" for title in titles}:
+                visits.setdefault(self.path, time.time())
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(root)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    return server, {t: f"http://127.0.0.1:{port}/{t}.html" for t in titles}
+
+
+# The Chrome Web Store ID of aw-watcher-web. aw-server-rust's CORS allows only
+# this chrome-extension:// origin, and an unpacked load gets a path-derived ID
+# unless its manifest carries the store key.
+WEB_EXTENSION_ID = "nglaklhklhcoonedhgnpgddginnjdadi"
+
+
+def extension_id(public_key: bytes) -> str:
+    return "".join("abcdefghijklmnop"[int(c, 16)] for c in hashlib.sha256(public_key).hexdigest()[:32])
+
+
+def _proto_fields(buf: bytes):
+    """Yield (field_number, value) for the varint and length-delimited fields of a protobuf message."""
+    i = 0
+
+    def varint():
+        nonlocal i
+        shift = result = 0
+        while True:
+            b = buf[i]
+            i += 1
+            result |= (b & 0x7F) << shift
+            if not b & 0x80:
+                return result
+            shift += 7
+
+    while i < len(buf):
+        tag = varint()
+        field, wire = tag >> 3, tag & 7
+        if wire == 0:
+            yield field, varint()
+        elif wire == 2:
+            n = varint()
+            yield field, buf[i : i + n]
+            i += n
+        else:
+            raise ValueError(f"unsupported protobuf wire type {wire}")
+
+
+def crx_public_key(crx: bytes, ext_id: str = WEB_EXTENSION_ID) -> bytes:
+    """The developer public key in a CRX3 package: the signing key whose hash is the extension ID."""
+    if crx[:4] != b"Cr24" or int.from_bytes(crx[4:8], "little") != 3:
+        raise ValueError("not a CRX3 package")
+    header = crx[12 : 12 + int.from_bytes(crx[8:12], "little")]
+    for field, proof in _proto_fields(header):
+        if field in (2, 3):  # sha256_with_rsa, sha256_with_ecdsa
+            key = next((v for f, v in _proto_fields(proof) if f == 1), b"")
+            if key and extension_id(key) == ext_id:
+                return key
+    raise ValueError(f"no signing key for {ext_id} in the CRX header")
+
+
+def keyed_extension(extension: Path, dest: Path, key: Optional[bytes]) -> Path:
+    """Copy the unpacked extension, adding the store key to its manifest so it loads under the store ID."""
+    if key is None:
+        return extension
+    shutil.copytree(extension, dest, dirs_exist_ok=True)
+    manifest = json.loads((dest / "manifest.json").read_text())
+    manifest["key"] = base64.b64encode(key).decode()
+    (dest / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    return dest
+
+
+def extension_browser_args(browser: str, extension: Path, profile: Path) -> List[str]:
+    return [
+        browser,
+        f"--user-data-dir={profile}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-default-apps",
+        "--disable-gpu",
+        "--no-sandbox",
+        f"--disable-extensions-except={extension}",
+        f"--load-extension={extension}",
+    ]
+
+
+def drive_web_extension(
+    browser: str, extension: Path, workdir: Path, urls: Dict[str, str], dwell: float,
+    visits: Dict[str, float], startup_timeout: float = 60,
+) -> List[Dict[str, object]]:
+    """Open the first page in one headful profile with the extension loaded; the pages chain themselves.
+
+    The launch installs the extension (Chromium builds enable collection on
+    install). Each page navigates to the next after `dwell` seconds in the same
+    tab (see serve_pages). Wait for observed page requests, with a separate
+    startup deadline, then leave the last page open for its dwell time.
+    The browser is stopped before returning.
+    """
+    args = extension_browser_args(browser, extension, workdir / "extension-browser-profile")
+    log_path = workdir / "browser-output.log"
+    items = list(urls.items())
+    with open(log_path, "ab") as log:
+        proc = subprocess.Popen(args + [items[0][1]], stdout=log, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + startup_timeout
+            started = False
+            paths = [urllib.parse.urlparse(url).path for _, url in items]
+            while True:
+                if proc.poll() is not None:
+                    raise SetupError(f"browser exited {proc.returncode} during the extension drive; see {log_path}")
+                if not started and paths[0] in visits:
+                    started = True
+                    deadline = time.monotonic() + dwell * len(items) + 30
+                if all(path in visits for path in paths):
+                    break
+                if time.monotonic() >= deadline:
+                    phase = "page navigation" if started else "startup"
+                    raise SetupError(f"browser {phase} timed out during the extension drive; see {log_path}")
+                time.sleep(0.25)
+            time.sleep(dwell + 2)
+            if proc.poll() is not None:
+                raise SetupError(f"browser exited {proc.returncode} during the extension drive; see {log_path}")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    return [{"title": t, "url": u, "at": visits[urllib.parse.urlparse(u).path]} for t, u in items]
+
+
+def check_web_events(events: Sequence[Dict[str, object]], driver_log: Sequence[Dict[str, object]]) -> List[str]:
+    """Every driven page must appear in the web bucket with its URL and title, and no duration may be negative."""
+    failures: List[str] = []
+    seen = set()
+    for e in events:
+        data = e.get("data") or {}
+        if isinstance(data, dict):
+            seen.add((data.get("url"), data.get("title")))
+        try:
+            if float(e.get("duration", 0)) < 0:  # type: ignore[arg-type]
+                failures.append(f"negative duration {e.get('duration')} at {e.get('timestamp')}")
+        except (TypeError, ValueError):
+            failures.append(f"unparseable web event: {e!r}")
+    for step in driver_log:
+        if (step["url"], step["title"]) not in seen:
+            failures.append(f"no web event for {step['title']!r} ({step['url']})")
+    return failures
+
+
+def web_extension_activity(
+    base: str, extension: Path, workdir: Path, dwell: float, wait: float = 60
+) -> Dict[str, object]:
+    """Tier 1 (Linux): load the browser extension against the bundled server and check its bucket.
+
+    This covers what no other leg does: a browser extension's requests (a
+    chrome-extension:// origin) being accepted by the bundled server.
+    """
+    browser = os.environ.get("AW_E2E_EXTENSION_BROWSER") or find_browser()
+    if not browser:
+        raise SetupError("--drive-web-extension needs $AW_E2E_EXTENSION_BROWSER or a Chromium-family browser on PATH")
+    if not (extension / "manifest.json").is_file():
+        raise SetupError(f"--drive-web-extension needs an unpacked extension directory with manifest.json: {extension}")
+    key = None
+    crx = os.environ.get("AW_E2E_EXTENSION_CRX")
+    if crx:
+        try:
+            key = crx_public_key(Path(crx).read_bytes())
+        except (ValueError, IndexError) as e:
+            raise SetupError(f"invalid store CRX {crx}: {e}") from e
+    extension = keyed_extension(extension, workdir / "web-extension", key)
+    visits: Dict[str, float] = {}
+    server, urls = serve_pages(workdir / "web-pages", WEB_PAGE_TITLES, dwell, visits)
+    try:
+        driver_log = drive_web_extension(browser, extension, workdir, urls, dwell, visits)
+    finally:
+        server.shutdown()
+        server.server_close()
+    report: Dict[str, object] = {"browser": browser, "store_id_key": key is not None, "driver_log": driver_log}
+    deadline = time.monotonic() + wait
+    bucket_ids: List[str] = []
+    while not bucket_ids:
+        bucket_ids = sorted(b for b in get_json(f"{base}/buckets/") if b.startswith(WEB_BUCKET_PREFIX))
+        if bucket_ids or time.monotonic() >= deadline:
+            break
+        time.sleep(2)
+    if not bucket_ids:
+        report["failures"] = [
+            (
+                f"no {WEB_BUCKET_PREFIX}* bucket within {wait:.0f}s of the drive (did the browser load the extension? "
+                "branded Chrome ignores --load-extension; see browser-output.log)"
+            )
+        ]
+        return report
+    report["bucket"] = bucket_ids[0]
+    events, failures = poll_checked_events(base, bucket_ids[0], driver_log, check_web_events, wait=wait)
+    report["event_count"] = len(events)
+    report["events"] = [
+        {"timestamp": e.get("timestamp"), "duration": e.get("duration"),
+         "url": (e.get("data") or {}).get("url"), "title": (e.get("data") or {}).get("title")}
+        for e in events
+    ]
+    report["failures"] = failures
+    return report
+
+
 # aw-tauri starts the Python watchers under the "default" profile, so their
 # config root is activitywatch-default (measured on hosted macOS/Windows runners).
 AFK_CONFIG_ROOTS = ("activitywatch", "activitywatch-research", "activitywatch-default")
@@ -1163,6 +1404,13 @@ def check_afk_events(
         overlap = sum(max(0.0, min(e, mid_hi) - max(s, mid_lo)) for s, e, t in spans if t == status)
         if overlap < min(1.0, mid_hi - mid_lo):
             failures.append(f"no {status!r} afk event covering {lo:.0f}-{hi:.0f}")
+            continue
+        # Allow the watcher's polling delay after input resumes, just as we do
+        # for matching events. Continuous contradictory statuses still fail.
+        contradiction_lo = max(mid_lo, lo + slack) if status == "not-afk" else mid_lo
+        opposite = "afk" if status == "not-afk" else "not-afk"
+        if any(min(e, mid_hi) > max(s, contradiction_lo) for s, e, t in spans if t == opposite):
+            failures.append(f"contradictory {opposite!r} afk event during {status!r} phase {lo:.0f}-{hi:.0f}")
     return failures
 
 
@@ -1274,6 +1522,9 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
     app = args.app or detect_app(artifact.name)
     edition = args.edition or detect_edition(artifact.name)
     port = args.port or default_port(edition)
+    if args.drive_web_extension and port != 5600:
+        # aw-watcher-web talks to 127.0.0.1:5600 out of the box; another port needs its settings page.
+        raise SetupError(f"--drive-web-extension needs the server on port 5600, not {port}")
     workdir = Path(args.workdir or tempfile.mkdtemp(prefix="aw-bundle-e2e-")).resolve()
     workdir.mkdir(parents=True, exist_ok=True)
 
@@ -1367,6 +1618,11 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
             if args.drive_afk and not down_polls and proc.poll() is None:
                 report["afk_activity"] = afk_activity(base, buckets, args.drive_afk)
                 failures.extend(report["afk_activity"]["failures"])  # type: ignore[index]
+            if args.drive_web_extension and not down_polls and proc.poll() is None:
+                report["web_extension"] = web_extension_activity(
+                    base, Path(args.drive_web_extension).resolve(), workdir, args.web_dwell
+                )
+                failures.extend(report["web_extension"]["failures"])  # type: ignore[index]
             if edition == "research" and not down_polls and proc.poll() is None:
                 try:
                     research = research_checks(base, root, home, buckets, app)
@@ -1378,6 +1634,10 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
                 if gaps:
                     warnings: List[str] = report.setdefault("warnings", [])  # type: ignore[assignment]
                     warnings.extend(f"{TAURI_RESEARCH_GAP}: {gap}" for gap in gaps)
+            if proc.poll() is not None and (
+                args.drive_windows or args.check_web_ui or args.drive_afk or args.drive_web_extension
+            ):
+                failures.append(f"entry point exited with {proc.poll()} during Tier 1 checks")
             if down_polls:
                 failures.append(f"server stopped answering on {down_polls} poll(s) after startup")
             missing = [p for p, ids in buckets.items() if not ids] if buckets else list(args.bucket_prefix)
@@ -1475,6 +1735,14 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="open the bundled web UI in a headless Chromium-family browser and require the Buckets page "
         "to list the watcher buckets (needs chrome/chromium/edge on PATH, or $AW_E2E_BROWSER)",
     )
+    p.add_argument(
+        "--drive-web-extension",
+        metavar="EXTENSION_DIR",
+        help="Tier 1 (standard edition, needs a display): load this unpacked aw-watcher-web build in a "
+        "Chromium-family browser ($AW_E2E_EXTENSION_BROWSER; branded Chrome ignores --load-extension), "
+        "open local pages and require each in the aw-watcher-web bucket",
+    )
+    p.add_argument("--web-dwell", type=float, default=8, help="seconds per page for --drive-web-extension")
     p.add_argument("--log-dir", action="append", default=[], help="extra dir to scan for crash lines")
     p.add_argument("--workdir", help="where to unpack and keep logs (default: a temp dir)")
     p.add_argument("--report", help="write the JSON report here")
@@ -1489,12 +1757,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         report = run(args)
         code = 0 if report["passed"] else 1
-    except (SetupError, subprocess.CalledProcessError, OSError) as e:
+    except (SetupError, subprocess.SubprocessError, OSError) as e:
         report = {"artifact": args.artifact, "passed": False, "setup_error": str(e)}
         code = 2
     text = json.dumps(report, indent=2, sort_keys=True)
     if args.report:
-        Path(args.report).write_text(text + "\n", encoding="utf-8")
+        report_path = Path(args.report)
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(text + "\n", encoding="utf-8")
     print(text)
     verdict = {0: "PASS", 1: "FAIL", 2: "SETUP ERROR"}[code]
     print(f"{verdict}: {args.artifact}", file=sys.stderr)
