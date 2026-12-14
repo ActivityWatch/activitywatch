@@ -2157,6 +2157,31 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
                     settle_writes(base, args.restart_settle)
                 except (urllib.error.URLError, OSError, ValueError) as e:
                     failures.append(f"restart check failed before shutdown: {e}")
+            if args.require_qt_tray:
+                initialized = (
+                    "Initialized aw-qt and trayicon successfully"
+                    in entry_log.read_text(encoding="utf-8", errors="replace")
+                )
+                # Include startup events, before the Tier 1 focus driver starts.
+                systray_events = 0
+                for bucket_id in buckets.get("aw-watcher-window_", []):
+                    events = get_json(
+                        f"{base}/buckets/{urllib.parse.quote(bucket_id)}/events?limit=-1"
+                    )
+                    systray_events += sum(
+                        (event.get("data") or {}).get("title") == "Systray"
+                        for event in events
+                    )
+                report["qt_tray"] = {
+                    "initialized": initialized,
+                    "systray_window_events": systray_events,
+                }
+                if not initialized:
+                    failures.append(
+                        "aw-qt did not initialize its system tray successfully"
+                    )
+                if systray_events:
+                    failures.append("window watcher recorded the Systray error dialog")
             if proc.poll() is not None and (
                 args.drive_windows
                 or args.check_web_ui
@@ -2276,6 +2301,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="run aw-qt --no-gui (it then ignores SIGTERM cleanup; the default tray mode is what users run)",
     )
     p.add_argument(
+        "--require-qt-tray",
+        action="store_true",
+        help="require aw-qt's successful tray initialization log and no Systray error-dialog window events",
+    )
+    p.add_argument(
         "--drive-windows",
         type=float,
         metavar="DWELL",
@@ -2334,6 +2364,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     args = p.parse_args(argv)
     if args.check_activity_day:
         args.restart_check = True
+    if args.require_qt_tray and (
+        args.no_gui or (args.app or detect_app(args.artifact)) != "qt"
+    ):
+        p.error("--require-qt-tray needs a Qt bundle without --no-gui")
     if args.bucket_prefix is None:
         args.bucket_prefix = list(DEFAULT_BUCKET_PREFIXES)
     return args

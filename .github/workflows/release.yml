@@ -1815,7 +1815,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb libxcb-cursor0 libxkbcommon-x11-0 libegl1 openbox xdotool x11-utils
+          sudo apt-get install -y xvfb libxcb-cursor0 libxkbcommon-x11-0 libegl1 openbox stalonetray xdotool x11-utils
           # The Tauri AppImage leaves the display-server libs to the host, as
           # every desktop install has them; the runner image does not.
           if [[ "${{ matrix.app }}" == tauri ]]; then
@@ -1827,6 +1827,12 @@ jobs:
           Xvfb :99 -screen 0 1280x800x24 +extension MIT-SCREEN-SAVER > /tmp/xvfb.log 2>&1 &
           sleep 2
           DISPLAY=:99 openbox > /tmp/openbox.log 2>&1 &
+          # aw-qt needs an XEmbed tray host, not just a window manager. Without
+          # one it opens a modal Systray error instead of initializing the tray.
+          DISPLAY=:99 stalonetray > /tmp/stalonetray.log 2>&1 &
+          tray_pid=$!
+          sleep 2
+          kill -0 "$tray_pid" || { cat /tmp/stalonetray.log; exit 1; }
           echo "DISPLAY=:99" >> "$GITHUB_ENV"
 
       - name: Install the Linux ARM browser
@@ -1953,6 +1959,10 @@ jobs:
           # Every Tier 1 leg then restarts the app and requires every watcher
           # event recorded before shutdown back (data lost or a database broken
           # on exit; Windows force-kills, so this also covers a hard stop).
+          tray=()
+          if [[ "$RUNNER_OS" == Linux && "$APP" == qt ]]; then
+            tray=(--require-qt-tray)
+          fi
           tier1=()
           if [[ "$TIER1_ENABLED" == true ]]; then
             if [[ "$RUNNER_OS" == macOS && "$APP" == tauri ]]; then
@@ -1992,7 +2002,7 @@ jobs:
             if [[ ${#t1[@]} -gt 0 && -n "${AW_E2E_WEB_EXTENSION:-}" && "$name" != *research* ]]; then
               t1+=(--drive-web-extension "$AW_E2E_WEB_EXTENSION")
             fi
-            python3 scripts/e2e/bundle_e2e.py "$a" --app "$APP" ${t1[@]+"${t1[@]}"} ${version[@]+"${version[@]}"} \
+            python3 scripts/e2e/bundle_e2e.py "$a" --app "$APP" ${tray[@]+"${tray[@]}"} ${t1[@]+"${t1[@]}"} ${version[@]+"${version[@]}"} \
               --workdir "e2e/$name" --report "e2e/$name.json" < /dev/null || status=1
             if [[ "$name" == *.deb ]]; then
               # Standard and research debs share a package name; apt would treat
