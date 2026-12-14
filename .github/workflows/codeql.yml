@@ -3,15 +3,26 @@ name: "CodeQL"
 on:
   push:
     branches: [ "master" ]
+    paths:
+      - '**.py'
+      - '.github/workflows/codeql.yml'
   pull_request:
     branches: [ "master" ]
+    paths:
+      - '**.py'
+      - '.github/workflows/codeql.yml'
   schedule:
     - cron: "57 14 * * 4"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   analyze:
     name: Analyze
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       actions: read
       contents: read
@@ -20,13 +31,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [ python, javascript ]
+        # Submodules (aw-core, aw-server, aw-webui, aw-tauri) run their own
+        # CodeQL workflows; the bundle repo only contains Python scripts.
+        language: [ python ]
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-        with:
-            submodules: recursive
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
