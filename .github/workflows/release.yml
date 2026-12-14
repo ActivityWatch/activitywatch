@@ -490,6 +490,9 @@ jobs:
       - name: Test submodule bump prompt
         run: python3 -m pytest scripts/tests/test_bump_submodules.py -q
 
+      - name: Test macOS bundle version, notarization and systemd symlink scripts
+        run: python3 -m pytest scripts/tests/test_bundle_version.py scripts/tests/test_notarize.py scripts/tests/test_symlink_systemd.py -q
+
   build-qt:
     name: Build Qt artifacts (${{ matrix.os }}${{ (matrix.research || (github.event_name == 'workflow_dispatch' && inputs.edition == 'research') || endsWith(github.ref_name, '-research')) && ', research' || '' }})${{ needs.nightly-submodules.outputs.latest == 'true' && ' [latest submodules]' || '' }}
     needs: nightly-submodules
@@ -849,7 +852,7 @@ jobs:
             xcnotary precheck "dist/${BUNDLE}.app"
             xcnotary precheck "dist/${BUNDLE}.dmg"
 
-            make dist/notarize
+            make dist/notarize APP_BUNDLE="${BUNDLE}"
           fi
           EDITION=""
           if [[ "$AW_RESEARCH_EDITION" == "true" ]]; then EDITION="-research"; fi
@@ -1639,7 +1642,7 @@ jobs:
             xcnotary precheck "dist/${BUNDLE}.app"
             xcnotary precheck "dist/${BUNDLE}.dmg"
 
-            make dist/notarize
+            make dist/notarize APP_BUNDLE="${BUNDLE}"
           fi
           EDITION=""
           if [[ "$AW_RESEARCH_EDITION" == "true" ]]; then EDITION="-research"; fi

@@ -13,6 +13,10 @@ SPEC = Path(__file__).parents[2] / "aw.spec"
 
 def _run_spec(tmp_path, monkeypatch, *, research, rust):
     monkeypatch.chdir(tmp_path)
+    # Other spec tests may have imported the helper from their own cwd.
+    # Exercise its discovery from this unrelated build directory independently.
+    monkeypatch.delitem(sys.modules, "bundle_version", raising=False)
+    monkeypatch.setattr(sys, "path", [p for p in sys.path if not p.endswith("scripts/package")])
     monkeypatch.setenv("AW_RESEARCH_EDITION", "true" if research else "false")
     monkeypatch.setenv("APPLE_PERSONALID", "")
     for name in (
