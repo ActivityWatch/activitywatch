@@ -1774,6 +1774,10 @@ jobs:
     # bundle: v0.14.0b5-research shipped Linux/Windows zips without aw-server
     # and aw-qt crash-looped on a participant's machine. `release` needs this.
     name: Bundle E2E Tier 0 (${{ matrix.leg || matrix.os }}, ${{ matrix.app }})${{ needs.nightly-submodules.outputs.latest == 'true' && ' [latest submodules]' || '' }}
+    env:
+      # Full PR runs are the release dress rehearsal, including activity,
+      # browser/extension provisioning and restart persistence, not just boot.
+      TIER1_ENABLED: ${{ github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/') || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
     needs: [nightly-submodules, build-qt, build-qt-manylinux-2-28, build-tauri]
     if: >-
       !cancelled()
@@ -1828,7 +1832,7 @@ jobs:
       - name: Install the Linux ARM browser
         # Chrome for Testing has no Linux ARM build. Playwright distributes
         # Chromium for arm64, so the bundled-web-UI check needs no image default.
-        if: runner.os == 'Linux' && runner.arch == 'ARM64' && (github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/'))
+        if: runner.os == 'Linux' && runner.arch == 'ARM64' && env.TIER1_ENABLED == 'true'
         run: |
           python3 -m pip install playwright==1.58.0
           python3 -m playwright install --with-deps chromium
@@ -1842,7 +1846,7 @@ jobs:
         # Tier 1 on Linux also loads the latest published aw-watcher-web
         # against the bundled server. Branded Chrome ignores --load-extension
         # since 137, so this uses Chrome for Testing (no Linux ARM build).
-        if: runner.os == 'Linux' && runner.arch == 'X64' && (github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/'))
+        if: runner.os == 'Linux' && runner.arch == 'X64' && env.TIER1_ENABLED == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -1921,7 +1925,7 @@ jobs:
             find dist -type f | sort
             exit 1
           fi
-          # Tier 1 (tags and nightly): also drive window focus changes and an
+          # Tier 1 (tags, nightly and ci:full PRs): also drive window focus changes and an
           # input/idle/input schedule, and check the watcher buckets. Linux
           # covers Qt and Tauri (aw-awatcher). It also opens the bundled web UI
           # in the runner's headless Chrome and requires the Buckets page to
@@ -1937,7 +1941,7 @@ jobs:
           # event recorded before shutdown back (data lost or a database broken
           # on exit; Windows force-kills, so this also covers a hard stop).
           tier1=()
-          if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_REF" == refs/tags/* ]]; then
+          if [[ "$TIER1_ENABLED" == true ]]; then
             if [[ "$RUNNER_OS" == macOS && "$APP" == tauri ]]; then
               tier1=(--drive-afk 20 --check-web-ui --restart-check)
             else

@@ -3,6 +3,7 @@
 import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -100,6 +101,33 @@ def test_linux_arm_tier1_provisions_its_browser():
     assert "runner.arch == 'ARM64'" in browser["if"]
     assert "install --with-deps chromium" in browser["run"]
     assert "AW_E2E_BROWSER=" in browser["run"]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("runner,app", [("Linux", "qt"), ("Linux", "tauri"), ("macOS", "qt"), ("macOS", "tauri"), ("Windows", "tauri")])
+def test_tier1_ci_full_drives_activity_and_restart(enabled, runner, app):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+    job = workflow["jobs"]["e2e-tier0"]
+    condition = job.get("env", {}).get("TIER1_ENABLED", "")
+    assert "github.event_name == 'schedule'" in condition
+    assert "startsWith(github.ref, 'refs/tags/')" in condition
+    assert "github.event_name == 'pull_request'" in condition
+    assert "contains(github.event.pull_request.labels.*.name, 'ci:full')" in condition
+    for name in ("Install the Linux ARM browser", "Fetch the browser extension and a browser that loads it"):
+        step = next(s for s in job["steps"] if s.get("name") == name)
+        assert "env.TIER1_ENABLED == 'true'" in step["if"]
+    boot = next(s["run"] for s in job["steps"] if s.get("name") == "Boot each bundle")
+    script = "tier1=()" + boot.split("tier1=()", 1)[1].split("version=()", 1)[0]
+    result = subprocess.run(
+        ["bash", "-euc", script + '\nprintf "%s\\n" "${tier1[@]}"'],
+        env={"TIER1_ENABLED": str(enabled).lower(), "RUNNER_OS": runner, "APP": app,
+             "GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF": "refs/pull/1602/merge"},
+        capture_output=True, text=True, check=True,
+    )
+    expected = ["--drive-afk", "20", "--check-web-ui", "--restart-check"]
+    if not (runner == "macOS" and app == "tauri"):
+        expected = ["--drive-windows", "10"] + expected
+    assert result.stdout.split() == (expected if enabled else [])
 
 
 def test_apprun_edits_trigger_the_harness_tests():
