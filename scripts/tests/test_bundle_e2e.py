@@ -69,6 +69,32 @@ def test_research_bundle_may_report_its_edition_suffix(reported, edition, ok):
     assert e2e.version_matches(reported, "v0.14.4b3", edition) is ok
 
 
+# The exact --expect-version each release.yml leg passes on a tag, paired with
+# what that leg's bundled servers report. Qt legs strip "-research"; the Tauri
+# research leg may pass the full tag, because aw-tauri embeds it (AW_VERSION).
+@pytest.mark.parametrize(
+    "leg,expected,reported,edition",
+    [
+        ("standard qt", "v0.14.4b3", "v0.14.4b3", "standard"),
+        ("standard tauri", "v0.14.4b3", "v0.14.4b3", "standard"),
+        ("research qt", "v0.14.4b3", "v0.14.4b3", "research"),
+        ("research tauri, stripped tag", "v0.14.4b3", "v0.14.4b3-research", "research"),
+        ("research tauri, full tag", "v0.14.4b3-research", "v0.14.4b3-research", "research"),
+        ("research tauri, full tag, plain server", "v0.14.4b3-research", "v0.14.4b3", "research"),
+    ],
+)
+def test_workflow_expect_version_matches_each_leg(leg, expected, reported, edition):
+    assert e2e.version_matches(reported, expected, edition), leg
+    # A stale server still fails on every leg, whichever form was passed.
+    stale = reported.replace("b3", "b2")
+    assert not e2e.version_matches(stale, expected, edition), leg
+
+
+def test_full_research_tag_does_not_relax_standard_bundles():
+    assert not e2e.version_matches("v0.14.4b3", "v0.14.4b3-research", "standard")
+    assert not e2e.version_matches("v0.14.4b3-research", "v0.14.4b3", "standard")
+
+
 def test_b5_missing_server_log_line_is_a_failure():
     log = (
         "2026-12-09 11:52:40 [INFO ]: Starting module aw-watcher-afk  (aw_qt.manager:214)\n"

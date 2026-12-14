@@ -104,13 +104,19 @@ def version_matches(reported: str, expected: str, edition: str = "standard") -> 
 
     A research bundle may report its edition suffix: aw-tauri compiles the
     original tag (`v0.14.4-research`) into the embedded server, while the Qt
-    bundle's servers report the plain version. A standard bundle must match
-    exactly, so a research build shipped as standard still fails.
+    bundle's servers report the plain version. The caller may pass either the
+    full tag or the stripped one, so for research bundles both sides drop the
+    suffix. A standard bundle must match exactly, so a research build shipped
+    as standard still fails.
     """
-    got = normalize_version(reported)
-    if edition == "research" and got.endswith("-research"):
-        got = got[: -len("-research")]
-    return got == normalize_version(expected)
+    got, want = normalize_version(reported), normalize_version(expected)
+    if edition == "research":
+        got, want = _strip_research(got), _strip_research(want)
+    return got == want
+
+
+def _strip_research(version: str) -> str:
+    return version[: -len("-research")] if version.endswith("-research") else version
 
 
 def _extract_zip(archive: Path, dest: Path) -> None:
