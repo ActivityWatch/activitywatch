@@ -1832,14 +1832,27 @@ jobs:
       - name: Install the Linux ARM browser
         # Chrome for Testing has no Linux ARM build. Playwright distributes
         # Chromium for arm64, so the bundled-web-UI check needs no image default.
+        # Its headless shell, not the full build: the full Chrome for Testing
+        # 145 that Playwright 1.58 ships never returns from --dump-dom, even
+        # for a data: URL (every --headless/--timeout variant hangs; the 145
+        # headless shell and full Chrome 159 dump the same page).
+        # chromium.executable_path names the full build, and the shell's file
+        # name differs by arch (x64 chrome-headless-shell, arm64 headless_shell).
         if: runner.os == 'Linux' && runner.arch == 'ARM64' && env.TIER1_ENABLED == 'true'
         run: |
           python3 -m pip install playwright==1.58.0
-          python3 -m playwright install --with-deps chromium
+          python3 -m playwright install --with-deps --only-shell chromium
           python3 - <<'PY' >> "$GITHUB_ENV"
-          from playwright.sync_api import sync_playwright
-          with sync_playwright() as p:
-              print(f"AW_E2E_BROWSER={p.chromium.executable_path}")
+          import glob, os, sys
+          root = os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or os.path.expanduser("~/.cache/ms-playwright")
+          found = sorted(
+              p
+              for name in ("chrome-headless-shell", "headless_shell")
+              for p in glob.glob(f"{root}/chromium_headless_shell-*/*/{name}")
+          )
+          if len(found) != 1:
+              sys.exit(f"expected one Playwright headless shell under {root}, found {found}")
+          print(f"AW_E2E_BROWSER={found[0]}")
           PY
 
       - name: Fetch the browser extension and a browser that loads it

@@ -1,6 +1,7 @@
 """The release job must publish bundles only, not the e2e reports it downloads."""
 
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -99,8 +100,40 @@ def test_linux_arm_tier1_provisions_its_browser():
     browser = next(step for step in steps if step.get("name") == "Install the Linux ARM browser")
     assert "runner.os == 'Linux'" in browser["if"]
     assert "runner.arch == 'ARM64'" in browser["if"]
-    assert "install --with-deps chromium" in browser["run"]
+    # The headless shell: Playwright 1.58's full Chrome for Testing 145 never
+    # returns from --dump-dom, so the web UI check timed out on every ARM run.
+    assert "install --with-deps --only-shell chromium" in browser["run"]
+    assert "chromium.executable_path" not in browser["run"]
     assert "AW_E2E_BROWSER=" in browser["run"]
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "chromium_headless_shell-1208/chrome-headless-shell-linux64/chrome-headless-shell",  # x64
+        "chromium_headless_shell-1208/chrome-linux/headless_shell",  # arm64
+    ],
+)
+def test_linux_arm_browser_step_exports_the_headless_shell(tmp_path, layout):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+    steps = workflow["jobs"]["e2e-tier0"]["steps"]
+    run = next(step for step in steps if step.get("name") == "Install the Linux ARM browser")["run"]
+    script = run.split("<<'PY' >> \"$GITHUB_ENV\"\n", 1)[1].rsplit("\nPY", 1)[0]
+    browsers = tmp_path / "ms-playwright"
+    shell = browsers / layout
+    shell.parent.mkdir(parents=True)
+    shell.write_text("")
+    # The full build sits beside it after a plain install; it must not be picked.
+    (browsers / "chromium-1208" / "chrome-linux").mkdir(parents=True)
+    (browsers / "chromium-1208" / "chrome-linux" / "chrome").write_text("")
+    env = {"PLAYWRIGHT_BROWSERS_PATH": str(browsers), "PATH": "/usr/bin:/bin"}
+    result = subprocess.run([sys.executable, "-I", "-c", script], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"AW_E2E_BROWSER={shell}\n"
+
+    shell.unlink()
+    result = subprocess.run([sys.executable, "-I", "-c", script], env=env, capture_output=True, text=True)
+    assert result.returncode != 0 and "expected one Playwright headless shell" in result.stderr
 
 
 @pytest.mark.parametrize("enabled", [False, True])
