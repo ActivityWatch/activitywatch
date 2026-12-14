@@ -60,7 +60,7 @@ from collections import defaultdict
 from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 STANDARD_PORT = 5600
 RESEARCH_PORT = 5667
@@ -1060,6 +1060,32 @@ def poll_checked_events(base: str, bucket_id: str, driver_log, check, wait: floa
 
 WEB_PAGE_TITLES = ("aw-e2e-web-alpha", "aw-e2e-web-beta", "aw-e2e-web-gamma")
 WEB_BUCKET_PREFIX = "aw-watcher-web-"
+WEB_WARMUP_TITLE = "aw-e2e-web-warmup"
+# The harness creates this file in the page root to release the warm-up page.
+WEB_START_FILE = "start"
+
+
+def warmup_page(next_page: str, tick: float = 0.5) -> str:
+    """A page that retitles itself every `tick` seconds until WEB_START_FILE exists, then opens `next_page`.
+
+    The browser's first page usually loads before a freshly installed
+    aw-watcher-web's service worker registers its tab listeners, so only the
+    extension's one-shot initial heartbeat can record it. aw-watcher-web 0.6.0
+    sometimes never sends that heartbeat: it reads `enabled`, then subscribes
+    to storage changes, and can miss the install-time enable in between
+    (reproduced in about 1 of 4 starts under CPU contention; CI lost the first
+    page that way). Every retitle is a tab update the extension heartbeats, so
+    this page is recorded as soon as the extension is listening, enabled and
+    knows the server's hostname, whatever order its startup took.
+    """
+    return (
+        f"<!doctype html><html><head><title>{WEB_WARMUP_TITLE}</title></head><body><h1>{WEB_WARMUP_TITLE}</h1>"
+        "<script>let n = 0; setInterval(async () => {"
+        f" document.title = '{WEB_WARMUP_TITLE} ' + (++n);"
+        f" try {{ if ((await fetch('{WEB_START_FILE}', {{cache: 'no-store'}})).ok) location.href = '{next_page}' }}"
+        " catch (e) {}"
+        f" }}, {int(tick * 1000)})</script></body></html>\n"
+    )
 
 
 class _QuietHandler(http.server.SimpleHTTPRequestHandler):
@@ -1069,14 +1095,19 @@ class _QuietHandler(http.server.SimpleHTTPRequestHandler):
 
 def serve_pages(
     root: Path, titles: Sequence[str], dwell: float = 0,
-    visits: Optional[Dict[str, float]] = None,
+    visits: Optional[Dict[str, float]] = None, warmup: bool = False,
 ) -> Tuple[http.server.ThreadingHTTPServer, Dict[str, str]]:
     """Serve one static page per title on an ephemeral localhost port; returns (server, {title: url}).
 
     With `dwell`, each page navigates to the next after `dwell` seconds, in the
     same tab: a URL change in the active tab is what the extension records.
+    With `warmup`, the first entry of the result is a warmup_page that opens
+    the first title once WEB_START_FILE exists in `root`.
     """
     root.mkdir(parents=True, exist_ok=True)
+    (root / WEB_START_FILE).unlink(missing_ok=True)
+    if warmup:
+        (root / f"{WEB_WARMUP_TITLE}.html").write_text(warmup_page(f"{titles[0]}.html"))
     for i, title in enumerate(titles):
         nxt = titles[i + 1] if i + 1 < len(titles) else None
         script = (
@@ -1096,7 +1127,8 @@ def serve_pages(
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(root)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     port = server.server_address[1]
-    return server, {t: f"http://127.0.0.1:{port}/{t}.html" for t in titles}
+    served = ((WEB_WARMUP_TITLE,) if warmup else ()) + tuple(titles)
+    return server, {t: f"http://127.0.0.1:{port}/{t}.html" for t in served}
 
 
 # The Chrome Web Store ID of aw-watcher-web. aw-server-rust's CORS allows only
@@ -1172,27 +1204,57 @@ def extension_browser_args(browser: str, extension: Path, profile: Path) -> List
         "--no-sandbox",
         f"--disable-extensions-except={extension}",
         f"--load-extension={extension}",
+        # Copies console messages, including the extension service worker's
+        # ("Sending heartbeat ...", "Ignoring heartbeat ..."), into browser-output.log.
+        "--enable-logging=stderr",
+        "--v=0",
     ]
+
+
+class Warmup(NamedTuple):
+    url: str  # the warmup_page, opened at launch
+    ready: Callable[[], bool]  # whether the extension has recorded it
+    start: Path  # WEB_START_FILE in the page root; creating it releases the page
+
+
+class WarmupTimeout(Exception):
+    pass
 
 
 def drive_web_extension(
     browser: str, extension: Path, workdir: Path, urls: Dict[str, str], dwell: float,
-    visits: Dict[str, float], startup_timeout: float = 60,
+    visits: Dict[str, float], startup_timeout: float = 60, warmup: Optional[Warmup] = None,
 ) -> List[Dict[str, object]]:
     """Open the first page in one headful profile with the extension loaded; the pages chain themselves.
 
     The launch installs the extension (Chromium builds enable collection on
-    install). Each page navigates to the next after `dwell` seconds in the same
-    tab (see serve_pages). Wait for observed page requests, with a separate
-    startup deadline, then leave the last page open for its dwell time.
+    install). With `warmup`, the browser opens the warm-up page instead and the
+    measured pages start only once `warmup.ready()` says the extension recorded
+    it (WarmupTimeout after `startup_timeout`), so no measured page races the
+    extension's startup. Each page navigates to the next after `dwell` seconds
+    in the same tab (see serve_pages). Wait for observed page requests, with a
+    separate startup deadline, then leave the last page open for its dwell time.
     The browser is stopped before returning.
     """
     args = extension_browser_args(browser, extension, workdir / "extension-browser-profile")
     log_path = workdir / "browser-output.log"
     items = list(urls.items())
     with open(log_path, "ab") as log:
-        proc = subprocess.Popen(args + [items[0][1]], stdout=log, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(args + [warmup.url if warmup else items[0][1]], stdout=log, stderr=subprocess.STDOUT)
         try:
+            if warmup:
+                deadline = time.monotonic() + startup_timeout
+                while not warmup.ready():
+                    if proc.poll() is not None:
+                        raise SetupError(f"browser exited {proc.returncode} during the extension drive; see {log_path}")
+                    if time.monotonic() >= deadline:
+                        raise WarmupTimeout(
+                            f"the extension recorded no event for the warm-up page within {startup_timeout:.0f}s "
+                            "(did the browser load the extension? branded Chrome ignores --load-extension; "
+                            f"its console is in {log_path})"
+                        )
+                    time.sleep(0.5)
+                warmup.start.touch()
             deadline = time.monotonic() + startup_timeout
             started = False
             paths = [urllib.parse.urlparse(url).path for _, url in items]
@@ -1239,6 +1301,24 @@ def check_web_events(events: Sequence[Dict[str, object]], driver_log: Sequence[D
     return failures
 
 
+def web_bucket_with_url(base: str, hostname: Optional[str], url: str) -> Optional[str]:
+    """The aw-watcher-web bucket for `hostname` that holds an event for `url`, if any.
+
+    aw-watcher-web suffixes its bucket with the hostname it fetches from the
+    server's /info. A heartbeat sent before that lookup finishes lands in a
+    bucket without the suffix (reproduced with aw-watcher-web 0.6.0 right
+    after install), so only the suffixed bucket counts: an event there means
+    later heartbeats go there too.
+    """
+    for b in sorted(get_json(f"{base}/buckets/")):
+        if not b.startswith(WEB_BUCKET_PREFIX) or (hostname and not b.endswith(f"_{hostname}")):
+            continue
+        events = get_json(f"{base}/buckets/{urllib.parse.quote(b)}/events?limit=100")
+        if any(isinstance(e.get("data"), dict) and e["data"].get("url") == url for e in events):
+            return b
+    return None
+
+
 def web_extension_activity(
     base: str, extension: Path, workdir: Path, dwell: float, wait: float = 60
 ) -> Dict[str, object]:
@@ -1260,31 +1340,38 @@ def web_extension_activity(
         except (ValueError, IndexError) as e:
             raise SetupError(f"invalid store CRX {crx}: {e}") from e
     extension = keyed_extension(extension, workdir / "web-extension", key)
+    report: Dict[str, object] = {"browser": browser, "store_id_key": key is not None, "driver_log": []}
+    hostname = get_json(f"{base}/info").get("hostname")
     visits: Dict[str, float] = {}
-    server, urls = serve_pages(workdir / "web-pages", WEB_PAGE_TITLES, dwell, visits)
+    root = workdir / "web-pages"
+    server, urls = serve_pages(root, WEB_PAGE_TITLES, dwell, visits, warmup=True)
+    warmup_url = urls.pop(WEB_WARMUP_TITLE)
+    found: List[str] = []
+
+    def ready() -> bool:
+        bucket = web_bucket_with_url(base, hostname, warmup_url)
+        found[:] = [bucket] if bucket else []
+        return bucket is not None
+
     try:
-        driver_log = drive_web_extension(browser, extension, workdir, urls, dwell, visits)
+        driver_log = drive_web_extension(
+            browser, extension, workdir, urls, dwell, visits,
+            startup_timeout=wait, warmup=Warmup(warmup_url, ready, root / WEB_START_FILE),
+        )
+    except WarmupTimeout as e:
+        report["failures"] = [str(e)]
+        return report
     finally:
         server.shutdown()
         server.server_close()
-    report: Dict[str, object] = {"browser": browser, "store_id_key": key is not None, "driver_log": driver_log}
-    deadline = time.monotonic() + wait
-    bucket_ids: List[str] = []
-    while not bucket_ids:
-        bucket_ids = sorted(b for b in get_json(f"{base}/buckets/") if b.startswith(WEB_BUCKET_PREFIX))
-        if bucket_ids or time.monotonic() >= deadline:
-            break
-        time.sleep(2)
-    if not bucket_ids:
-        report["failures"] = [
-            (
-                f"no {WEB_BUCKET_PREFIX}* bucket within {wait:.0f}s of the drive (did the browser load the extension? "
-                "branded Chrome ignores --load-extension; see browser-output.log)"
-            )
-        ]
-        return report
-    report["bucket"] = bucket_ids[0]
-    events, failures = poll_checked_events(base, bucket_ids[0], driver_log, check_web_events, wait=wait)
+    report["driver_log"] = driver_log
+    report["bucket"] = bucket = found[0]
+    # A bucket without the hostname suffix is aw-watcher-web's first heartbeat
+    # racing its hostname lookup after install; recorded, not failed (upstream).
+    others = sorted(b for b in get_json(f"{base}/buckets/") if b.startswith(WEB_BUCKET_PREFIX) and b != bucket)
+    if others:
+        report["other_buckets"] = others
+    events, failures = poll_checked_events(base, bucket, driver_log, check_web_events, wait=wait)
     report["event_count"] = len(events)
     report["events"] = [
         {"timestamp": e.get("timestamp"), "duration": e.get("duration"),
