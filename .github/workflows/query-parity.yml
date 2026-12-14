@@ -19,10 +19,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   query-parity:
     name: aw-server vs aw-server-rust
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
 
@@ -41,17 +46,10 @@ jobs:
           toolchain: stable
 
       - name: Cache cargo build
-        uses: actions/cache@v6
-        env:
-          cache-name: query-parity-cargo
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            aw-server-rust/target
-          key: ${{ runner.os }}-${{ env.cache-name }}-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('aw-server-rust/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ env.cache-name }}-${{ steps.toolchain.outputs.cachekey }}-
+          workspaces: 'aw-server-rust -> target'
+          shared-key: 'query-parity'
 
       # Release build: the shipped binary, and debug_assert!s in the
       # transforms would otherwise change behaviour on unsorted input.

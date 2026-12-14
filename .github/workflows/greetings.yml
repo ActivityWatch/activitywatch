@@ -1,6 +1,10 @@
 name: Greetings
 
-on: [issues, pull_request]
+on:
+  issues:
+    types: [opened]
+  pull_request:
+    types: [opened]
 
 permissions:
   issues: write
@@ -9,6 +13,7 @@ permissions:
 jobs:
   greeting:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     if: github.repository_owner == 'ActivityWatch'  # don't run on forks
     steps:
     - uses: actions/first-interaction@v3
