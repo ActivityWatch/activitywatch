@@ -59,8 +59,12 @@ def make_tree(tmp_path: Path, version: str) -> Path:
     return root
 
 
-def run_package_deb(tmp_path: Path, root: Path) -> subprocess.CompletedProcess[str]:
+def run_package_deb(
+    tmp_path: Path, root: Path, source_date_epoch: str | None = "1700000000"
+) -> subprocess.CompletedProcess[str]:
     env = {"PATH": f"{tmp_path / 'bin'}:/usr/bin:/bin", "HOME": str(tmp_path)}
+    if source_date_epoch is not None:
+        env["SOURCE_DATE_EPOCH"] = source_date_epoch
     return subprocess.run(
         ["bash", "scripts/package/package-deb.sh"],
         cwd=root,
@@ -85,9 +89,9 @@ def control_version(root: Path, pkgdir: str) -> str:
         ("v0.14.0b5", "0.14.0~b5"),
         ("v0.14.0rc1", "0.14.0~rc1"),
         ("v0.14.0a2", "0.14.0~a2"),
-        ("v0.14.0b5.dev-abc1234", "0.14.0~b5.dev-abc1234"),
+        ("v0.14.0b5.dev-abc1234", "0.14.0~b5.dev+1700000000.abc1234"),
         # A dev build after a final tag is newer than that release: no tilde.
-        ("v0.14.0.dev-abc1234", "0.14.0.dev-abc1234"),
+        ("v0.14.0.dev-abc1234", "0.14.0.dev+1700000000.abc1234"),
         ("v0.14.0b5-research", "0.14.0~b5"),
     ],
 )
@@ -122,6 +126,67 @@ def test_upgrade_ordering(tmp_path: Path, older: str, newer: str) -> None:
         versions.append(control_version(root, f"activitywatch_{plain}"))
     cmp = subprocess.run(["dpkg", "--compare-versions", versions[0], "lt", versions[1]])
     assert cmp.returncode == 0, f"{versions[0]} should sort below {versions[1]}"
+
+
+def _dev_version(tmp_path: Path, tag: str, epoch: str) -> str:
+    root = make_tree(tmp_path, tag)
+    result = run_package_deb(tmp_path, root, source_date_epoch=epoch)
+    assert result.returncode == 0, result.stderr
+    return control_version(root, f"activitywatch_{tag.removeprefix('v')}")
+
+
+@pytest.mark.skipif(shutil.which("dpkg") is None, reason="needs dpkg")
+@pytest.mark.parametrize(
+    ("older", "newer"),
+    [
+        # The newer build's hash sorts lower; commit time must decide.
+        ("v0.14.0.dev-abc1234", "v0.14.0.dev-0aa5678"),
+        ("v0.14.0b5.dev-fff0000", "v0.14.0b5.dev-0000fff"),
+    ],
+)
+def test_dev_builds_sort_by_commit_time(tmp_path: Path, older: str, newer: str) -> None:
+    old = _dev_version(tmp_path / "old", older, "1700000000")
+    new = _dev_version(tmp_path / "new", newer, "1700000600")
+    cmp = subprocess.run(["dpkg", "--compare-versions", old, "lt", new])
+    assert cmp.returncode == 0, f"{old} should sort below {new}"
+
+
+@pytest.mark.skipif(shutil.which("dpkg") is None, reason="needs dpkg")
+def test_dev_build_upgrades_from_hash_revision_scheme(tmp_path: Path) -> None:
+    # Nightlies built before this change carried the hash as the revision.
+    new = _dev_version(tmp_path, "v0.14.0.dev-0aa5678", "1700000000")
+    cmp = subprocess.run(
+        ["dpkg", "--compare-versions", "1:0.14.0.dev-fff0000", "lt", new]
+    )
+    assert cmp.returncode == 0, f"1:0.14.0.dev-fff0000 should sort below {new}"
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_dev_version_uses_commit_time_without_source_date_epoch(tmp_path: Path) -> None:
+    root = make_tree(tmp_path, "v0.14.0.dev-abc1234")
+    git_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+        "GIT_COMMITTER_DATE": "@1712345678 +0000",
+        "GIT_AUTHOR_DATE": "@1712345678 +0000",
+    }
+    for args in (["init", "-q"], ["add", "scripts"], ["commit", "-qm", "x"]):
+        subprocess.run(["git", *args], cwd=root, env=git_env, check=True)
+    result = run_package_deb(tmp_path, root, source_date_epoch=None)
+    assert result.returncode == 0, result.stderr
+    version = control_version(root, "activitywatch_0.14.0.dev-abc1234")
+    assert version == "1:0.14.0.dev+1712345678.abc1234"
+
+
+def test_dev_version_without_commit_time_fails(tmp_path: Path) -> None:
+    root = make_tree(tmp_path, "v0.14.0.dev-abc1234")
+    result = run_package_deb(tmp_path, root, source_date_epoch=None)
+    assert result.returncode != 0
+    assert "no commit time" in result.stderr
 
 
 @pytest.mark.skipif(shutil.which("dpkg") is None, reason="needs dpkg")

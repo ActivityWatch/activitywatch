@@ -26,7 +26,22 @@ fi
 # Keep epoch 1 on ALL future builds: it migrates users from the old, incorrectly
 # ordered epoch-0 beta versions (e.g. 0.14.4b1) to both the next beta and final.
 # The epoch is control metadata only; staging and download names stay unchanged.
-DEB_VERSION="1:$(echo "$VERSION_NUM" | sed -E 's/^([0-9]+(\.[0-9]+)*)(a|b|rc)([0-9])/\1~\3\4/')"
+DEB_UPSTREAM="$(echo "$VERSION_NUM" | sed -E 's/^([0-9]+(\.[0-9]+)*)(a|b|rc)([0-9])/\1~\3\4/')"
+# dpkg splits a version at its last hyphen, so ".dev-<hash>" would make the
+# hash the Debian revision and order two nightlies by hash. Put the commit
+# time ahead of the hash instead (0.14.0.dev+<unix-time>.<hash>): newer
+# commits sort higher. SOURCE_DATE_EPOCH overrides the commit time.
+if [[ $DEB_UPSTREAM =~ ^(.*)\.dev-([0-9a-z]+)$ ]]; then
+    DEV_BASE="${BASH_REMATCH[1]}"
+    DEV_HASH="${BASH_REMATCH[2]}"
+    DEV_TIME="${SOURCE_DATE_EPOCH:-$(git -C "$SCRIPT_DIR" log -1 --format=%ct 2>/dev/null || true)}"
+    if [[ ! $DEV_TIME =~ ^[0-9]+$ ]]; then
+        echo "Cannot order dev build $VERSION: no commit time (set SOURCE_DATE_EPOCH)" >&2
+        exit 1
+    fi
+    DEB_UPSTREAM="${DEV_BASE}.dev+${DEV_TIME}.${DEV_HASH}"
+fi
+DEB_VERSION="1:${DEB_UPSTREAM}"
 echo "Version (with v): $VERSION"
 echo "Version (without v): $VERSION_NUM"
 echo "Debian version: $DEB_VERSION"
