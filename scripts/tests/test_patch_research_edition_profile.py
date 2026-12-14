@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 from string import Template
+from typing import get_type_hints
 
 import pytest
 
@@ -116,6 +117,46 @@ def test_ambiguous_token_fails_closed(tmp_path: Path):
 
     with pytest.raises(patcher.PatchError, match="found 2"):
         patcher.apply_patches(root, patches, check=False)
+
+
+def test_patch_type_hints_resolve():
+    assert get_type_hints(patcher.Patch)["counts"] == tuple[int, ...]
+
+
+@pytest.mark.parametrize("copies", [1, 2])
+def test_declared_multi_site_patch_rewrites_every_copy(tmp_path: Path, copies: int):
+    rel = "aw-qt/aw_qt/config.py"
+    file_path = tmp_path / rel
+    file_path.parent.mkdir(parents=True)
+    file_path.write_text(
+        "".join(
+            f"{' ' * indent}default_port = 5666 if is_testing(profile) else 5600\n"
+            for indent in (4, 12)[:copies]
+        ),
+        encoding="utf-8",
+    )
+    patch = next(p for p in patcher.PORT_PATCHES_QT if p.path == rel)
+
+    applied = patcher.apply_patches(tmp_path, [patch], check=False)
+
+    assert applied == [f"{rel}: {patch.why}"]
+    text = file_path.read_text(encoding="utf-8")
+    assert "else 5600" not in text
+    assert text.count("else 5667") == copies
+
+
+def test_declared_multi_site_patch_fails_closed_on_a_third_copy(tmp_path: Path):
+    rel = "aw-qt/aw_qt/config.py"
+    file_path = tmp_path / rel
+    file_path.parent.mkdir(parents=True)
+    file_path.write_text(
+        "default_port = 5666 if is_testing(profile) else 5600\n" * 3,
+        encoding="utf-8",
+    )
+    patch = next(p for p in patcher.PORT_PATCHES_QT if p.path == rel)
+
+    with pytest.raises(patcher.PatchError, match="found 3"):
+        patcher.apply_patches(tmp_path, [patch], check=False)
 
 
 def test_nothing_written_when_one_site_fails(tmp_path: Path):
@@ -307,6 +348,19 @@ def test_windows_installer_is_a_separate_product(tmp_path: Path, target: str):
     for line in ("{autoprograms}", "{autodesktop}", "{userstartup}"):
         assert f'Name: "{line}\\{{#MyAppName}}"' in text
     assert "UninstallDisplayName={#MyAppName}\n" in text
+
+
+def test_windows_research_upgrade_removes_only_the_obsolete_server(tmp_path: Path):
+    rel = WINDOWS_REAL_FILES["qt"]
+    standard = (_repo_root() / rel).read_text(encoding="utf-8")
+    assert "\n[InstallDelete]\n" not in standard
+
+    research = _patch_real_file(tmp_path, rel, patcher.WINDOWS_PATCHES_QT)
+    section = research.split("\n[InstallDelete]\n", 1)[1].split("\n[", 1)[0]
+    entries = [line for line in section.splitlines() if line.startswith("Type:")]
+    # Delete the obsolete program directory only, not the install root or
+    # participant databases/configuration under their user-data directories.
+    assert entries == ['Type: filesandordirs; Name: "{app}\\aw-server"']
 
 
 def test_windows_research_installers_do_not_collide_with_each_other(tmp_path: Path):
@@ -647,3 +701,49 @@ def test_tauri_autostart_uses_distinct_app_name_for_research_build(tmp_path: Pat
     assert "profile::BUILD_PROFILE != profile::DEFAULT_PROFILE" in after_lib
     assert '"aw-tauri-{}-edition"' in after_lib
     assert 'format!("aw-tauri-{}", profile::BUILD_PROFILE)' not in after_lib
+
+
+def test_research_legacy_import_is_enabled_for_the_research_profile(tmp_path: Path):
+    """Redirecting the DB alone is ineffective while startup only imports default."""
+    rel = "aw-server-rust/aw-server/src/main.rs"
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    # Independent startup fixture from the pinned aw-server-rust main.rs.
+    path.write_text(
+        '    let auto_legacy_import = opts.dbpath.is_none() && profile == "default";\n',
+        encoding="utf-8",
+    )
+    relevant = [
+        p for p in patcher.PROFILE_PATCHES_QT
+        if p.path == rel and "let auto_legacy_import" in p.old
+    ]
+    patcher.apply_patches(tmp_path, relevant)
+    assert path.read_text(encoding="utf-8") == (
+        '    // The research build imports only its own Python database.\n'
+        '    let auto_legacy_import = opts.dbpath.is_none() && profile == "research";\n'
+    )
+
+
+def test_research_skips_the_default_database_recovery_probe(tmp_path: Path):
+    """Research must not resolve or open the standard install's database.
+
+    migrated_v0140_default_database() creates ~/.local/share/activitywatch and
+    reads the default profile's sqlite.db; enabling auto_legacy_import for
+    research would otherwise run it (found by the bundle E2E gate, #1598).
+    """
+    rel = "aw-server-rust/aw-server/src/main.rs"
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    # Independent startup fixture from the pinned aw-server-rust main.rs.
+    path.write_text(
+        "    let recover_v0140_import = auto_legacy_import && dirs::migrated_v0140_default_database();\n",
+        encoding="utf-8",
+    )
+    relevant = [
+        p for p in patcher.PROFILE_PATCHES_QT
+        if p.path == rel and "recover_v0140_import" in p.old
+    ]
+    patcher.apply_patches(tmp_path, relevant)
+    text = path.read_text(encoding="utf-8")
+    assert "migrated_v0140_default_database" not in text
+    assert "    let recover_v0140_import = false;\n" in text
