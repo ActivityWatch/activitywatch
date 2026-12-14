@@ -593,13 +593,16 @@ def check_web_ui_dom(dom: str, bucket_ids: Sequence[str]) -> List[str]:
     Visible text only: the server's static HTML already contains the <noscript>
     fallback and the bundle's script URLs, so a page whose JavaScript never ran
     would otherwise look fine.
+
+    The bucket ids identify the page, not its heading: aw-webui#1198 renamed
+    the "Buckets" heading and menu entry to "Data", and a check anchored on the
+    word "Buckets" then failed every bundle (both servers, every OS) with a
+    false "JavaScript did not run" while the page listed every bucket.
     """
     text = visible_text(dom)
     failures = []
-    if "Buckets" not in text:
-        failures.append("web UI did not render the Buckets page (the bundled JavaScript did not run)")
-    elif "Timeline" not in text:
-        failures.append("web UI rendered without its navigation menu")
+    if "Timeline" not in text:
+        failures.append("web UI did not render its app shell or navigation menu (the bundled JavaScript did not run)")
     missing = [b for b in bucket_ids if b not in text]
     if missing:
         failures.append(f"web UI Buckets page does not list: {', '.join(missing)}")
@@ -608,8 +611,8 @@ def check_web_ui_dom(dom: str, bucket_ids: Sequence[str]) -> List[str]:
 
 def render_web_ui(
     browser: str, server_url: str, bucket_ids: Sequence[str], profile: Path, budget_ms: int, timeout: float
-) -> Tuple[List[str], str]:
-    """One headless render of the Buckets page: (failures, the browser's stderr tail)."""
+) -> Tuple[List[str], str, str]:
+    """One headless render of the Buckets page: (failures, the browser's stderr tail, the page's visible text)."""
     profile.mkdir(parents=True, exist_ok=True)
     cmd = [
         browser,
@@ -625,13 +628,13 @@ def render_web_ui(
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         err = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-        return [f"browser did not finish rendering the web UI in {timeout:.0f}s"], err.strip()[-1000:]
+        return [f"browser did not finish rendering the web UI in {timeout:.0f}s"], err.strip()[-1000:], ""
     except OSError as exc:
         raise SetupError(f"could not run the browser {browser}: {exc}") from exc
     err = (result.stderr or "").strip()[-1000:]
     if result.returncode != 0 or not result.stdout.strip():
-        return [f"browser exited {result.returncode} without a page: {err[-300:]}"], err
-    return check_web_ui_dom(result.stdout, bucket_ids), err
+        return [f"browser exited {result.returncode} without a page: {err[-300:]}"], err, ""
+    return check_web_ui_dom(result.stdout, bucket_ids), err, visible_text(result.stdout)[:500]
 
 
 def web_ui_check(
@@ -645,11 +648,9 @@ def web_ui_check(
 ) -> Dict[str, object]:
     """Open the bundled web UI in a real headless browser and read the page it renders.
 
-    A failed render is retried once in a fresh profile. On a fresh CI runner the
-    browser's first launch can blank or stall (seen on the first artifact of
-    Windows and Linux ARM legs, while the second artifact on the same runner
-    passed), so one retry separates a cold browser from a broken bundle; the
-    first attempt's failures and stderr stay in the report.
+    A failed render is retried once in a fresh profile, in case a cold browser
+    on a fresh CI runner blanks or stalls on its first launch; each failed
+    attempt's failures, stderr and visible page text stay in the report.
     """
     browser = browser or find_browser()
     if not browser:
@@ -659,10 +660,10 @@ def web_ui_check(
     failures: List[str] = []
     for attempt in range(1, max(1, attempts) + 1):
         profile = workdir / ("browser-profile" if attempt == 1 else f"browser-profile-{attempt}")
-        failures, err = render_web_ui(browser, server_url, bucket_ids, profile, budget_ms, timeout)
+        failures, err, page_text = render_web_ui(browser, server_url, bucket_ids, profile, budget_ms, timeout)
         if not failures:
             break
-        earlier.append({"attempt": attempt, "failures": failures, "stderr_tail": err})
+        earlier.append({"attempt": attempt, "failures": failures, "stderr_tail": err, "page_text": page_text})
     if earlier and not failures:
         report["retried"] = earlier
     elif earlier:
