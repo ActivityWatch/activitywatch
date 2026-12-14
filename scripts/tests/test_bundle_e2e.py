@@ -688,6 +688,92 @@ def test_appimage_shutdown_signals_the_app_not_the_runtime(tmp_path):
     assert result["entry_exited"] and result["surviving_children"] == []
 
 
+def _setpgrp_app_entry(tmp_path, module=False):
+    # Reproduces the CI failure on #1602's AppImage leg: the runtime forks aw-qt,
+    # aw-qt calls setpgrp() (so it leaves the runtime's process group), stops its
+    # modules on SIGTERM but keeps running (stuck in the no-system-tray dialog).
+    app = tmp_path / "app.py"
+    app.write_text(
+        "import os, pathlib, signal, subprocess, sys, time\n"
+        "os.setpgrp()\n"
+        "signal.signal(signal.SIGTERM, lambda *a: (pathlib.Path(sys.argv[1]) / 'stopped').touch())\n"
+        + ("subprocess.Popen(['sleep', '60'], preexec_fn=lambda: signal.signal(signal.SIGTERM, signal.SIG_IGN))\n" if module else "")
+        + "(pathlib.Path(sys.argv[1]) / 'ready').touch()\n"
+        "while True: time.sleep(0.1)\n"
+    )
+    entry = tmp_path / "app.AppImage"
+    entry.write_text(f'#!/bin/sh\n"{sys.executable}" "{app}" "{tmp_path}" &\nwait\n')
+    entry.chmod(0o755)
+    proc = e2e.launch(entry, "tauri", dict(os.environ), tmp_path / "out.log", gui=True)
+    deadline = time.monotonic() + 10
+    while not (tmp_path / "ready").exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert (tmp_path / "ready").exists(), (tmp_path / "out.log").read_text()
+    return proc
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+def test_appimage_shutdown_kills_an_app_that_left_the_runtimes_group(tmp_path):
+    proc = _setpgrp_app_entry(tmp_path)
+    (app_pid,) = e2e.children_of(proc.pid)
+    result = e2e.shutdown(proc, timeout=1, appimage=True)
+    assert (tmp_path / "stopped").exists()  # it got the SIGTERM, and ignored it
+    assert app_pid in result["process_groups"]
+    assert result["entry_exited"] is False and result["surviving_children"] == []
+    assert app_pid in result["killed"] and result["still_running"] == {}
+    assert not e2e.pid_exists(app_pid), "the app outlived shutdown() and would hold aw-qt's lock"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+def test_appimage_shutdown_sees_modules_in_the_apps_own_group(tmp_path):
+    proc = _setpgrp_app_entry(tmp_path, module=True)
+    result = e2e.shutdown(proc, timeout=1, appimage=True)
+    assert len(result["surviving_children"]) == 1, result
+    assert "sleep" in next(iter(result["surviving_commands"].values()))
+    assert result["still_running"] == {}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX processes")
+def test_restart_waits_for_the_previous_instance_and_names_it(tmp_path):
+    old = subprocess.Popen(["sleep", "60"])
+    try:
+        args = argparse.Namespace(shutdown_timeout=1, startup_timeout=1, no_gui=False, edition="standard")
+        result = e2e.restart_check(
+            tmp_path / "aw-qt", "qt", {}, tmp_path / "out.log", _free_port(), {"b": []}, args,
+            previous={"signalled": {old.pid: "aw-qt --verbose"}, "still_running": {}},
+        )
+        assert result["failures"] == [
+            f"previous instance still running 1s after SIGTERM and SIGKILL (PID {old.pid}: "
+            f"{e2e.process_names([old.pid])[old.pid]}); cannot restart"
+        ]
+        assert not (tmp_path / "out.log").exists()  # never launched on top of it
+    finally:
+        old.kill()
+        old.wait()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX processes")
+def test_restart_starts_once_the_previous_instance_is_gone(tmp_path, monkeypatch):
+    old = subprocess.Popen(["sleep", "0.3"])
+    launched = []
+
+    def fake_launch(*a, **k):
+        launched.append(e2e.pid_exists(old.pid) and old.poll() is None)
+        raise OSError("stop here")
+
+    monkeypatch.setattr(e2e, "launch", fake_launch)
+    args = argparse.Namespace(shutdown_timeout=5, startup_timeout=1, no_gui=False, edition="standard")
+    reaper = __import__("threading").Thread(target=old.wait)
+    reaper.start()
+    with pytest.raises(OSError):
+        e2e.restart_check(
+            tmp_path / "aw-qt", "qt", {}, tmp_path / "out.log", _free_port(), {"b": []}, args,
+            previous={"signalled": {old.pid: "aw-qt"}},
+        )
+    reaper.join()
+    assert launched == [False]
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux AppImage launcher")
 def test_packaged_qt_apprun_forwards_shutdown_to_the_app(tmp_path):
     import signal

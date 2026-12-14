@@ -404,6 +404,58 @@ def children_of(pid: int) -> List[int]:
     return parse_ps_groups(out, pid)
 
 
+def groups_members(pgids: Sequence[int]) -> List[int]:
+    """Live PIDs in any of the process groups `pgids` (one ps call)."""
+    out = subprocess.run(
+        ["ps", "-A", "-o", "pid=,pgid=,stat="], capture_output=True, text=True, check=True
+    ).stdout
+    return sorted({p for g in pgids for p in parse_ps_groups(out, g)})
+
+
+def parse_ps_pgids(ps_output: str) -> Dict[int, int]:
+    """`{pid: pgid}` from `ps -o pid=,pgid=` output."""
+    pgids: Dict[int, int] = {}
+    for line in ps_output.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            pgids[int(parts[0])] = int(parts[1])
+    return pgids
+
+
+def process_groups(pids: Sequence[int]) -> Dict[int, int]:
+    if not pids:
+        return {}
+    out = subprocess.run(
+        ["ps", "-o", "pid=,pgid=", "-p", ",".join(map(str, pids))], capture_output=True, text=True
+    ).stdout
+    return parse_ps_pgids(out)
+
+
+def pid_exists(pid: int) -> bool:
+    """True while `pid` exists at all, zombies included.
+
+    aw-qt's QLockFile treats a PID that kill(pid, 0) still finds as a running
+    instance, so a restart has to wait until this is False.
+    """
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # exists, owned by someone else
+    return True
+
+
+def wait_gone(pids: Sequence[int], timeout: float) -> List[int]:
+    """Wait up to `timeout` seconds for every PID to disappear; return those left."""
+    deadline = time.monotonic() + timeout
+    left = [p for p in pids if pid_exists(p)]
+    while left and time.monotonic() < deadline:
+        time.sleep(0.1)
+        left = [p for p in left if pid_exists(p)]
+    return left
+
+
 def parse_ps_names(ps_output: str) -> Dict[int, str]:
     """`{pid: command}` from `ps -o pid=,args=` output."""
     names: Dict[int, str] = {}
@@ -1559,14 +1611,37 @@ def restart_check(
     port: int,
     before: Dict[str, List[PersistedEvent]],
     args: argparse.Namespace,
+    previous: Optional[Dict[str, object]] = None,
 ) -> Dict[str, object]:
-    """Launch the same install again and require the events snapshotted before shutdown."""
+    """Launch the same install again and require the events snapshotted before shutdown.
+
+    `previous` is the first run's shutdown() result. The restart waits for
+    every process it signalled or killed to be gone: aw-qt refuses to start
+    while its single-instance lock names a live PID, and that would read as a
+    restart failure rather than the shutdown problem it is.
+    """
     result: Dict[str, object] = {
         "buckets": len(before),
         "events_before": sum(len(v) for v in before.values()),
         "failures": [],
     }
     failures: List[str] = result["failures"]  # type: ignore[assignment]
+    old_pids = sorted(
+        {
+            int(p)
+            for key in ("signalled", "killed", "still_running")
+            for p in ((previous or {}).get(key) or {})  # type: ignore[union-attr]
+        }
+    )
+    left = wait_gone(old_pids, args.shutdown_timeout)
+    if left:
+        names = process_names(left)
+        failures.append(
+            f"previous instance still running {args.shutdown_timeout:.0f}s after SIGTERM and SIGKILL ("
+            + ", ".join(f"PID {p}: {names.get(p, '?')}" for p in left)
+            + "); cannot restart"
+        )
+        return result
     deadline = time.monotonic() + args.shutdown_timeout
     while port_in_use(port) and time.monotonic() < deadline:
         time.sleep(0.5)
@@ -1623,6 +1698,15 @@ def shutdown(proc: subprocess.Popen, timeout: float, appimage: bool = False) -> 
     waits for it and dies on SIGTERM without passing it on, so signalling it
     would orphan the app whatever the app does. For an AppImage the signal goes
     to the app the runtime started; the runtime then exits when the app does.
+
+    aw-qt calls setpgrp() at startup. Launched directly it already leads the
+    group start_new_session made, but under the AppImage runtime it moves into
+    a group of its own, with its modules. So the groups of the signalled
+    processes are watched and killed too, not only the entry point's.
+
+    Whatever is still running at the deadline is SIGKILLed, and this returns
+    only once those processes are gone (or lists them in `still_running`), so
+    a restart cannot race an old instance that still holds aw-qt's lock.
     """
     result: Dict[str, object] = {"entry_exit_code": proc.poll()}
     if os.name == "nt":
@@ -1636,6 +1720,11 @@ def shutdown(proc: subprocess.Popen, timeout: float, appimage: bool = False) -> 
     if appimage and proc.poll() is None:
         targets = children_of(proc.pid) or targets
     result["signalled"] = process_names(targets) or {p: "?" for p in targets}
+    groups = sorted({pgid, *process_groups(targets).values()})
+    result["process_groups"] = groups
+    # The signalled app counts as the entry point: it not exiting is reported
+    # like the entry point not exiting, not as a surviving child.
+    app = {proc.pid, *targets}
     if proc.poll() is None:
         for pid in targets:
             try:
@@ -1644,24 +1733,38 @@ def shutdown(proc: subprocess.Popen, timeout: float, appimage: bool = False) -> 
                 pass  # exited between the lookup and the signal
     deadline = time.monotonic() + timeout
     children: List[int] = []
-    while time.monotonic() < deadline:
+    while True:
         proc.poll()  # reap the entry point so it does not linger as a zombie
-        children = [p for p in group_members(pgid) if p != proc.pid]
-        if proc.returncode is not None and not children:
+        children = [p for p in groups_members(groups) if p not in app]
+        app_alive = proc.returncode is None or any(p != proc.pid and pid_exists(p) for p in targets)
+        if not app_alive and not children:
+            break
+        if time.monotonic() >= deadline:
             break
         time.sleep(0.5)
     result.update(
         entry_exit_code=proc.poll(),
-        entry_exited=proc.returncode is not None,
+        entry_exited=not app_alive,
         survivors_checked=True,
         surviving_children=children,
         surviving_commands=process_names(children),
     )
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass  # the whole group already exited: nothing left to kill
+    leftover = sorted({*groups_members(groups), *(p for p in targets if p != proc.pid and pid_exists(p))})
+    if leftover:
+        result["killed"] = process_names(leftover) or {p: "?" for p in leftover}
+    for group in groups:
+        try:
+            os.killpg(group, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass  # the whole group already exited: nothing left to kill
+    for pid in leftover:
+        try:
+            os.kill(pid, signal.SIGKILL)  # a process that left the groups we know of
+        except ProcessLookupError:
+            pass
     proc.wait(timeout=10)
+    still = wait_gone([p for p in leftover if p != proc.pid], 10)
+    result["still_running"] = process_names(still) or {p: "?" for p in still}
     return result
 
 
@@ -1819,7 +1922,9 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
         # Pass the resolved edition (which may have come from the artifact name).
         restart_args = argparse.Namespace(**vars(args))
         restart_args.edition = edition
-        report["restart"] = restart_check(entry, app, env, restart_log, port, snapshot, restart_args)
+        report["restart"] = restart_check(
+            entry, app, env, restart_log, port, snapshot, restart_args, previous=report.get("shutdown")  # type: ignore[arg-type]
+        )
         failures.extend(report["restart"]["failures"])  # type: ignore[index]
         again = report["restart"].get("shutdown")  # type: ignore[union-attr]
         if isinstance(again, dict) and again.get("surviving_children"):
@@ -1848,6 +1953,13 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
         if shut.get("survivors_checked") and not shut.get("entry_exited"):
             report.setdefault("warnings", []).append(  # type: ignore[union-attr]
                 f"entry point stopped its children but did not exit within {args.shutdown_timeout:.0f}s of SIGTERM"
+                + (f" (SIGKILLed {', '.join(map(str, shut['killed'].values()))})" if shut.get("killed") else "")
+            )
+    for label, result in (("", shut), (" after the restart", (report.get("restart") or {}).get("shutdown"))):  # type: ignore[union-attr]
+        if isinstance(result, dict) and result.get("still_running"):
+            failures.append(
+                f"{len(result['still_running'])} process(es) still running after SIGKILL{label}: "
+                + ", ".join(f"PID {p}: {c}" for p, c in result["still_running"].items())
             )
 
     log_dirs = [entry_log, home, *[Path(p) for p in args.log_dir]]
