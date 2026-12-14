@@ -1230,6 +1230,38 @@ def test_web_ui_dom_before_javascript_runs_fails():
     assert any("does not list" in f for f in failures)
 
 
+# The Buckets page as aw-webui renders it since aw-webui#1198 (v0.14.4): the
+# heading and the menu entry say "Data", and the word "Buckets" appears nowhere.
+RENDERED_DATA_PAGE = (
+    "<html><head><title>ActivityWatch</title><script src='/js/index.js'></script></head><body>"
+    "<noscript>We're sorry but the ActivityWatch Web UI doesn't work properly without JavaScript</noscript>"
+    "<nav><a>Activity</a><a>Timeline</a><a>Stopwatch</a><a>Data</a><a>Settings</a></nav>"
+    "<h3>Data</h3><div>host this device</div>"
+    "<li>aw-watcher-afk_host</li><li>aw-watcher-window_host</li></body></html>"
+)
+
+
+def test_web_ui_dom_renamed_data_page_passes():
+    assert e2e.check_web_ui_dom(RENDERED_DATA_PAGE, BUCKETS) == []
+
+
+def test_web_ui_dom_app_shell_without_buckets_fails():
+    dom = RENDERED_DATA_PAGE.replace("aw-watcher-afk_host", "").replace("aw-watcher-window_host", "")
+    assert e2e.check_web_ui_dom(dom, BUCKETS) == [
+        "web UI Buckets page does not list: aw-watcher-afk_host, aw-watcher-window_host"
+    ]
+
+
+def test_web_ui_check_records_the_failing_page_text(monkeypatch, tmp_path):
+    dom = RENDERED_DATA_PAGE.replace("aw-watcher-window_host", "")
+    monkeypatch.setattr(
+        e2e.subprocess, "run", lambda cmd, **kw: e2e.subprocess.CompletedProcess(cmd, 0, stdout=dom, stderr="")
+    )
+    result = e2e.web_ui_check("http://127.0.0.1:5600", BUCKETS, tmp_path, browser="chrome")
+    assert result["failures"] == ["web UI Buckets page does not list: aw-watcher-window_host"]
+    assert result["attempts"][0]["page_text"].startswith("Activity Timeline Stopwatch Data")
+
+
 def test_web_ui_dom_missing_a_bucket_names_it():
     dom = RENDERED_BUCKETS.replace("aw-watcher-window_host", "")
     failures = e2e.check_web_ui_dom(dom, BUCKETS)
