@@ -1,23 +1,72 @@
 #!/usr/bin/env python3
 """Patch aw-qt's default config for Research Edition builds.
 
-Flips `autostart_on_first_run` from false to true in aw_qt/config.py's
-default_config, so participant machines register start-at-login on first
-launch (aw-qt#131) without any setup steps. The user can still disable it
-from the tray afterwards; aw-qt never re-enables once its marker is written.
+Two changes to the ``[aw-qt]`` section of aw_qt/config.py's default_config:
+
+1. ``autostart_on_first_run`` false -> true, so participant machines register
+   start-at-login on first launch (aw-qt#131) without any setup steps. The user
+   can still disable it from the tray afterwards; aw-qt never re-enables once
+   its marker is written.
+
+2. ``autostart_modules`` starts ``aw-server-rust`` instead of the Python
+   ``aw-server``. The Research Edition export sanitizer
+   (``patch_research_edition_export.py``) exists only in aw-server-rust, so a
+   participant whose aw-qt starts the Python server exports real hostnames and
+   skips the raw-title/URL check. It also keeps the participant path working
+   when a bundle ships without the Python server (v0.14.0b5-research Linux and
+   Windows zips: aw-qt logged "Module aw-server not found" and both watchers
+   crash-looped).
+
+The ``[aw-qt-testing]`` section is left unchanged.
 
 Run as part of the CI build for research edition:
     python3 scripts/patch_research_edition_awqt.py <path/to/aw_qt/config.py>
 
-Fails closed if the key is absent, which means the aw-qt submodule pin
-predates aw-qt#131 — bump the pin rather than shipping a research build
-that silently loses reboot-survival.
+Fails closed if either default is absent or ambiguous: bump the aw-qt pin or
+update this table rather than shipping a research build that silently loses
+reboot-survival or runs the unsanitized server.
 """
 import pathlib
 import sys
 
-OLD = "autostart_on_first_run = false"
-NEW = "autostart_on_first_run = true"
+SECTION = "[aw-qt]\n"
+NEXT_SECTION = "\n[aw-qt-testing]"
+
+# (old, new, what is lost if missing) -- each must occur exactly once in the
+# [aw-qt] section.
+PATCHES = [
+    (
+        "autostart_on_first_run = false",
+        "autostart_on_first_run = true",
+        "first-run autostart (aw-qt#131)",
+    ),
+    (
+        'autostart_modules = ["aw-server", "aw-watcher-afk", "aw-watcher-window"]',
+        'autostart_modules = ["aw-server-rust", "aw-watcher-afk", "aw-watcher-window"]',
+        "the sanitized aw-server-rust export path",
+    ),
+]
+
+
+def patch_text(text: str) -> str:
+    """Return ``text`` with the [aw-qt] section patched; raise ValueError if not exact."""
+    start = text.find(SECTION)
+    if start == -1 or text.count(SECTION) != 1:
+        raise ValueError(f"expected exactly one {SECTION.strip()!r} section")
+    end = text.find(NEXT_SECTION, start)
+    if end == -1:
+        raise ValueError(f"expected {NEXT_SECTION.strip()!r} after {SECTION.strip()!r}")
+
+    section = text[start:end]
+    for old, new, lost in PATCHES:
+        count = section.count(old)
+        if count != 1:
+            raise ValueError(
+                f"{old!r} found {count} times in {SECTION.strip()!r}, expected 1; "
+                f"refusing to build research edition without {lost}"
+            )
+        section = section.replace(old, new)
+    return text[:start] + section + text[end:]
 
 
 def main() -> int:
@@ -32,19 +81,15 @@ def main() -> int:
         print(f"ERROR: {path} not found - is the aw-qt submodule checked out?", file=sys.stderr)
         return 1
 
-    # Only patch the first occurrence: the [aw-qt] section default. The
-    # [aw-qt-testing] section keeps autostart off.
-    if OLD not in text:
-        print(
-            f"ERROR: {OLD!r} not found in {path} - aw-qt submodule pin "
-            "predates aw-qt#131, refusing to build research edition without "
-            "first-run autostart",
-            file=sys.stderr,
-        )
+    try:
+        patched = patch_text(text)
+    except ValueError as err:
+        print(f"ERROR: {path}: {err}", file=sys.stderr)
         return 1
 
-    path.write_text(text.replace(OLD, NEW, 1))
-    print(f"Patched {path}: {OLD} -> {NEW} (first occurrence)")
+    path.write_text(patched)
+    for old, new, _ in PATCHES:
+        print(f"Patched {path}: {old} -> {new} ([aw-qt] section)")
     return 0
 
 

@@ -60,7 +60,13 @@ jobs:
         run: cargo build --release --bin aw-server
 
       - name: Install aw-core, aw-client and aw-server from the submodules
-        run: pip install ./aw-core ./aw-client ./aw-server pytest requests
+        # aw-server pins aw-core by Git URL. Resolve its dependencies first,
+        # then replace that copy with the bundle's pinned aw-core, as make build
+        # does. Passing both sources to one resolver invocation is a conflict.
+        run: |
+          pip install ./aw-client ./aw-server pytest requests
+          pip install --no-deps ./aw-core
+          pip check
 
       - name: Run query parity tests
         env:

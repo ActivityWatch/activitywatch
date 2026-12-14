@@ -68,6 +68,16 @@ endif
 # below (or staged into aw-tauri's modules/ for Tauri builds), so keep it out of
 # the generic package loop.
 PACKAGEABLES := $(filter-out awatcher,$(PACKAGEABLES))
+# Research Edition ships one server: aw-server-rust, the only one with the
+# export sanitizer, which research aw-qt autostarts (#1596). A bundled Python
+# aw-server would still be listed in aw-qt's tray Modules menu, and starting it
+# by hand writes to a separate database whose export is not sanitized.
+ifeq ($(AW_RESEARCH_EDITION),true)
+  ifeq ($(SKIP_SERVER_RUST),true)
+    $(error Research Edition needs aw-server-rust; SKIP_SERVER_RUST=true would ship no server)
+  endif
+	PACKAGEABLES := $(filter-out aw-server,$(PACKAGEABLES))
+endif
 
 # Build mode: release vs debug
 ifeq ($(RELEASE), false)
