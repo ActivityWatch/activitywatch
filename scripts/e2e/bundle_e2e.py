@@ -2165,9 +2165,13 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
                 # Include startup events, before the Tier 1 focus driver starts.
                 systray_events = 0
                 for bucket_id in buckets.get("aw-watcher-window_", []):
-                    events = get_json(
-                        f"{base}/buckets/{urllib.parse.quote(bucket_id)}/events?limit=-1"
-                    )
+                    try:
+                        events = get_json(
+                            f"{base}/buckets/{urllib.parse.quote(bucket_id)}/events?limit=-1"
+                        )
+                    except (OSError, ValueError) as exc:
+                        failures.append(f"could not check Systray window events: {exc}")
+                        continue
                     systray_events += sum(
                         (event.get("data") or {}).get("title") == "Systray"
                         for event in events
