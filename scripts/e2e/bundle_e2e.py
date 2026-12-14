@@ -606,19 +606,10 @@ def check_web_ui_dom(dom: str, bucket_ids: Sequence[str]) -> List[str]:
     return failures
 
 
-def web_ui_check(
-    server_url: str,
-    bucket_ids: Sequence[str],
-    workdir: Path,
-    browser: Optional[str] = None,
-    budget_ms: int = 15000,
-    timeout: float = 90,
-) -> Dict[str, object]:
-    """Open the bundled web UI in a real headless browser and read the page it renders."""
-    browser = browser or find_browser()
-    if not browser:
-        raise SetupError("--check-web-ui needs a Chromium-family browser on PATH (or $AW_E2E_BROWSER)")
-    profile = workdir / "browser-profile"
+def render_web_ui(
+    browser: str, server_url: str, bucket_ids: Sequence[str], profile: Path, budget_ms: int, timeout: float
+) -> Tuple[List[str], str]:
+    """One headless render of the Buckets page: (failures, the browser's stderr tail)."""
     profile.mkdir(parents=True, exist_ok=True)
     cmd = [
         browser,
@@ -632,16 +623,52 @@ def web_ui_check(
     ]
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return {"browser": browser, "failures": [f"browser did not finish rendering the web UI in {timeout:.0f}s"]}
+    except subprocess.TimeoutExpired as exc:
+        err = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        return [f"browser did not finish rendering the web UI in {timeout:.0f}s"], err.strip()[-1000:]
     except OSError as exc:
         raise SetupError(f"could not run the browser {browser}: {exc}") from exc
+    err = (result.stderr or "").strip()[-1000:]
     if result.returncode != 0 or not result.stdout.strip():
-        return {
-            "browser": browser,
-            "failures": [f"browser exited {result.returncode} without a page: {result.stderr.strip()[-300:]}"],
-        }
-    return {"browser": browser, "failures": check_web_ui_dom(result.stdout, bucket_ids)}
+        return [f"browser exited {result.returncode} without a page: {err[-300:]}"], err
+    return check_web_ui_dom(result.stdout, bucket_ids), err
+
+
+def web_ui_check(
+    server_url: str,
+    bucket_ids: Sequence[str],
+    workdir: Path,
+    browser: Optional[str] = None,
+    budget_ms: int = 15000,
+    timeout: float = 90,
+    attempts: int = 2,
+) -> Dict[str, object]:
+    """Open the bundled web UI in a real headless browser and read the page it renders.
+
+    A failed render is retried once in a fresh profile. On a fresh CI runner the
+    browser's first launch can blank or stall (seen on the first artifact of
+    Windows and Linux ARM legs, while the second artifact on the same runner
+    passed), so one retry separates a cold browser from a broken bundle; the
+    first attempt's failures and stderr stay in the report.
+    """
+    browser = browser or find_browser()
+    if not browser:
+        raise SetupError("--check-web-ui needs a Chromium-family browser on PATH (or $AW_E2E_BROWSER)")
+    report: Dict[str, object] = {"browser": browser}
+    earlier: List[Dict[str, object]] = []
+    failures: List[str] = []
+    for attempt in range(1, max(1, attempts) + 1):
+        profile = workdir / ("browser-profile" if attempt == 1 else f"browser-profile-{attempt}")
+        failures, err = render_web_ui(browser, server_url, bucket_ids, profile, budget_ms, timeout)
+        if not failures:
+            break
+        earlier.append({"attempt": attempt, "failures": failures, "stderr_tail": err})
+    if earlier and not failures:
+        report["retried"] = earlier
+    elif earlier:
+        report["attempts"] = earlier
+    report["failures"] = failures
+    return report
 
 
 # Tauri compiles aw-server-rust from the git revision in aw-tauri's Cargo.lock,

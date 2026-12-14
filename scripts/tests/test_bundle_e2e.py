@@ -1726,3 +1726,34 @@ def test_restart_settle_crosses_the_datastore_commit_boundary(monkeypatch):
         ("get", "http://localhost/api/0/buckets/"),
         ("get", "http://localhost/api/0/buckets/"),
     ]
+
+
+def test_web_ui_check_retries_a_cold_browser_in_a_fresh_profile(monkeypatch, tmp_path):
+    profiles = []
+    outputs = iter([("<html><body><noscript>enable JS</noscript></body></html>", "cold"), (RENDERED_BUCKETS, "")])
+
+    def fake_run(cmd, **kwargs):
+        profiles.append(next(a for a in cmd if a.startswith("--user-data-dir=")))
+        out, err = next(outputs)
+        return e2e.subprocess.CompletedProcess(cmd, 0, stdout=out, stderr=err)
+
+    monkeypatch.setattr(e2e.subprocess, "run", fake_run)
+    result = e2e.web_ui_check("http://127.0.0.1:5600", BUCKETS, tmp_path, browser="chrome")
+    assert result["failures"] == []
+    assert len(set(profiles)) == 2
+    assert result["retried"][0]["stderr_tail"] == "cold"
+    assert "did not render" in result["retried"][0]["failures"][0]
+
+
+def test_web_ui_check_fails_when_the_retry_fails_too(monkeypatch, tmp_path):
+    calls = []
+
+    def hang(cmd, **kw):
+        calls.append(cmd)
+        raise e2e.subprocess.TimeoutExpired(cmd, 1, stderr=b"stuck")
+
+    monkeypatch.setattr(e2e.subprocess, "run", hang)
+    result = e2e.web_ui_check("http://127.0.0.1:5600", BUCKETS, tmp_path, browser="chrome", timeout=1)
+    assert len(calls) == 2
+    assert result["failures"] == ["browser did not finish rendering the web UI in 1s"]
+    assert [a["stderr_tail"] for a in result["attempts"]] == ["stuck", "stuck"]
