@@ -99,8 +99,18 @@ def normalize_version(version: str) -> str:
     return version[1:] if version.startswith("v") else version
 
 
-def version_matches(reported: str, expected: str) -> bool:
-    return normalize_version(reported) == normalize_version(expected)
+def version_matches(reported: str, expected: str, edition: str = "standard") -> bool:
+    """Compare a server's reported version with the release version.
+
+    A research bundle may report its edition suffix: aw-tauri compiles the
+    original tag (`v0.14.4-research`) into the embedded server, while the Qt
+    bundle's servers report the plain version. A standard bundle must match
+    exactly, so a research build shipped as standard still fails.
+    """
+    got = normalize_version(reported)
+    if edition == "research" and got.endswith("-research"):
+        got = got[: -len("-research")]
+    return got == normalize_version(expected)
 
 
 def _extract_zip(archive: Path, dest: Path) -> None:
@@ -874,6 +884,40 @@ def poll_checked_events(base: str, bucket_id: str, driver_log, check, wait: floa
 AFK_CONFIG_ROOTS = ("activitywatch", "activitywatch-research", "activitywatch-default")
 
 
+def afk_config_paths_under(local_appdata: Path) -> List[Path]:
+    """aw-watcher-afk's config files under a Windows %LOCALAPPDATA%."""
+    return [local_appdata / root / root / "aw-watcher-afk" / "aw-watcher-afk.toml" for root in AFK_CONFIG_ROOTS]
+
+
+FileBackup = List[Tuple[Path, Optional[bytes], List[Path]]]
+
+
+def backup_files(paths: Sequence[Path]) -> FileBackup:
+    """Record each file's content (None: absent) and the dirs a write would create."""
+    backup: FileBackup = []
+    for path in paths:
+        missing = [d for d in path.parents if not d.exists()]
+        backup.append((path, path.read_bytes() if path.is_file() else None, missing))
+    return backup
+
+
+def restore_files(backup: FileBackup) -> List[str]:
+    """Undo writes recorded by backup_files(); return what could not be restored."""
+    errors = []
+    for path, content, missing in reversed(backup):
+        try:
+            if content is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(content)
+            for directory in missing:  # deepest first
+                if directory.exists() and not any(directory.iterdir()):
+                    directory.rmdir()
+        except OSError as e:
+            errors.append(f"{path}: {e}")
+    return errors
+
+
 def write_afk_config(
     home: Path, timeout: float, poll_time: float = 1, local_appdata: Optional[Path] = None
 ) -> List[Path]:
@@ -894,15 +938,13 @@ def write_afk_config(
     # Windows: the Python watchers resolve their config dir from the redirected
     # %LOCALAPPDATA% (home/AppData/Local; measured on a hosted runner, where the
     # default file under the real dir was ignored). Other modules use the real
-    # known folder, so write both. Hosted runners are fresh VMs.
-    local_dirs = [local_appdata] if local_appdata is not None else []
-    if local_appdata is None and os.name == "nt":
-        local_dirs = [home / "AppData" / "Local"]
-        if os.environ.get("LOCALAPPDATA"):
-            local_dirs.append(Path(os.environ["LOCALAPPDATA"]))
+    # known folder, which is written only when the caller passes it as
+    # `local_appdata`: run() does that and restores the files afterwards.
+    local_dirs = [home / "AppData" / "Local"] if os.name == "nt" else []
+    if local_appdata is not None:
+        local_dirs.append(local_appdata)
     for base in local_dirs:
-        for root in AFK_CONFIG_ROOTS:
-            path = base / root / root / "aw-watcher-afk" / "aw-watcher-afk.toml"
+        for path in afk_config_paths_under(base):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8")
             written.append(path)
@@ -1128,6 +1170,17 @@ def shutdown(proc: subprocess.Popen, timeout: float, appimage: bool = False) -> 
 
 
 def run(args: argparse.Namespace) -> Dict[str, object]:
+    # Files the run writes outside its isolated home, restored however it ends.
+    backup: FileBackup = []
+    try:
+        return _run(args, backup)
+    finally:
+        errors = restore_files(backup)
+        if errors:
+            print(f"bundle_e2e: could not restore {', '.join(errors)}", file=sys.stderr)
+
+
+def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
     artifact = Path(args.artifact).resolve()
     if not artifact.exists():
         raise SetupError(f"artifact not found: {artifact}")
@@ -1159,7 +1212,12 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
     # also writes under the standard dirs.
     standard_before: Optional[Dict[str, str]] = None
     if args.drive_afk:
-        write_afk_config(home, args.drive_afk)
+        # Windows modules that use the real known folder need the config there
+        # too; back it up first so a local run leaves the user's file intact.
+        real_local = Path(os.environ["LOCALAPPDATA"]) if os.name == "nt" and os.environ.get("LOCALAPPDATA") else None
+        if real_local is not None:
+            backup.extend(backup_files(afk_config_paths_under(real_local)))
+        write_afk_config(home, args.drive_afk, local_appdata=real_local)
     if edition == "research" and os.name != "nt":
         seed_standard_install(home)
         standard_before = snapshot_standard_dirs(home)
@@ -1189,7 +1247,9 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
             report["info"] = info
             if info.get("testing") is not False:
                 failures.append(f"server reports testing={info.get('testing')!r}, expected false")
-            if args.expect_version and not version_matches(str(info.get("version", "")), args.expect_version):
+            if args.expect_version and not version_matches(
+                str(info.get("version", "")), args.expect_version, edition
+            ):
                 failures.append(f"server version {info.get('version')!r} != expected {args.expect_version!r}")
 
             observe_until = time.monotonic() + args.duration

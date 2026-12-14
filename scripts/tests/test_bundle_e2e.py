@@ -1,3 +1,4 @@
+import argparse
 import importlib.util
 import io
 import os
@@ -49,6 +50,23 @@ def test_research_runs_on_its_own_port():
 )
 def test_version_matches(reported, expected, ok):
     assert e2e.version_matches(reported, expected) is ok
+
+
+@pytest.mark.parametrize(
+    "reported,edition,ok",
+    [
+        # aw-tauri compiles the original research tag into its embedded server.
+        ("v0.14.4b3-research", "research", True),
+        # The Qt research bundle's servers report the plain version.
+        ("v0.14.4b3", "research", True),
+        # A standard bundle reporting the research build is a wrong artifact.
+        ("v0.14.4b3-research", "standard", False),
+        ("v0.14.4b2-research", "research", False),
+    ],
+)
+def test_research_bundle_may_report_its_edition_suffix(reported, edition, ok):
+    # The workflow passes the tag with "-research" stripped.
+    assert e2e.version_matches(reported, "v0.14.4b3", edition) is ok
 
 
 def test_b5_missing_server_log_line_is_a_failure():
@@ -627,6 +645,46 @@ def test_afk_config_also_lands_in_the_windows_known_folder(tmp_path):
     assert "timeout = 15\n" in research.read_text()
     # aw-awatcher stays last so callers can still unpack it.
     assert paths[-1].name == "config.toml"
+
+
+def test_afk_config_leaves_the_real_localappdata_alone_by_default(tmp_path, monkeypatch):
+    real = tmp_path / "real-local"
+    monkeypatch.setenv("LOCALAPPDATA", str(real))
+    paths = e2e.write_afk_config(tmp_path / "home", 15)
+    assert not real.exists()
+    assert all(tmp_path / "home" in p.parents for p in paths)
+
+
+def test_known_folder_afk_config_is_restored_after_the_run(tmp_path):
+    local = tmp_path / "Local"
+    existing, created_a, created_b = e2e.afk_config_paths_under(local)
+    existing.parent.mkdir(parents=True)
+    existing.write_text("[aw-watcher-afk]\ntimeout = 180\n")
+    backup = e2e.backup_files(e2e.afk_config_paths_under(local))
+    e2e.write_afk_config(tmp_path / "home", 15, local_appdata=local)
+    assert "timeout = 15\n" in existing.read_text()
+    assert e2e.restore_files(backup) == []
+    assert existing.read_text() == "[aw-watcher-afk]\ntimeout = 180\n"
+    # Files and dirs the run created are gone; the user's own dirs stay.
+    assert not created_a.exists() and not (local / "activitywatch-research").exists()
+    assert not created_b.exists() and not (local / "activitywatch-default").exists()
+    assert existing.parent.is_dir()
+
+
+def test_run_restores_known_folder_files_when_it_fails(tmp_path, monkeypatch):
+    target = tmp_path / "Local" / "aw.toml"
+    target.parent.mkdir()
+    target.write_text("user")
+
+    def failing_run(args, backup):
+        backup.extend(e2e.backup_files([target]))
+        target.write_text("harness")
+        raise e2e.SetupError("boom")
+
+    monkeypatch.setattr(e2e, "_run", failing_run)
+    with pytest.raises(e2e.SetupError):
+        e2e.run(argparse.Namespace())
+    assert target.read_text() == "user"
 
 
 def test_afk_config_is_written_where_macos_looks(tmp_path, monkeypatch):
