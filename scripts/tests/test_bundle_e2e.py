@@ -1435,6 +1435,7 @@ def test_extension_browser_args_load_only_the_extension(tmp_path):
     assert f"--load-extension={tmp_path / 'ext'}" in args
     assert f"--disable-extensions-except={tmp_path / 'ext'}" in args
     assert f"--user-data-dir={tmp_path / 'profile'}" in args
+    assert "--enable-logging=stderr" in args  # the extension's console lands in browser-output.log
 
 
 def _ld(field, payload):
@@ -1550,6 +1551,111 @@ def test_extension_drive_waits_for_slow_start_and_uses_its_own_profile(monkeypat
     assert [step["at"] for step in log] == [20, 28, 36]
     assert seen["terminated_at"] >= 44
     assert f"--user-data-dir={tmp_path / 'extension-browser-profile'}" in seen["args"]
+
+
+def test_warmup_page_retitles_until_started_then_opens_the_first_page(tmp_path):
+    page = e2e.warmup_page("aw-e2e-web-alpha.html", tick=0.5)
+    assert f"<title>{e2e.WEB_WARMUP_TITLE}</title>" in page
+    assert f"document.title = '{e2e.WEB_WARMUP_TITLE} ' + (++n)" in page
+    assert f"fetch('{e2e.WEB_START_FILE}'" in page
+    assert "location.href = 'aw-e2e-web-alpha.html'" in page
+    assert "}, 500)" in page
+
+
+def test_serve_pages_with_warmup_serves_it_first_and_clears_a_stale_start(tmp_path):
+    root = tmp_path / "pages"
+    root.mkdir()
+    (root / e2e.WEB_START_FILE).write_text("")
+    server, urls = e2e.serve_pages(root, ("a", "b"), dwell=5, warmup=True)
+    try:
+        assert list(urls) == [e2e.WEB_WARMUP_TITLE, "a", "b"]
+        body = e2e.urllib.request.urlopen(urls[e2e.WEB_WARMUP_TITLE], timeout=5).read().decode()
+        assert "location.href = 'a.html'" in body
+        assert not (root / e2e.WEB_START_FILE).exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _fake_browser(seen, clock):
+    class Browser:
+        returncode = None
+
+        def __init__(self, args, **kwargs):
+            seen["args"] = args
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            seen["terminated_at"] = clock[0]
+
+        def wait(self, timeout):
+            return 0
+
+    return Browser
+
+
+def test_extension_drive_holds_measured_pages_until_the_warmup_is_recorded(monkeypatch, tmp_path):
+    clock = [0.0]
+    visits = {}
+    seen = {}
+    start = tmp_path / e2e.WEB_START_FILE
+
+    def sleep(seconds):
+        clock[0] += seconds
+        if start.exists():  # the released warm-up page opens a, which chains to b
+            seen.setdefault("released_at", clock[0])
+            for i, title in enumerate(("a", "b")):
+                at = seen["released_at"] + 1 + i * 8
+                if clock[0] >= at:
+                    visits.setdefault(f"/{title}.html", at)
+
+    def ready():
+        return clock[0] >= 10  # the extension records the warm-up page 10 s in
+
+    monkeypatch.setattr(e2e.time, "sleep", sleep)
+    monkeypatch.setattr(e2e.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(e2e.subprocess, "Popen", _fake_browser(seen, clock))
+    urls = {t: f"http://127.0.0.1:1/{t}.html" for t in ("a", "b")}
+    warmup = e2e.Warmup("http://127.0.0.1:1/warmup.html", ready, start)
+    log = e2e.drive_web_extension("chrome", tmp_path / "ext", tmp_path, urls, 8, visits, warmup=warmup)
+    assert seen["args"][-1] == warmup.url
+    assert seen["released_at"] >= 10
+    assert [step["title"] for step in log] == ["a", "b"]
+    assert all(step["at"] > 10 for step in log)
+
+
+def test_extension_drive_warmup_timeout_stops_the_browser(monkeypatch, tmp_path):
+    clock = [0.0]
+    seen = {}
+    start = tmp_path / e2e.WEB_START_FILE
+    monkeypatch.setattr(e2e.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(e2e.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr(e2e.subprocess, "Popen", _fake_browser(seen, clock))
+    with pytest.raises(e2e.WarmupTimeout, match="no event for the warm-up page within 5s.*browser-output.log"):
+        e2e.drive_web_extension(
+            "chrome", tmp_path / "ext", tmp_path, {"a": "http://127.0.0.1:1/a.html"}, 8, {},
+            startup_timeout=5, warmup=e2e.Warmup("http://127.0.0.1:1/warmup.html", lambda: False, start),
+        )
+    assert seen["terminated_at"] == 5
+    assert not start.exists()
+
+
+def test_web_bucket_with_url_only_counts_the_hostname_bucket(monkeypatch):
+    url = "http://127.0.0.1:1/aw-e2e-web-warmup.html"
+    hit = [{"data": {"url": url, "title": "aw-e2e-web-warmup 3"}}]
+    data = {
+        "base/buckets/": {"aw-watcher-web-chrome": {}, "aw-watcher-web-chrome_host": {}, "aw-watcher-afk_host": {}},
+        "base/buckets/aw-watcher-web-chrome/events?limit=100": hit,
+        "base/buckets/aw-watcher-web-chrome_host/events?limit=100": [],
+    }
+    monkeypatch.setattr(e2e, "get_json", lambda u, timeout=3.0: data[u])
+    # The hostname-less bucket (a heartbeat that raced the extension's hostname lookup) does not count.
+    assert e2e.web_bucket_with_url("base", "host", url) is None
+    data["base/buckets/aw-watcher-web-chrome_host/events?limit=100"] = [{"data": {"url": "other"}}] + hit
+    assert e2e.web_bucket_with_url("base", "host", url) == "aw-watcher-web-chrome_host"
+    assert e2e.web_bucket_with_url("base", None, url) == "aw-watcher-web-chrome"
 
 
 @pytest.mark.parametrize("started", [False, True])
