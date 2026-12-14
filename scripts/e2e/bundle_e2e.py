@@ -2374,6 +2374,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         p.error("--require-qt-tray needs a Qt bundle without --no-gui")
     if args.bucket_prefix is None:
         args.bucket_prefix = list(DEFAULT_BUCKET_PREFIXES)
+    # Tray validation must inspect window events even with custom bucket prefixes.
+    if args.require_qt_tray and "aw-watcher-window_" not in args.bucket_prefix:
+        args.bucket_prefix.append("aw-watcher-window_")
     return args
 
 
