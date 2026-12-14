@@ -152,7 +152,7 @@ def test_tier1_ci_full_drives_activity_and_restart(enabled, runner, app):
     boot = next(s["run"] for s in job["steps"] if s.get("name") == "Boot each bundle")
     script = "tier1=()" + boot.split("tier1=()", 1)[1].split("version=()", 1)[0]
     result = subprocess.run(
-        ["bash", "-euc", script + '\nprintf "%s\\n" "${tier1[@]}"'],
+        ["bash", "-euc", script + '\nprintf "%s\\n" ${tier1[@]+"${tier1[@]}"}'],
         env={"TIER1_ENABLED": str(enabled).lower(), "RUNNER_OS": runner, "APP": app,
              "GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF": "refs/pull/1602/merge"},
         capture_output=True, text=True, check=True,
