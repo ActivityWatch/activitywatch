@@ -1121,8 +1121,24 @@ def test_window_activity_dispatches_to_the_native_driver(monkeypatch, platform, 
     monkeypatch.setattr(e2e, driver, lambda titles, dwell: calls.append((titles, dwell)) or log, raising=False)
     monkeypatch.setattr(e2e, "poll_checked_events", lambda *a: ([], []))
     report = e2e.window_activity("http://localhost", {"aw-watcher-window_": ["bucket"]}, 10)
-    assert calls == [(e2e.ACTIVITY_TITLES, 10)]
+    assert calls == [((e2e.WARMUP_TITLE, *e2e.ACTIVITY_TITLES), 10)]
     assert report["driver_log"] == log
+
+
+def test_window_activity_skips_the_warmup_focus(monkeypatch):
+    # The first focus is the warm-up: a late first title there must not fail.
+    monkeypatch.setattr(e2e.sys, "platform", "darwin")
+    log = [
+        {"title": e2e.WARMUP_TITLE, "at": T0},
+        {"title": "alpha", "at": T0 + 10},
+        {"title": None, "at": T0 + 20},
+    ]
+    monkeypatch.setattr(e2e, "drive_windows_macos", lambda titles, dwell: log)
+    late = [_ev(T0 + 3, 7, e2e.WARMUP_TITLE), _ev(T0 + 10, 10, "alpha")]
+    monkeypatch.setattr(e2e, "poll_checked_events", lambda base, bucket, driven, check: (late, check(late, driven)))
+    report = e2e.window_activity("http://localhost", {"aw-watcher-window_": ["bucket"]}, 10)
+    assert report["failures"] == []
+    assert report["driver_log"][0] == {"title": None, "at": T0, "warmup": True}
 
 
 
