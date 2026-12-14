@@ -802,6 +802,10 @@ def research_checks(
 # driver's own log, never against sleeps.
 
 ACTIVITY_TITLES = ("aw-e2e-alpha", "aw-e2e-beta", "aw-e2e-gamma")
+# Focused first and not checked: a newly launched app's first window title
+# reaches the watcher late (about 3 s on macOS, past the boundary slack), which
+# is a startup property of the driver app, not lost tracking.
+WARMUP_TITLE = "aw-e2e-warmup"
 RAW_TITLE_LEAK = "research build recorded raw window titles"
 
 
@@ -1013,7 +1017,9 @@ def window_activity(
     if not window_ids:
         return {"failures": ["no window bucket to check simulated activity against"]}
     driver = {"darwin": drive_windows_macos, "win32": drive_windows_windows}.get(sys.platform, drive_windows_x11)
-    driver_log = driver(ACTIVITY_TITLES, dwell)
+    driver_log = driver((WARMUP_TITLE, *ACTIVITY_TITLES), dwell)
+    if driver_log and driver_log[0].get("title") == WARMUP_TITLE:
+        driver_log = [{**driver_log[0], "title": None, "warmup": True}, *driver_log[1:]]
 
     def check(events, log):
         return check_window_events(events, log, titles_recorded=edition != "research")
