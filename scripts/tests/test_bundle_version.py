@@ -1,5 +1,6 @@
 """aw.spec must derive its version from getversion.sh and use a numeric CFBundleVersion (#1575 items 1-2)."""
 
+import ast
 import os
 import subprocess
 import sys
@@ -84,6 +85,19 @@ def test_cf_bundle_version_is_numeric(version, expected):
 def test_cf_bundle_version_rejects_garbage():
     with pytest.raises(ValueError):
         cf_bundle_version("fatal: No names found")
+
+
+@pytest.mark.parametrize("version", ["0.14.4b3", "0.14.0b5.dev-abc1234", "0.14.4-research"])
+def test_aw_spec_short_and_build_versions_are_numeric(version):
+    tree = ast.parse((ROOT / "aw.spec").read_text())
+    bundle = next(node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                  and isinstance(node.func, ast.Name) and node.func.id == "BUNDLE")
+    values = {kw.arg: eval(compile(ast.Expression(kw.value), "aw.spec", "eval"),
+                           {"current_release": version, "cf_bundle_version": cf_bundle_version,
+                            "icon": "logo.icns"})
+              for kw in bundle.keywords if kw.arg in ("version", "info_plist")}
+    assert values["version"] == cf_bundle_version(version)
+    assert values["info_plist"]["CFBundleVersion"] == values["version"]
 
 
 def test_aw_spec_uses_the_helpers():

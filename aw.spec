@@ -264,7 +264,9 @@ if platform.system() == "Darwin":
         name="ActivityWatch.app",
         icon=icon,
         bundle_identifier="net.activitywatch.ActivityWatch",
-        version=current_release.lstrip("v"),
+        # PyInstaller uses this for CFBundleShortVersionString too; Apple
+        # requires the same numeric form there, not a beta/dev suffix.
+        version=cf_bundle_version(current_release),
         info_plist={
             "NSPrincipalClass": "NSApplication",
             "CFBundleExecutable": "MacOS/aw-qt",
@@ -272,8 +274,7 @@ if platform.system() == "Darwin":
             "NSAppleEventsUsageDescription": "Please grant access to use Apple Events",
             # This could be set to a more specific version string (including the commit id, for example)
             "CFBundleVersion": cf_bundle_version(current_release),
-            # Replaced by the 'version' kwarg above
-            # "CFBundleShortVersionString": current_release.lstrip('v'),
+            # CFBundleShortVersionString comes from the numeric 'version' above.
         },
     )
 
