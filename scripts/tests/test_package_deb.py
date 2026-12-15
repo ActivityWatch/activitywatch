@@ -60,11 +60,15 @@ def make_tree(tmp_path: Path, version: str) -> Path:
 
 
 def run_package_deb(
-    tmp_path: Path, root: Path, source_date_epoch: str | None = "1700000000"
+    tmp_path: Path,
+    root: Path,
+    source_date_epoch: str | None = "1700000000",
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = {"PATH": f"{tmp_path / 'bin'}:/usr/bin:/bin", "HOME": str(tmp_path)}
     if source_date_epoch is not None:
         env["SOURCE_DATE_EPOCH"] = source_date_epoch
+    env.update(extra_env or {})
     return subprocess.run(
         ["bash", "scripts/package/package-deb.sh"],
         cwd=root,
@@ -161,7 +165,10 @@ def test_dev_build_upgrades_from_hash_revision_scheme(tmp_path: Path) -> None:
     assert cmp.returncode == 0, f"1:0.14.0.dev-fff0000 should sort below {new}"
 
 
-@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+# The script runs with PATH=/usr/bin:/bin, so skip on the same lookup.
+@pytest.mark.skipif(
+    shutil.which("git", path="/usr/bin:/bin") is None, reason="needs git"
+)
 def test_dev_version_uses_commit_time_without_source_date_epoch(tmp_path: Path) -> None:
     root = make_tree(tmp_path, "v0.14.0.dev-abc1234")
     git_env = {
@@ -182,11 +189,35 @@ def test_dev_version_uses_commit_time_without_source_date_epoch(tmp_path: Path) 
     assert version == "1:0.14.0.dev+1712345678.abc1234"
 
 
+@pytest.mark.skipif(
+    shutil.which("git", path="/usr/bin:/bin") is None, reason="needs git"
+)
 def test_dev_version_without_commit_time_fails(tmp_path: Path) -> None:
+    # An enclosing checkout (CI, a dev tree) must not supply the commit time:
+    # without a ceiling, git discovers tmp_path/.git and the script succeeds.
+    git_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+        "GIT_AUTHOR_DATE": "@1712345678 +0000",
+        "GIT_COMMITTER_DATE": "@1712345678 +0000",
+    }
+    for args in (["init", "-q"], ["commit", "-qm", "x", "--allow-empty"]):
+        subprocess.run(["git", *args], cwd=tmp_path, env=git_env, check=True)
     root = make_tree(tmp_path, "v0.14.0.dev-abc1234")
-    result = run_package_deb(tmp_path, root, source_date_epoch=None)
+    result = run_package_deb(
+        tmp_path,
+        root,
+        source_date_epoch=None,
+        extra_env={"GIT_CEILING_DIRECTORIES": str(tmp_path)},
+    )
     assert result.returncode != 0
     assert "no commit time" in result.stderr
+    deb = root / "dist" / "activitywatch-v0.14.0.dev-abc1234-linux-x86_64.deb"
+    assert not deb.exists()
 
 
 @pytest.mark.skipif(shutil.which("dpkg") is None, reason="needs dpkg")
