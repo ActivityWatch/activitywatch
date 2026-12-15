@@ -91,7 +91,7 @@ Standard release publication does not invoke this command or change this branch.
 ## Tests
 
 ```sh
-uv run --with pytest --with 'semver>=3,<4' python3 -m pytest \
+uv run --with pytest --with pyyaml --with 'semver>=3,<4' python3 -m pytest \
   "$REPO_ROOT/scripts/tests/test_publish_research_feed.py" -q
 ```
 
