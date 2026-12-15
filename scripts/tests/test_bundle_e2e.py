@@ -50,6 +50,12 @@ def test_research_runs_on_its_own_port():
         ("v0.14.3", "v0.14.3", True),
         ("v0.14.3 (rust)", "0.14.3", True),
         ("v0.14.0b5", "v0.14.0b5", True),
+        # aw-server-rust reports prereleases in semver form.
+        ("v0.14.4-beta.3 (rust)", "v0.14.4b3", True),
+        ("v0.14.4-rc.1 (rust)", "v0.14.4rc1", True),
+        ("v0.14.4-alpha.2 (rust)", "v0.14.4a2", True),
+        ("v0.14.4-beta.2 (rust)", "v0.14.4b3", False),
+        ("v0.14.4-beta.3 (rust)", "v0.14.4", False),
         ("v0.14.2", "v0.14.3", False),
         ("", "v0.14.3", False),
     ],
@@ -65,6 +71,11 @@ def test_version_matches(reported, expected, ok):
         ("v0.14.4b3-research", "research", True),
         # The Qt research bundle's servers report the plain version.
         ("v0.14.4b3", "research", True),
+        # Since #1608 the Qt research bundle runs only aw-server-rust, which
+        # reports the semver prerelease plus the edition suffix.
+        ("v0.14.4-beta.3-research (rust)", "research", True),
+        ("v0.14.4-beta.3-research (rust)", "standard", False),
+        ("v0.14.4-beta.2-research (rust)", "research", False),
         # A standard bundle reporting the research build is a wrong artifact.
         ("v0.14.4b3-research", "standard", False),
         ("v0.14.4b2-research", "research", False),
@@ -84,6 +95,7 @@ def test_research_bundle_may_report_its_edition_suffix(reported, edition, ok):
         ("standard qt", "v0.14.4b3", "v0.14.4b3", "standard"),
         ("standard tauri", "v0.14.4b3", "v0.14.4b3", "standard"),
         ("research qt", "v0.14.4b3", "v0.14.4b3", "research"),
+        ("research qt, rust server", "v0.14.4b3", "v0.14.4-beta.3-research (rust)", "research"),
         ("research tauri, stripped tag", "v0.14.4b3", "v0.14.4b3-research", "research"),
         ("research tauri, full tag", "v0.14.4b3-research", "v0.14.4b3-research", "research"),
         ("research tauri, full tag, plain server", "v0.14.4b3-research", "v0.14.4b3", "research"),
@@ -92,7 +104,7 @@ def test_research_bundle_may_report_its_edition_suffix(reported, edition, ok):
 def test_workflow_expect_version_matches_each_leg(leg, expected, reported, edition):
     assert e2e.version_matches(reported, expected, edition), leg
     # A stale server still fails on every leg, whichever form was passed.
-    stale = reported.replace("b3", "b2")
+    stale = reported.replace("b3", "b2").replace("beta.3", "beta.2")
     assert not e2e.version_matches(stale, expected, edition), leg
 
 

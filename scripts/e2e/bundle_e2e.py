@@ -100,10 +100,19 @@ def default_port(edition: str) -> int:
     return RESEARCH_PORT if edition == "research" else STANDARD_PORT
 
 
+# aw-server-rust reports prereleases in semver form (`0.14.4-beta.3`), while
+# tags and the Python server use the PEP 440 form (`0.14.4b3`).
+_SEMVER_PRERELEASE = re.compile(r"^(\d+\.\d+\.\d+)-(alpha|beta|rc)\.(\d+)")
+_PEP440_PRERELEASE = {"alpha": "a", "beta": "b", "rc": "rc"}
+
+
 def normalize_version(version: str) -> str:
-    """`v0.14.3 (rust)` and `0.14.3` both become `0.14.3`."""
+    """`v0.14.3 (rust)` and `0.14.3` both become `0.14.3`; `0.14.4-beta.3` becomes `0.14.4b3`."""
     version = version.strip().split()[0] if version.strip() else ""
-    return version[1:] if version.startswith("v") else version
+    version = version[1:] if version.startswith("v") else version
+    return _SEMVER_PRERELEASE.sub(
+        lambda m: f"{m[1]}{_PEP440_PRERELEASE[m[2]]}{m[3]}", version
+    )
 
 
 def version_matches(reported: str, expected: str, edition: str = "standard") -> bool:
