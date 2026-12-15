@@ -991,6 +991,26 @@ def test_afk_sliver_events_do_not_satisfy_a_phase():
     assert any("no 'not-afk' afk event covering" in f for f in failures)
 
 
+def test_afk_duplicate_sliver_events_are_not_counted_twice():
+    # Two identical 0.6s afk events cover 0.6s of the phase, not 1.2s (#1606).
+    events = [_afk(T0 - 5, 15.0, "not-afk"), _afk(T0 + 33, 0.6, "afk"), _afk(T0 + 33, 0.6, "afk"), _afk(T0 + 40.5, 9.5, "not-afk")]
+    failures = e2e.check_afk_events(events, AFK_LOG, timeout=15)
+    assert any("no 'afk' afk event covering" in f for f in failures)
+
+
+def test_afk_overlapping_events_covering_a_second_still_pass():
+    events = [_afk(T0 - 5, 15.0, "not-afk"), _afk(T0 + 33, 0.8, "afk"), _afk(T0 + 33.5, 0.8, "afk"), _afk(T0 + 40.5, 9.5, "not-afk")]
+    assert e2e.check_afk_events(events, AFK_LOG, timeout=15) == []
+
+
+def test_afk_fragmented_contradictory_events_are_rejected():
+    # Subsecond opposite-status events across the idle phase must not slip through (#1606).
+    events = [_afk(T0 - 5, 15.0, "not-afk"), _afk(T0 + 10, 30.5, "afk"), _afk(T0 + 40.5, 9.5, "not-afk")]
+    events += [_afk(T0 + 31 + 0.5 * i, 0.5, "not-afk") for i in range(16)]
+    failures = e2e.check_afk_events(events, AFK_LOG, timeout=15)
+    assert any("contradictory 'not-afk'" in f for f in failures)
+
+
 def test_afk_events_split_by_a_heartbeat_still_cover_the_phase():
     events = [_afk(T0 - 5, 15.0, "not-afk"), _afk(T0 + 10, 15.0, "afk"), _afk(T0 + 25, 15.5, "afk"), _afk(T0 + 40.5, 9.5, "not-afk")]
     assert e2e.check_afk_events(events, AFK_LOG, timeout=15) == []

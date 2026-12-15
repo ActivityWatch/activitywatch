@@ -1582,7 +1582,12 @@ def check_afk_events(
         # the right status and stops would pass. Require a second of overlap. Not the
         # whole interior, because the afk watcher polls every 5s, so an event can start
         # that long after the input that caused it.
-        overlap = sum(max(0.0, min(e, mid_hi) - max(s, mid_lo)) for s, e, t in spans if t == status)
+        # Measure the union, so duplicate or overlapping events are not counted twice.
+        covered = sorted((max(s, mid_lo), min(e, mid_hi)) for s, e, t in spans if t == status and e > mid_lo and s < mid_hi)
+        overlap, reach = 0.0, mid_lo
+        for s, e in covered:
+            overlap += max(0.0, e - max(s, reach))
+            reach = max(reach, e)
         if overlap < min(1.0, mid_hi - mid_lo):
             failures.append(f"no {status!r} afk event covering {lo:.0f}-{hi:.0f}")
             continue
