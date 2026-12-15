@@ -3,7 +3,11 @@
 # requires-python = ">=3.9"
 # dependencies = ["semver>=3,<4"]
 # ///
-"""Validate and prepare a research feed commit; publish only with --publish."""
+"""Validate and prepare an updater feed commit; publish only with --publish.
+
+Default channel is research. `--channel beta` republishes a standard release's
+`latest.json` onto `beta-updates` as `latest-beta.json`.
+"""
 
 import argparse
 from datetime import datetime
@@ -20,9 +24,9 @@ from urllib.request import Request, urlopen
 from semver import Version
 
 REPOSITORY = "ActivityWatch/activitywatch"
-REF = "refs/heads/research-updates"
-MANIFEST = "latest-research.json"
-# Keep in step with build-tauri's release matrix. A reduced rollout needs review.
+# Keep in step with build-tauri's release matrix. A reduced *research* rollout
+# needs review. The beta channel accepts a non-empty subset: shipped standard
+# manifests omit Windows (v0.14.3) or Linux deb/rpm (v0.14.0b8).
 # Linux installer-specific keys match tauri-plugin-updater's
 # {os}-{arch}-{installer} lookup (deb/rpm). AppImage stays on the unsuffixed
 # linux-<arch> key already in the field.
@@ -37,18 +41,71 @@ TARGETS = {
     "linux-x86_64-rpm": ("rpm",),
     "windows-x86_64": ("exe", "nsis.zip", "msi", "msi.zip"),
 }
+CHANNELS = {
+    "research": {
+        "ref": "refs/heads/research-updates",
+        "manifest": "latest-research.json",
+        "tag_re": r"v[0-9]+\.[0-9]+\.[0-9]+(?:(?:a|b|rc)[0-9]+)?-research",
+        "tag_kind": "research",
+        "filename_token": "research",
+        "require_complete_matrix": True,
+        "commit": "chore(updater): offer research {version}",
+    },
+    "beta": {
+        "ref": "refs/heads/beta-updates",
+        "manifest": "latest-beta.json",
+        "tag_re": r"v[0-9]+\.[0-9]+\.[0-9]+(?:(?:a|b|rc)[0-9]+)?",
+        "tag_kind": "standard",
+        "filename_token": "",
+        "require_complete_matrix": False,
+        "commit": "chore(updater): offer beta {version}",
+    },
+}
+# Backward-compatible aliases: existing tests and docs name the research channel.
+REF = CHANNELS["research"]["ref"]
+MANIFEST = CHANNELS["research"]["manifest"]
 
 
 def public_bytes(url):
     """Unauthenticated reads prove the release/signature is publicly available."""
-    request = Request(url, headers={"User-Agent": "ActivityWatch-research-publisher"})
+    request = Request(url, headers={"User-Agent": "ActivityWatch-feed-publisher"})
     with urlopen(request, timeout=30) as response:
         return response.read()
 
 
-def validate_manifest(manifest, release, tag, fetch=None):
+def normalized_version(raw_version):
+    return re.sub(
+        r"(a|b|rc)([0-9]+)$",
+        lambda m: "-" + {"a": "alpha", "b": "beta", "rc": "rc"}[m[1]] + "." + m[2],
+        raw_version,
+    )
+
+
+def raw_version(channel, tag):
+    cfg = CHANNELS[channel]
+    if not re.fullmatch(cfg["tag_re"], tag):
+        raise ValueError(f"Expected a versioned {cfg['tag_kind']} release tag")
+    body = tag[1:]
+    token = cfg["filename_token"]
+    if token:
+        suffix = "-" + token
+        if not body.endswith(suffix):
+            raise ValueError(f"Expected a versioned {cfg['tag_kind']} release tag")
+        body = body[: -len(suffix)]
+    return body
+
+
+def bundle_prefix(channel, version):
+    token = CHANNELS[channel]["filename_token"]
+    if token:
+        return f"activitywatch-tauri-{token}-{version}-"
+    return f"activitywatch-tauri-{version}-"
+
+
+def validate_manifest(manifest, release, tag, fetch=None, channel="research"):
     if fetch is None:
         fetch = public_bytes
+    cfg = CHANNELS[channel]
     if set(manifest) != {"version", "notes", "pub_date", "platforms"}:
         raise ValueError("Expected only the four static updater manifest fields")
     if not isinstance(manifest["notes"], str):
@@ -60,17 +117,13 @@ def validate_manifest(manifest, release, tag, fetch=None):
     ):
         raise ValueError("Manifest pub_date must be an RFC3339 timestamp")
     datetime.fromisoformat(date.replace("Z", "+00:00"))
-    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:(?:a|b|rc)[0-9]+)?-research", tag):
-        raise ValueError("Expected a versioned research release tag")
-    raw_version = tag[1 : -len("-research")]
-    expected_version = re.sub(
-        r"(a|b|rc)([0-9]+)$",
-        lambda m: "-" + {"a": "alpha", "b": "beta", "rc": "rc"}[m[1]] + "." + m[2],
-        raw_version,
-    )
+    raw = raw_version(channel, tag)
+    expected_version = normalized_version(raw)
     Version.parse(expected_version)
     if manifest["version"] != expected_version:
-        raise ValueError("Manifest version must match the normalized research tag")
+        raise ValueError(
+            f"Manifest version must match the normalized {cfg['tag_kind']} tag"
+        )
     if (
         release["tag_name"] != tag
         or release["draft"] is not False
@@ -80,21 +133,29 @@ def validate_manifest(manifest, release, tag, fetch=None):
         raise ValueError(
             "Release must be published, immutable, non-draft, and match the tag"
         )
-    if not isinstance(manifest["platforms"], dict) or set(manifest["platforms"]) != set(
-        TARGETS
-    ):
+    if not isinstance(manifest["platforms"], dict):
         raise ValueError(
             "Manifest must contain exactly the complete required target matrix"
+        )
+    keys = set(manifest["platforms"])
+    if cfg["require_complete_matrix"]:
+        if keys != set(TARGETS):
+            raise ValueError(
+                "Manifest must contain exactly the complete required target matrix"
+            )
+    elif not keys or not keys <= set(TARGETS):
+        raise ValueError(
+            "Manifest platforms must be a non-empty subset of the known target matrix"
         )
     assets = {asset["name"]: asset for asset in release["assets"]}
     if len(assets) != len(release["assets"]):
         raise ValueError("Duplicate release asset names")
     base_url = f"https://github.com/{REPOSITORY}/releases/download/{tag}/"
+    prefix = bundle_prefix(channel, raw)
     for target, entry in manifest["platforms"].items():
         if set(entry) != {"url", "signature"}:
             raise ValueError(f"Expected only url and signature for {target}")
-        prefix = f"activitywatch-tauri-research-{raw_version}-{target}."
-        names = [prefix + ext for ext in TARGETS[target]]
+        names = [prefix + target + "." + ext for ext in TARGETS[target]]
         matches = [name for name in names if entry["url"] == base_url + name]
         if len(matches) != 1:
             raise ValueError(
@@ -132,53 +193,57 @@ def git(repo, *args, input=None):
     ).stdout.strip()
 
 
-def remote_parent(repo, remote):
-    result = git(repo, "ls-remote", "--refs", remote, REF)
+def remote_parent(repo, remote, channel="research"):
+    result = git(repo, "ls-remote", "--refs", remote, CHANNELS[channel]["ref"])
     return result.split()[0] if result else "absent"
 
 
-def prepare(repo, remote, expected_parent, manifest):
+def prepare(repo, remote, expected_parent, manifest, channel="research"):
     """Create a new isolated checkout, retaining all existing feed branch files."""
+    cfg = CHANNELS[channel]
+    ref = cfg["ref"]
+    feed_manifest = cfg["manifest"]
     repo.mkdir(parents=True, exist_ok=False)
     git(repo, "init", "--quiet")
-    if remote_parent(repo, remote) != expected_parent:
+    if remote_parent(repo, remote, channel) != expected_parent:
         raise ValueError("Stale expected parent; reread the feed and retry validation")
     if expected_parent != "absent":
-        git(repo, "fetch", "--no-tags", remote, REF)
+        git(repo, "fetch", "--no-tags", remote, ref)
         if git(repo, "rev-parse", "FETCH_HEAD") != expected_parent:
             raise ValueError("Feed changed during fetch; reread and retry")
         git(repo, "checkout", "--detach", expected_parent)
-        current = json.loads(git(repo, "show", f"{expected_parent}:{MANIFEST}"))
+        current = json.loads(git(repo, "show", f"{expected_parent}:{feed_manifest}"))
         old, new = Version.parse(current["version"]), Version.parse(manifest["version"])
         if new < old:
-            raise ValueError("Refusing research feed version regression")
+            raise ValueError(f"Refusing {channel} feed version regression")
         if new == old:
             if manifest != current:
                 raise ValueError("Conflicting content at equal SemVer precedence")
             return None
     else:
-        git(repo, "checkout", "--orphan", "research-updates")
+        git(repo, "checkout", "--orphan", ref.removeprefix("refs/heads/"))
     # Replace any old symlink rather than following a path outside this checkout.
-    path = repo / MANIFEST
+    path = repo / feed_manifest
     if path.is_symlink():
         path.unlink()
     path.write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
-    git(repo, "add", "--", MANIFEST)
+    git(repo, "add", "--", feed_manifest)
     git(
         repo,
         "commit",
         "-m",
-        f"chore(updater): offer research {manifest['version']}",
+        cfg["commit"].format(version=manifest["version"]),
         "--",
-        MANIFEST,
+        feed_manifest,
     )
     return git(repo, "rev-parse", "HEAD")
 
 
-def publish(repo, remote, expected_parent, commit):
+def publish(repo, remote, expected_parent, commit, channel="research"):
     """Assert the advertised parent in pre-push, then use Git's normal FF/CAS."""
+    ref = CHANNELS[channel]["ref"]
     if git(repo, "rev-list", "--parents", "-n", "1", commit).split() != (
         [commit] if expected_parent == "absent" else [commit, expected_parent]
     ):
@@ -201,7 +266,7 @@ def publish(repo, remote, expected_parent, commit):
                 "data = sys.stdin.read()\n"
                 "rows = [line.split() for line in data.splitlines()]\n"
                 f"expected = {expected_oid!r}\n"
-                f"if len(rows) != 1 or rows[0][1:] != [{commit!r}, {REF!r}, expected]:\n"
+                f"if len(rows) != 1 or rows[0][1:] != [{commit!r}, {ref!r}, expected]:\n"
                 "    sys.exit('Feed parent changed during push; reread and retry')\n"
                 f"hook = {str(original_hook)!r}\n"
                 "if os.access(hook, os.X_OK):\n"
@@ -220,12 +285,18 @@ def publish(repo, remote, expected_parent, commit):
             "push",
             "--porcelain",
             remote,
-            f"{commit}:{REF}",
+            f"{commit}:{ref}",
         )
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--channel",
+        choices=tuple(CHANNELS),
+        default="research",
+        help="research writes latest-research.json; beta republishes standard latest.json",
+    )
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--tag", required=True)
     parser.add_argument(
@@ -245,6 +316,7 @@ def main(argv=None):
         help="Explicitly push after validation and preparation",
     )
     args = parser.parse_args(argv)
+    cfg = CHANNELS[args.channel]
     remote = f"https://github.com/{REPOSITORY}.git"
     try:
         if args.expected_parent != "absent" and not re.fullmatch(
@@ -257,14 +329,20 @@ def main(argv=None):
                 f"https://api.github.com/repos/{REPOSITORY}/releases/tags/{quote(args.tag, safe='')}"
             )
         )
-        validate_manifest(manifest, release, args.tag)
+        validate_manifest(
+            manifest, release, args.tag, channel=args.channel
+        )
         repo = args.work_dir.resolve()
-        commit = prepare(repo, remote, args.expected_parent, manifest)
+        commit = prepare(
+            repo, remote, args.expected_parent, manifest, channel=args.channel
+        )
         if commit is None:
             print("NO-OP: identical manifest already published")
         elif args.publish:
-            publish(repo, remote, args.expected_parent, commit)
-            print(f"Published {commit} on {REF}")
+            publish(
+                repo, remote, args.expected_parent, commit, channel=args.channel
+            )
+            print(f"Published {commit} on {cfg['ref']}")
         else:
             print(f"Prepared {commit} in {repo}; remote unchanged (no --publish)")
     except (

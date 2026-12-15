@@ -1,7 +1,9 @@
 # Research updater feed publisher
 
-`publish_research_feed.py` prepares an ordinary commit of
-`latest-research.json` on the `research-updates` branch. It preserves branch
+`publish_research_feed.py` (default `--channel research`) prepares an ordinary
+commit of `latest-research.json` on the `research-updates` branch. The same
+command publishes the standard beta channel (`--channel beta`); see
+[BETA_FEED.md](BETA_FEED.md). It preserves branch
 history and existing files. The default invocation changes only a new local
 checkout. `--publish` explicitly enables the remote update.
 
