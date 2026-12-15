@@ -403,6 +403,43 @@ def test_setup_exe_installs_silently_per_user_into_the_workdir(tmp_path, monkeyp
     assert e2e.find_entrypoint(root, "qt") == out / "installed" / "aw-qt.exe"
 
 
+def test_setup_exe_timeout_reports_the_install_log(tmp_path, monkeypatch):
+    # ActivityWatch/activitywatch#1614: a hung installer is a setup error with its log tail
+    f = tmp_path / "activitywatch-v0.14.3-windows-x86_64-setup.exe"
+    f.write_bytes(b"")
+    out = tmp_path / "work" / "unpacked"
+
+    def run(cmd, **kw):
+        (out.parent / f"{f.stem}-install.log").write_text("line1\nExtracting files.\n")
+        raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+
+    _fake_windows(monkeypatch, run)
+    with pytest.raises(e2e.SetupError, match="timed out after 300s.*Extracting files"):
+        try:
+            e2e.unpack(f, out)
+        finally:
+            monkeypatch.setattr(e2e.os, "name", REAL_OS_NAME)
+
+
+def test_deb_install_timeout_reports_apt_stderr(tmp_path, monkeypatch):
+    f = tmp_path / "aw-tauri_0.14.3_amd64.deb"
+    f.write_bytes(b"")
+
+    def run(cmd, **kw):
+        if cmd[0] == "dpkg-deb":
+            return subprocess.CompletedProcess(cmd, 0, "aw-tauri\n", "")
+        # the raw bytes TimeoutExpired keeps even under text=True
+        raise subprocess.TimeoutExpired(cmd, kw["timeout"], stderr=b"Unpacking aw-tauri\nWaiting for lock\n")
+
+    monkeypatch.setattr(e2e.sys, "platform", "linux")
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(e2e.os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setenv("AW_E2E_ALLOW_SYSTEM_INSTALL", "1")
+    monkeypatch.setattr(e2e.subprocess, "run", run)
+    with pytest.raises(e2e.SetupError, match="apt-get timed out after 600s.*Waiting for lock"):
+        e2e._install_deb(f, tmp_path / "out")
+
+
 def test_setup_exe_failure_reports_the_install_log(tmp_path, monkeypatch):
     f = tmp_path / "activitywatch-v0.14.3-windows-x86_64-setup.exe"
     f.write_bytes(b"")
