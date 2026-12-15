@@ -421,23 +421,41 @@ def test_setup_exe_timeout_reports_the_install_log(tmp_path, monkeypatch):
             monkeypatch.setattr(e2e.os, "name", REAL_OS_NAME)
 
 
-def test_deb_install_timeout_reports_apt_stderr(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "stdout,stderr,expected",
+    [
+        (b"Unpacking aw-tauri\nSetting up aw-tauri\n", None,
+         "stdout: Unpacking aw-tauri | Setting up aw-tauri"),
+        ("Unpacking aw-tauri\n", "", "stdout: Unpacking aw-tauri"),
+        (None, b"Waiting for lock\n", "stderr: Waiting for lock"),
+        (None, None, "no output"),
+        (b"Unpacking aw-tauri\n", b"debconf warning\n",
+         "stdout: Unpacking aw-tauri; stderr: debconf warning"),
+        (b"old progress\n1\n2\n3\nSetting up aw-tauri\n",
+         b"old warning\na\nb\nc\nwarning \xff\n",
+         "stdout: 1 | 2 | 3 | Setting up aw-tauri; stderr: a | b | c | warning \ufffd"),
+    ],
+)
+def test_deb_install_timeout_reports_apt_output(tmp_path, monkeypatch, stdout, stderr, expected):
     f = tmp_path / "aw-tauri_0.14.3_amd64.deb"
     f.write_bytes(b"")
 
     def run(cmd, **kw):
         if cmd[0] == "dpkg-deb":
             return subprocess.CompletedProcess(cmd, 0, "aw-tauri\n", "")
-        # the raw bytes TimeoutExpired keeps even under text=True
-        raise subprocess.TimeoutExpired(cmd, kw["timeout"], stderr=b"Unpacking aw-tauri\nWaiting for lock\n")
+        assert cmd == ["apt-get", "install", "-y", str(f.resolve())]
+        assert kw["capture_output"] and kw["text"]
+        # apt progress is stdout; TimeoutExpired retains bytes even under text=True.
+        raise subprocess.TimeoutExpired(cmd, kw["timeout"], output=stdout, stderr=stderr)
 
     monkeypatch.setattr(e2e.sys, "platform", "linux")
     monkeypatch.setattr(e2e.shutil, "which", lambda name: "/usr/bin/" + name)
     monkeypatch.setattr(e2e.os, "geteuid", lambda: 0, raising=False)
     monkeypatch.setenv("AW_E2E_ALLOW_SYSTEM_INSTALL", "1")
     monkeypatch.setattr(e2e.subprocess, "run", run)
-    with pytest.raises(e2e.SetupError, match="apt-get timed out after 600s.*Waiting for lock"):
-        e2e._install_deb(f, tmp_path / "out")
+    with pytest.raises(e2e.SetupError) as error:
+        e2e.unpack(f, tmp_path / "out")
+    assert str(error.value) == f"{f.name}: apt-get timed out after 600s; {expected}"
 
 
 def test_setup_exe_failure_reports_the_install_log(tmp_path, monkeypatch):

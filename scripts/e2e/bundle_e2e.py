@@ -238,9 +238,15 @@ def _install_deb(package: Path, dest: Path) -> None:
             timeout=600,
         )
     except subprocess.TimeoutExpired as e:
-        # TimeoutExpired keeps the raw bytes even when text=True
-        stderr = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else e.stderr or ""
-        raise SetupError(f"{package.name}: apt-get timed out after {e.timeout}s; {' | '.join(stderr.splitlines()[-4:]) or 'no output'}") from e
+        # TimeoutExpired keeps the raw bytes even when text=True. Preserve
+        # both streams: apt progress is stdout, warnings/errors are stderr.
+        tails = []
+        for label, output in (("stdout", e.stdout), ("stderr", e.stderr)):
+            text = output.decode(errors="replace") if isinstance(output, bytes) else output or ""
+            tail = " | ".join(text.splitlines()[-4:])
+            if tail:
+                tails.append(f"{label}: {tail}")
+        raise SetupError(f"{package.name}: apt-get timed out after {e.timeout}s; {'; '.join(tails) or 'no output'}") from e
     if proc.returncode != 0:
         raise SetupError(f"{package.name}: apt-get exited {proc.returncode}; {' | '.join(proc.stderr.splitlines()[-4:])}")
     # Keep a payload copy for static checks (notably the research web UI
