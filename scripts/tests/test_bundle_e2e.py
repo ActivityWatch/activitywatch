@@ -277,6 +277,69 @@ def test_entry_point_that_never_serves_fails(tmp_path, monkeypatch):
     assert "Module aw-server not found" in report
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="uses a POSIX shell script as the entry point")
+def test_entry_point_that_ignores_sigterm_fails(tmp_path, monkeypatch):
+    # Stands in for aw-qt before ActivityWatch/aw-qt#169: it serves, but SIGTERM
+    # does not stop it, so aw-qt's single-instance lock would stay held.
+    import json
+
+    root = tmp_path / "bundle" / "activitywatch"
+    root.mkdir(parents=True)
+    entry = root / "aw-qt"
+    entry.write_text("#!/bin/sh\ntrap '' TERM\nwhile :; do sleep 1; done\n")
+    entry.chmod(0o755)
+
+    def fake_json(url):
+        if url.endswith("/buckets/"):
+            return ["aw-watcher-afk_test", "aw-watcher-window_test"]
+        return {"testing": False, "version": "v0.14.3"}
+
+    monkeypatch.setattr(e2e, "port_in_use", lambda p: False)
+    monkeypatch.setattr(e2e, "get_json", fake_json)
+    code = e2e.main(
+        [
+            str(tmp_path / "bundle"),
+            "--port",
+            "5999",
+            "--startup-timeout",
+            "2",
+            "--duration",
+            "0.3",
+            "--interval",
+            "0.05",
+            "--shutdown-timeout",
+            "1",
+            "--workdir",
+            str(tmp_path / "work"),
+            "--report",
+            str(tmp_path / "r.json"),
+        ]
+    )
+    report = json.loads((tmp_path / "r.json").read_text())
+    assert code == 1
+    assert any("did not exit within" in failure for failure in report["failures"])
+    # The SIGKILL cleanup still runs and is reported.
+    assert report["shutdown"]["entry_exited"] is False
+    assert report["shutdown"]["killed"]
+
+
+def test_shutdown_failures_cover_the_restart_shutdown():
+    # The restart leg must not let a hung entry point hide either.
+    failures = e2e.shutdown_failures(
+        " after the restart",
+        {
+            "survivors_checked": True,
+            "entry_exited": False,
+            "killed": {123: "aw-qt --verbose"},
+            "still_running": {456: "aw-server"},
+        },
+        timeout=30,
+    )
+    assert any("did not exit within 30s of SIGTERM after the restart" in f for f in failures)
+    assert any("SIGKILLed aw-qt --verbose" in f for f in failures)
+    assert any("still running after SIGKILL after the restart: PID 456: aw-server" in f for f in failures)
+
+
 @pytest.mark.parametrize("suffix", [".zip", ".tar.gz"])
 def test_malformed_archive_replaces_stale_report(tmp_path, monkeypatch, suffix):
     import json
