@@ -1,6 +1,7 @@
 import argparse
 import importlib.util
 import io
+import json
 import os
 import plistlib
 import stat
@@ -243,6 +244,42 @@ def test_parse_ps_groups_excludes_other_groups_and_zombies():
 def test_missing_artifact_exits_2(tmp_path, capsys):
     assert e2e.main([str(tmp_path / "nope.zip"), "--report", str(tmp_path / "r.json")]) == 2
     assert '"setup_error"' in (tmp_path / "r.json").read_text()
+
+
+def _deflated_zip(path, payload):
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("activitywatch/aw-qt", payload)
+    return path
+
+
+def test_valid_deflated_zip_unpacks_in_stdlib_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr(e2e.shutil, "which", lambda _: None)
+    payload = b"#!/bin/sh\n" + b"x" * 4096
+    archive = _deflated_zip(tmp_path / "ok.zip", payload)
+    root = e2e.unpack(archive, tmp_path / "out")
+    assert (root / "activitywatch" / "aw-qt").read_bytes() == payload
+
+
+def test_corrupt_deflate_member_replaces_stale_report(tmp_path, monkeypatch, capsys):
+    """A zlib.error from ZIP member decompression is a setup error, not a crash."""
+    monkeypatch.setattr(e2e.shutil, "which", lambda _: None)
+    monkeypatch.setattr(e2e, "port_in_use", lambda port: False)
+    payload = b"#!/bin/sh\n" + os.urandom(1024) * 4
+    archive = _deflated_zip(tmp_path / "activitywatch-v0.14.3-linux-x86_64.zip", payload)
+    with zipfile.ZipFile(archive) as zf:
+        info = zf.infolist()[0]
+    raw = bytearray(archive.read_bytes())
+    data_start = info.header_offset + 30 + len(info.filename.encode()) + len(info.extra)
+    for i in range(data_start, data_start + min(64, info.compress_size)):
+        raw[i] = 0xFF
+    archive.write_bytes(bytes(raw))
+    report = tmp_path / "r.json"
+    report.write_text('{"passed": true}\n')
+    assert e2e.main([str(archive), "--workdir", str(tmp_path / "w"), "--report", str(report)]) == 2
+    fresh = json.loads(report.read_text())
+    assert fresh["passed"] is False
+    assert "decompress" in fresh["setup_error"].lower()
+    assert "SETUP ERROR" in capsys.readouterr().err
 
 
 def test_missing_artifact_creates_report_parent(tmp_path, capsys):
