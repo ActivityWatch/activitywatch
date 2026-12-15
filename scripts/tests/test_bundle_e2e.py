@@ -5,6 +5,7 @@ import json
 import os
 import plistlib
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -279,6 +280,49 @@ def test_corrupt_deflate_member_replaces_stale_report(tmp_path, monkeypatch, cap
     fresh = json.loads(report.read_text())
     assert fresh["passed"] is False
     assert "decompress" in fresh["setup_error"].lower()
+    assert "SETUP ERROR" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("app", ["qt", "tauri"])
+@pytest.mark.parametrize(
+    "failure,message",
+    [
+        ("unsupported", "compression method"),
+        ("encrypted", "password"),
+        ("missing_lzma", "lzma"),
+    ],
+)
+def test_unreadable_zip_member_replaces_stale_report(tmp_path, monkeypatch, capsys, app, failure, message):
+    monkeypatch.setattr(e2e.shutil, "which", lambda _: None)
+    monkeypatch.setattr(e2e, "port_in_use", lambda port: False)
+    archive = tmp_path / "bundle.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("activitywatch/aw-qt", b"bundle contents")
+    raw = bytearray(archive.read_bytes())
+    central = raw.index(b"PK\x01\x02")
+    if failure == "encrypted":
+        struct.pack_into("<H", raw, 6, 1)
+        struct.pack_into("<H", raw, central + 8, 1)
+    else:
+        method = 9 if failure == "unsupported" else zipfile.ZIP_LZMA
+        struct.pack_into("<H", raw, 8, method)
+        struct.pack_into("<H", raw, central + 10, method)
+        if failure == "missing_lzma":
+            monkeypatch.setattr(zipfile, "lzma", None)
+    archive.write_bytes(raw)
+    report = tmp_path / "e2e" / "bundle.zip.json"
+    report.parent.mkdir()
+    report.write_text('{"passed": true, "previous_run": true}\n')
+    # release.yml invokes this CLI for both apps; exercise run/unpack/extract,
+    # not a mocked exception at main() or a direct call to the edited helper.
+    assert e2e.main([
+        str(archive), "--app", app, "--workdir", str(tmp_path / "e2e" / "bundle.zip"),
+        "--report", str(report),
+    ]) == 2
+    fresh = json.loads(report.read_text())
+    assert fresh["passed"] is False
+    assert "previous_run" not in fresh
+    assert message in fresh["setup_error"].lower()
     assert "SETUP ERROR" in capsys.readouterr().err
 
 
