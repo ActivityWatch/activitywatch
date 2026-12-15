@@ -62,10 +62,19 @@ Validation requires:
 ## Publish after release acceptance
 
 The workflow pushes with `--publish`. Manual use is the same invocation with a
-**new** work directory and `--publish`. An older version is refused. Equal
-SemVer with different content is refused. Identical parsed content is a no-op.
+**new** work directory and `--publish`. An older beta version is a successful
+no-op: a stable hotfix published below a newer prerelease must not rewind the
+feed or turn an expected skip into a failed workflow. Equal SemVer with different
+content is refused. Identical parsed content is a no-op. Research still refuses
+older versions. Release and signature validation run before any skip.
 The publisher checks the remote parent at fetch and in pre-push, then
 fast-forwards without force.
+
+Workflow concurrency is per tag, so distinct releases cannot evict each other's
+pending run. If another tag advances the feed during publication, the workflow
+rereads the parent and revalidates in a fresh work directory, up to five attempts.
+A failure with an unchanged parent stays red; exhausted contention is also an
+explicit failure requiring a retry, never a silently dropped release.
 
 Provision the branch with the current stable manifest **before** any client
 ships the `channel = "beta"` setting:
@@ -81,7 +90,7 @@ After a successful push, verify the public feed separately:
 ## Tests
 
 ```sh
-uv run --with pytest --with 'semver>=3,<4' python3 -m pytest \
+uv run --with pytest --with pyyaml --with 'semver>=3,<4' python3 -m pytest \
   "$REPO_ROOT/scripts/tests/test_publish_research_feed.py" -q
 ```
 

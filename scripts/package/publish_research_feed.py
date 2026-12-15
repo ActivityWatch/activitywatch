@@ -215,6 +215,8 @@ def prepare(repo, remote, expected_parent, manifest, channel="research"):
         current = json.loads(git(repo, "show", f"{expected_parent}:{feed_manifest}"))
         old, new = Version.parse(current["version"]), Version.parse(manifest["version"])
         if new < old:
+            if channel == "beta":
+                return None
             raise ValueError(f"Refusing {channel} feed version regression")
         if new == old:
             if manifest != current:
@@ -337,7 +339,7 @@ def main(argv=None):
             repo, remote, args.expected_parent, manifest, channel=args.channel
         )
         if commit is None:
-            print("NO-OP: identical manifest already published")
+            print("NO-OP: feed unchanged (identical or newer version already published)")
         elif args.publish:
             publish(
                 repo, remote, args.expected_parent, commit, channel=args.channel

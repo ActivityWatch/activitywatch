@@ -2,7 +2,9 @@
 
 import importlib.util
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 
 import pytest
@@ -23,8 +25,17 @@ def fixture(beta=5, channel="research", tag=None):
     raw = tag[1:]
     if raw.endswith("-research"):
         raw = raw[: -len("-research")]
-    version = publisher.normalized_version(raw)
-    prefix = publisher.bundle_prefix(channel, raw)
+    # Independent release spelling: do not use the validator's helpers as oracle.
+    version = re.sub(
+        r"(a|b|rc)([0-9]+)$",
+        lambda m: "-" + {"a": "alpha", "b": "beta", "rc": "rc"}[m[1]] + "." + m[2],
+        raw,
+    )
+    prefix = (
+        f"activitywatch-tauri-research-{raw}-"
+        if channel == "research"
+        else f"activitywatch-tauri-{raw}-"
+    )
     base = f"https://github.com/ActivityWatch/activitywatch/releases/download/{tag}/"
     manifest = {
         "version": version,
@@ -515,8 +526,8 @@ def test_beta_prepare_writes_beta_branch_and_filename(tmp_path, remote):
 def test_beta_late_release_cannot_replace_newer(tmp_path, remote):
     repo, first = candidate(tmp_path, remote, "b6", beta=6, channel="beta")
     publisher.publish(repo, remote, "absent", first, channel="beta")
-    with pytest.raises(ValueError, match="regression"):
-        candidate(tmp_path, remote, "late-b5", first, 5, channel="beta")
+    _, late = candidate(tmp_path, remote, "late-b5", first, 5, channel="beta")
+    assert late is None
     new_repo, second = candidate(tmp_path, remote, "b10", first, 10, channel="beta")
     publisher.publish(new_repo, remote, first, second, channel="beta")
     assert publisher.remote_parent(repo, remote, channel="beta") == second
@@ -569,3 +580,106 @@ def test_cli_beta_channel_publishes_beta_ref(
     assert publisher.remote_parent(work, remote, channel="beta") != "absent"
     assert (work / "latest-beta.json").is_file()
 
+
+
+@pytest.mark.parametrize("tag", ["v0.14.4", "v0.14.0b5"])
+def test_workflow_cli_older_beta_release_is_successful_noop(
+    tmp_path, remote, monkeypatch, capsys, tag
+):
+    current = fixture(channel="beta", tag="v0.15.0b1")[0]
+    seed = tmp_path / "seed"
+    parent = publisher.prepare(seed, remote, "absent", current, channel="beta")
+    publisher.publish(seed, remote, "absent", parent, channel="beta")
+    manifest, release, _ = fixture(channel="beta", tag=tag)
+    path = tmp_path / "latest.json"
+    path.write_text(json.dumps(manifest))
+    monkeypatch.setattr(
+        publisher, "public_bytes",
+        lambda url: json.dumps(release).encode()
+        if url.startswith("https://api.github.com/") else b"test-signature\n",
+    )
+    real_git = publisher.git
+    monkeypatch.setattr(
+        publisher, "git",
+        lambda repo, *args, **kwargs: real_git(
+            repo, *(remote if arg == "https://github.com/ActivityWatch/activitywatch.git"
+                    else arg for arg in args), **kwargs
+        ),
+    )
+    # Exact flags used by beta-feed-publisher.yml (automatic and manual paths).
+    publisher.main([
+        "--channel", "beta", "--tag", tag, "--manifest", str(path),
+        "--expected-parent", parent, "--work-dir", str(tmp_path / "beta-feed"),
+        "--publish",
+    ])
+    assert "NO-OP" in capsys.readouterr().out
+    assert publisher.remote_parent(seed, remote, channel="beta") == parent
+
+
+@pytest.mark.parametrize("channel,tag,version,prefix", [
+    ("beta", "v0.14.3", "0.14.3", "activitywatch-tauri-0.14.3-"),
+    ("beta", "v0.14.0b8", "0.14.0-beta.8", "activitywatch-tauri-0.14.0b8-"),
+    ("beta", "v0.15.0a1", "0.15.0-alpha.1", "activitywatch-tauri-0.15.0a1-"),
+    ("beta", "v0.15.0rc2", "0.15.0-rc.2", "activitywatch-tauri-0.15.0rc2-"),
+    ("research", "v0.14.0b5-research", "0.14.0-beta.5", "activitywatch-tauri-research-0.14.0b5-"),
+])
+def test_literal_release_spellings(channel, tag, version, prefix):
+    manifest, release, _ = fixture(channel=channel, tag=tag)
+    assert manifest["version"] == version
+    assert manifest["platforms"]["darwin-aarch64"]["url"] == (
+        f"https://github.com/ActivityWatch/activitywatch/releases/download/{tag}/"
+        f"{prefix}darwin-aarch64.app.tar.gz"
+    )
+    validate(manifest, release, tag, channel=channel)
+
+
+@pytest.mark.parametrize("helper", ["normalized_version", "bundle_prefix"])
+def test_fixture_does_not_follow_publisher_helper_regression(monkeypatch, helper):
+    monkeypatch.setattr(publisher, helper, lambda *args: "9.9.9")
+    with pytest.raises(ValueError, match="normalized|Wrong edition"):
+        validate(*fixture(channel="beta"), channel="beta")
+
+
+@pytest.mark.parametrize("race", [False, True])
+def test_workflow_preserves_distinct_tags_and_retries_only_parent_races(
+    tmp_path, race
+):
+    import yaml
+
+    workflow = yaml.safe_load(
+        (SCRIPT.parents[2] / ".github/workflows/beta-feed-publisher.yml").read_text()
+    )
+    group = workflow["concurrency"]["group"]
+    assert "github.event.release.tag_name || inputs.tag" in group
+    step = next(s for s in workflow["jobs"]["publish"]["steps"]
+                if s.get("name") == "Publish beta feed")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "calls"
+    # Execute the actual workflow run block, including CLI flags and retry paths.
+    scripts = {
+        "gh": "#!/bin/sh\nexit 0\n",
+        "git": '#!/bin/sh\nif [ "$1" = ls-remote ]; then\n'
+               f'if [ -f "{calls}" ] && [ "{int(race)}" = 1 ]; then echo newparent; '
+               'else echo oldparent; fi\nfi\n',
+        "python3": '#!/bin/sh\n'
+                   f'echo "$*" >> "{calls}"\n'
+                   f'if [ "$(wc -l < "{calls}")" = 1 ]; then exit 1; fi\n',
+    }
+    for name, body in scripts.items():
+        path = bin_dir / name
+        path.write_text(body)
+        path.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", step["run"]], capture_output=True, text=True,
+        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}",
+             "TAG": "v0.15.0b1", "GITHUB_REPOSITORY": "ActivityWatch/activitywatch",
+             "RUNNER_TEMP": str(tmp_path)},
+    )
+    assert result.returncode == (0 if race else 1), result.stderr
+    invocations = calls.read_text().splitlines()
+    assert len(invocations) == (2 if race else 1)
+    assert "--channel beta --tag v0.15.0b1" in invocations[0]
+    if race:
+        assert "--expected-parent newparent" in invocations[1]
+        assert "beta-feed-2" in invocations[1]
