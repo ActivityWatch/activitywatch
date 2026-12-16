@@ -604,10 +604,13 @@ def summary_repos(
     return "\n".join(sections)
 
 
+# The link goes through /go/ so clicks from release notes are counted (src=release-notes
+# is allowlisted in activitywatch.github.io go/index.html) and reach Stripe as
+# client_reference_id=release-notes. It lands on /subscribe.
 SUPPORT_SECTION = """# Support ActivityWatch
 
 ActivityWatch is free and open source, with no feature gates. If it is useful to you, \
-[AW Pro](https://activitywatch.net/subscribe/) is an optional subscription that funds \
+[AW Pro](https://activitywatch.net/go/?src=release-notes) is an optional subscription that funds \
 ongoing development."""
 
 

@@ -402,7 +402,9 @@ def test_uninitialized_submodule_does_not_derail_pin_collection(tmp_path):
 def test_support_section_links_the_subscribe_page_without_claiming_gates():
     section = changelog.SUPPORT_SECTION
     assert section.startswith("# Support ActivityWatch")
-    assert "https://activitywatch.net/subscribe/" in section
+    # Counted redirect to /subscribe; `release-notes` must stay a known src in /go/.
+    assert "https://activitywatch.net/go/?src=release-notes" in section
+    assert "activitywatch.net/subscribe" not in section
     assert "no feature gates" in section
 
 
