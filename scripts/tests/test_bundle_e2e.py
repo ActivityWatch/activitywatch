@@ -1837,12 +1837,14 @@ if n > 1 and os.environ.get("FAKE_AW_SHRINK_DURATION"):
 if n > 1 and os.environ.get("FAKE_AW_IMPORT_STANDARD"):
     events["aw-e2e-standard-sentinel"] = []
 for b in ("aw-watcher-afk_h", "aw-watcher-window_h", "aw-watcher-web-chrome_h"):
-    if n > 1 and os.environ.get("FAKE_AW_NO_RESUME"):
-        break
     now = datetime.now(timezone.utc).isoformat()
-    # No-resume needs first-run events that end now, as real heartbeats do.
-    duration = 0 if os.environ.get("FAKE_AW_NO_RESUME") else 300
-    events.setdefault(b, []).append({"timestamp": now, "duration": duration, "data": {"start": n}})
+    events.setdefault(b, []).append({"timestamp": now, "duration": 300, "data": {"start": n}})
+# Like the real watchers, each start logs reaching the server in a new file.
+if not (n > 1 and os.environ.get("FAKE_AW_NO_RESUME")):
+    for w in ("aw-watcher-afk", "aw-watcher-window"):
+        log = home / "Logs" / w / f"{w}_{n}.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("Connection to aw-server established by " + w + "\n")
 db.write_text(json.dumps(events))
 
 class H(BaseHTTPRequestHandler):
@@ -1934,10 +1936,9 @@ def test_restart_check_reads_back_the_first_runs_events(tmp_path, monkeypatch, l
                 "1 event(s) in aw-watcher-web-chrome_h lost duration after a restart",
                 "1 event(s) in aw-watcher-window_h lost duration after a restart",
             ],
-            # The browser bucket is not a watcher module, so it is not waited for.
             "no-resume": [
-                "aw-watcher-afk_h got no new event within 1s of a restart: its watcher is not running again",
-                "aw-watcher-window_h got no new event within 1s of a restart: its watcher is not running again",
+                "aw-watcher-afk did not connect to the server within 1s of a restart",
+                "aw-watcher-window did not connect to the server within 1s of a restart",
             ],
         }
         assert sorted(restart["failures"]) == expected[loss_mode]
@@ -1980,34 +1981,44 @@ def test_restart_check_is_skipped_without_the_flag(tmp_path):
     assert args.restart_module_wait == e2e.RESTART_MODULE_WAIT
 
 
-def test_restart_waits_for_watchers_that_are_still_starting(monkeypatch):
+def test_restart_waits_for_watchers_that_are_still_starting(tmp_path, monkeypatch):
     """The 2026-12-16 macOS Tauri nightly stopped a restart while aw-tauri was spawning its watchers."""
-    since = 1_000_000.0
-    stale = [{"timestamp": "1970-01-12T13:46:30+00:00", "duration": 9.0}]  # ends at since - 1
-    fresh = [{"timestamp": "1970-01-12T13:46:40+00:00", "duration": 0.0}]  # starts at since
-    reads = {"afk": [stale, fresh], "window": [stale, stale, fresh]}
-    calls = []
+    logs = tmp_path / "Library" / "Logs" / "activitywatch"
+    for name in ("aw-watcher-afk", "aw-watcher-window"):
+        (logs / name).mkdir(parents=True)
+        (logs / name / f"{name}_1.log").write_text(f"{e2e.WATCHER_READY_LINE} by {name}\n")
+    (logs / "aw-watcher-web.log").write_text("no watcher log for the browser\n")
+    before = e2e.watcher_logs(tmp_path, ["aw-watcher-afk", "aw-watcher-window", "aw-watcher-web-"])
+    assert not before["aw-watcher-web-"]
+    # Restart: afk connects at once; window first logs only its start, then connects.
+    (logs / "aw-watcher-afk" / "aw-watcher-afk_2.log").write_text(f"{e2e.WATCHER_READY_LINE}\n")
+    window = logs / "aw-watcher-window" / "aw-watcher-window_2.log"
+    window.write_text("aw-watcher-window started\n")
+    sleeps = []
 
-    def fake_get_json(url, timeout=3.0):
-        bucket = "afk" if "afk" in url else "window"
-        calls.append(bucket)
-        queue = reads[bucket]
-        return queue.pop(0) if len(queue) > 1 else queue[0]
+    def connect_on_sleep(seconds):
+        sleeps.append(seconds)
+        window.write_text(f"aw-watcher-window started\n{e2e.WATCHER_READY_LINE}\n")
 
-    monkeypatch.setattr(e2e, "get_json", fake_get_json)
-    monkeypatch.setattr(e2e.time, "sleep", lambda s: None)
-    assert e2e.wait_for_watchers("http://x/api/0", ["afk_h", "window_h"], since, 30) == []
-    assert calls == ["afk", "window", "afk", "window", "window"]
+    monkeypatch.setattr(e2e.time, "sleep", connect_on_sleep)
+    assert e2e.wait_for_watchers(tmp_path, before, 30) == []
+    assert sleeps == [1.0]
 
 
-def test_restart_names_watchers_that_never_write_again(monkeypatch):
-    clock = iter(range(0, 100, 10))
+def test_restart_names_watchers_that_never_connect_again(tmp_path, monkeypatch):
+    log = tmp_path / "aw-watcher-afk" / "aw-watcher-afk_1.log"
+    log.parent.mkdir()
+    log.write_text(f"{e2e.WATCHER_READY_LINE}\n")
+    before = e2e.watcher_logs(tmp_path, ["aw-watcher-afk"])
+    clock = iter([0.0, 10.0, 20.0])
+    sleeps = []
     monkeypatch.setattr(e2e.time, "monotonic", lambda: next(clock))
-    monkeypatch.setattr(e2e.time, "sleep", lambda s: None)
-    monkeypatch.setattr(e2e, "get_json", lambda url, timeout=3.0: [])
-    assert e2e.wait_for_watchers("http://x/api/0", ["aw-watcher-afk_h"], 0.0, 15) == [
-        "aw-watcher-afk_h got no new event within 15s of a restart: its watcher is not running again"
+    monkeypatch.setattr(e2e.time, "sleep", sleeps.append)
+    # The first-run log alone does not count as a restart connecting.
+    assert e2e.wait_for_watchers(tmp_path, before, 15) == [
+        "aw-watcher-afk did not connect to the server within 15s of a restart"
     ]
+    assert sleeps == [1.0]  # never sleeps past the deadline
 
 
 def test_restart_settle_crosses_the_datastore_commit_boundary(monkeypatch):
