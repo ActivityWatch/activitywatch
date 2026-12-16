@@ -476,7 +476,14 @@ def _glr_latest(repo, stable_only):
         check=True,
         capture_output=True,
         text=True,
-        env={**os.environ, "STABLE_ONLY": "true" if stable_only else "false"},
+        # Drop inherited GIT_DIR/GIT_WORK_TREE/GIT_CONFIG_* (set inside git hooks
+        # and some CI steps) so the script reads the temporary repo, not the caller's.
+        env={
+            **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "STABLE_ONLY": "true" if stable_only else "false",
+        },
     )
     return out.stdout.strip()
 
