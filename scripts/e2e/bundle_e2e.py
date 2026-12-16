@@ -60,7 +60,7 @@ from collections import defaultdict
 from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 STANDARD_PORT = 5600
 RESEARCH_PORT = 5667
@@ -1705,6 +1705,49 @@ def check_persisted(
     return failures
 
 
+# How long a restart waits for its watchers to connect again. The app spawns
+# them a few seconds after its server answers.
+RESTART_MODULE_WAIT = 30
+# aw-client logs this once a watcher reaches the server; each watcher start
+# opens a new timestamped log file.
+WATCHER_READY_LINE = "Connection to aw-server established"
+
+
+def watcher_logs(root: Path, names: Sequence[str]) -> Dict[str, Set[Path]]:
+    """Log files under `root` in which each watcher reports reaching the server."""
+    found: Dict[str, Set[Path]] = {name: set() for name in names}
+    for name in names:
+        for f in root.rglob(f"{name}*.log"):
+            try:
+                if f.is_file() and WATCHER_READY_LINE in f.read_text(encoding="utf-8", errors="replace"):
+                    found[name].add(f)
+            except OSError:
+                continue
+    return found
+
+
+def wait_for_watchers(root: Path, before: Dict[str, Set[Path]], timeout: float) -> List[str]:
+    """Wait until every watcher that connected in the first run connects again.
+
+    A restart that stops the app right after its server answers kills the
+    watchers while the app is still spawning them; their stdio pipes break and
+    the crash scan reads a Traceback the user would never see. Waiting for a
+    new log file with the connection line also checks the modules really run
+    again. Only watchers with a first-run log are waited for: the browser has
+    none, and Windows' known-folder logs can sit outside the isolated home.
+    """
+    pending = {name for name, logs in before.items() if logs}
+    deadline = time.monotonic() + timeout
+    while pending:
+        now = watcher_logs(root, sorted(pending))
+        pending = {name for name in pending if not (now[name] - before[name])}
+        remaining = deadline - time.monotonic()
+        if not pending or remaining <= 0:
+            break
+        time.sleep(min(1.0, remaining))
+    return [f"{name} did not connect to the server within {timeout:.0f}s of a restart" for name in sorted(pending)]
+
+
 def restart_check(
     entry: Path,
     app: str,
@@ -1751,6 +1794,9 @@ def restart_check(
         failures.append(f"port {port} still answers {args.shutdown_timeout:.0f}s after shutdown; cannot restart")
         return result
     base = f"http://127.0.0.1:{port}/api/0"
+    home = Path(env.get("HOME") or log_path.parent)
+    prefixes = getattr(args, "bucket_prefix", None) or DEFAULT_BUCKET_PREFIXES
+    watchers = watcher_logs(home, sorted({p.rstrip("_") for p in prefixes}))
     start = time.monotonic()
     proc = launch(entry, app, env, log_path, gui=not args.no_gui)
     try:
@@ -1765,6 +1811,7 @@ def restart_check(
         if args.edition == "research" and os.name != "nt" and SENTINEL_BUCKET in present:
             failures.append("research server imported the standard install's history after a restart")
         failures.extend(check_persisted(before, persisted_events(base, [b for b in before if b in present])))
+        failures.extend(wait_for_watchers(home, watchers, args.restart_module_wait))
     except (urllib.error.URLError, OSError, ValueError) as e:
         failures.append(f"could not read the restarted server: {e}")
     finally:
@@ -2153,6 +2200,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         type=float,
         default=RESTART_SETTLE,
         help="seconds between the snapshot and shutdown; longer than aw-server-rust's 15 s commit interval",
+    )
+    p.add_argument(
+        "--restart-module-wait",
+        type=float,
+        default=RESTART_MODULE_WAIT,
+        help="seconds a restart waits for every watcher that connected in the first run to connect again",
     )
     p.add_argument("--web-dwell", type=float, default=8, help="seconds per page for --drive-web-extension")
     p.add_argument("--log-dir", action="append", default=[], help="extra dir to scan for crash lines")
