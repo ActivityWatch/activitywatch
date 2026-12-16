@@ -1837,8 +1837,12 @@ if n > 1 and os.environ.get("FAKE_AW_SHRINK_DURATION"):
 if n > 1 and os.environ.get("FAKE_AW_IMPORT_STANDARD"):
     events["aw-e2e-standard-sentinel"] = []
 for b in ("aw-watcher-afk_h", "aw-watcher-window_h", "aw-watcher-web-chrome_h"):
+    if n > 1 and os.environ.get("FAKE_AW_NO_RESUME"):
+        break
     now = datetime.now(timezone.utc).isoformat()
-    events.setdefault(b, []).append({"timestamp": now, "duration": 300, "data": {"start": n}})
+    # No-resume needs first-run events that end now, as real heartbeats do.
+    duration = 0 if os.environ.get("FAKE_AW_NO_RESUME") else 300
+    events.setdefault(b, []).append({"timestamp": now, "duration": duration, "data": {"start": n}})
 db.write_text(json.dumps(events))
 
 class H(BaseHTTPRequestHandler):
@@ -1885,7 +1889,7 @@ def _free_port():
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="script entry point")
-@pytest.mark.parametrize("loss_mode", [None, "all", "web", "import", "duration"])
+@pytest.mark.parametrize("loss_mode", [None, "all", "web", "import", "duration", "no-resume"])
 def test_restart_check_reads_back_the_first_runs_events(tmp_path, monkeypatch, loss_mode):
     entry = tmp_path / "bundle" / "activitywatch" / "aw-qt"
     entry.parent.mkdir(parents=True)
@@ -1897,14 +1901,16 @@ def test_restart_check_reads_back_the_first_runs_events(tmp_path, monkeypatch, l
         monkeypatch.setenv("FAKE_AW_LOSE_DATA", loss_mode)
     if loss_mode == "duration":
         monkeypatch.setenv("FAKE_AW_SHRINK_DURATION", "1")
+    if loss_mode == "no-resume":
+        monkeypatch.setenv("FAKE_AW_NO_RESUME", "1")
     if loss_mode == "import":
         monkeypatch.setenv("FAKE_AW_IMPORT_STANDARD", "1")
         # Isolate the restart's import assertion from first-start privacy checks.
         monkeypatch.setattr(e2e, "research_checks", lambda *a: {"failures": []})
     args = e2e.parse_args(
         [str(tmp_path / "bundle"), "--app", "qt", "--port", str(port), "--duration", "1", "--interval", "0.5",
-         "--restart-check", "--restart-settle", "0", "--startup-timeout", "10", "--shutdown-timeout", "5",
-         "--workdir", str(tmp_path / "work")]
+         "--restart-check", "--restart-settle", "0", "--restart-module-wait", "1",
+         "--startup-timeout", "10", "--shutdown-timeout", "5", "--workdir", str(tmp_path / "work")]
     )
     if loss_mode == "import":
         args.edition = "research"
@@ -1927,6 +1933,11 @@ def test_restart_check_reads_back_the_first_runs_events(tmp_path, monkeypatch, l
                 "1 event(s) in aw-watcher-afk_h lost duration after a restart",
                 "1 event(s) in aw-watcher-web-chrome_h lost duration after a restart",
                 "1 event(s) in aw-watcher-window_h lost duration after a restart",
+            ],
+            # The browser bucket is not a watcher module, so it is not waited for.
+            "no-resume": [
+                "aw-watcher-afk_h got no new event within 1s of a restart: its watcher is not running again",
+                "aw-watcher-window_h got no new event within 1s of a restart: its watcher is not running again",
             ],
         }
         assert sorted(restart["failures"]) == expected[loss_mode]
@@ -1966,6 +1977,37 @@ def test_malformed_tier1_json_keeps_report_and_shutdown(tmp_path, monkeypatch):
 def test_restart_check_is_skipped_without_the_flag(tmp_path):
     args = e2e.parse_args([str(tmp_path)])
     assert args.restart_check is False and args.restart_settle == e2e.RESTART_SETTLE
+    assert args.restart_module_wait == e2e.RESTART_MODULE_WAIT
+
+
+def test_restart_waits_for_watchers_that_are_still_starting(monkeypatch):
+    """The 2026-12-16 macOS Tauri nightly stopped a restart while aw-tauri was spawning its watchers."""
+    since = 1_000_000.0
+    stale = [{"timestamp": "1970-01-12T13:46:30+00:00", "duration": 9.0}]  # ends at since - 1
+    fresh = [{"timestamp": "1970-01-12T13:46:40+00:00", "duration": 0.0}]  # starts at since
+    reads = {"afk": [stale, fresh], "window": [stale, stale, fresh]}
+    calls = []
+
+    def fake_get_json(url, timeout=3.0):
+        bucket = "afk" if "afk" in url else "window"
+        calls.append(bucket)
+        queue = reads[bucket]
+        return queue.pop(0) if len(queue) > 1 else queue[0]
+
+    monkeypatch.setattr(e2e, "get_json", fake_get_json)
+    monkeypatch.setattr(e2e.time, "sleep", lambda s: None)
+    assert e2e.wait_for_watchers("http://x/api/0", ["afk_h", "window_h"], since, 30) == []
+    assert calls == ["afk", "window", "afk", "window", "window"]
+
+
+def test_restart_names_watchers_that_never_write_again(monkeypatch):
+    clock = iter(range(0, 100, 10))
+    monkeypatch.setattr(e2e.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(e2e.time, "sleep", lambda s: None)
+    monkeypatch.setattr(e2e, "get_json", lambda url, timeout=3.0: [])
+    assert e2e.wait_for_watchers("http://x/api/0", ["aw-watcher-afk_h"], 0.0, 15) == [
+        "aw-watcher-afk_h got no new event within 15s of a restart: its watcher is not running again"
+    ]
 
 
 def test_restart_settle_crosses_the_datastore_commit_boundary(monkeypatch):

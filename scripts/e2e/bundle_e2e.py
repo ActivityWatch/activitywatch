@@ -1705,6 +1705,35 @@ def check_persisted(
     return failures
 
 
+# How long a restart waits for its watchers to write again. They heartbeat every
+# 1-5 s once running; the app spawns them a few seconds after the server answers.
+RESTART_MODULE_WAIT = 30
+
+
+def wait_for_watchers(base: str, bucket_ids: Sequence[str], since: float, timeout: float) -> List[str]:
+    """Wait until every bucket has an event ending at or after `since` (epoch seconds).
+
+    A restart that stops the app right after its server answers kills the
+    watchers while the app is still spawning them; their stdio pipes break and
+    the crash scan reads a Traceback the user would never see. Waiting for each
+    watcher's first write also checks that the modules really run again.
+    """
+    pending = set(bucket_ids)
+    deadline = time.monotonic() + timeout
+    while pending:
+        for bucket_id in sorted(pending):
+            events = get_json(f"{base}/buckets/{urllib.parse.quote(bucket_id)}/events?limit=5", timeout=10)
+            if any(
+                _iso_to_epoch(str(e["timestamp"])) + float(e.get("duration", 0)) >= since  # type: ignore[arg-type]
+                for e in events
+            ):
+                pending.discard(bucket_id)
+        if not pending or time.monotonic() >= deadline:
+            break
+        time.sleep(1)
+    return [f"{b} got no new event within {timeout:.0f}s of a restart: its watcher is not running again" for b in sorted(pending)]
+
+
 def restart_check(
     entry: Path,
     app: str,
@@ -1752,6 +1781,7 @@ def restart_check(
         return result
     base = f"http://127.0.0.1:{port}/api/0"
     start = time.monotonic()
+    launched_at = time.time()
     proc = launch(entry, app, env, log_path, gui=not args.no_gui)
     try:
         if wait_for_server(proc, base, args.startup_timeout) is None:
@@ -1765,6 +1795,9 @@ def restart_check(
         if args.edition == "research" and os.name != "nt" and SENTINEL_BUCKET in present:
             failures.append("research server imported the standard install's history after a restart")
         failures.extend(check_persisted(before, persisted_events(base, [b for b in before if b in present])))
+        # Only watchers that wrote in the first run: a headless leg may never get a window event.
+        writers = [b for b, keys in sorted(before.items()) if keys and b in present and b.startswith(tuple(args.bucket_prefix))]
+        failures.extend(wait_for_watchers(base, writers, launched_at, args.restart_module_wait))
     except (urllib.error.URLError, OSError, ValueError) as e:
         failures.append(f"could not read the restarted server: {e}")
     finally:
@@ -2153,6 +2186,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         type=float,
         default=RESTART_SETTLE,
         help="seconds between the snapshot and shutdown; longer than aw-server-rust's 15 s commit interval",
+    )
+    p.add_argument(
+        "--restart-module-wait",
+        type=float,
+        default=RESTART_MODULE_WAIT,
+        help="seconds a restart waits for every watcher that wrote in the first run to write again",
     )
     p.add_argument("--web-dwell", type=float, default=8, help="seconds per page for --drive-web-extension")
     p.add_argument("--log-dir", action="append", default=[], help="extra dir to scan for crash lines")
