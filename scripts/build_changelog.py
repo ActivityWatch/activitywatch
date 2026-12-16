@@ -168,7 +168,15 @@ class Commit:
         return f"{_type}" + (f"({subtype})" if subtype else "")
 
     def format(self) -> str:
-        commit_link = commit_linkify(self.id, self.org, self.repo) if self.id else ""
+        # A squash-merged PR title ends in "(#123)"; its PR link already leads
+        # to the change, so the commit link only adds length (release notes
+        # are capped at 125,000 characters).
+        has_pr_link = re.search(r"\(#\d+\)\s*$", self.msg) is not None
+        commit_link = (
+            commit_linkify(self.id, self.org, self.repo)
+            if self.id and not has_pr_link
+            else ""
+        )
 
         return f"{self.msg_processed}" + (f" ({commit_link})" if commit_link else "")
 

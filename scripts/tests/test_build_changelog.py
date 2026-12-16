@@ -162,6 +162,20 @@ def sections(out: str) -> List[str]:
     ]
 
 
+def test_commit_link_only_when_there_is_no_pr_link():
+    merged = changelog.Commit("abc1234", "fix(x): handle y (#12)", "ActivityWatch", "aw-core")
+    assert merged.format() == (
+        "fix(x): handle y ([#12](https://github.com/ActivityWatch/aw-core/issues/12))"
+    )
+    direct = changelog.Commit("abc1234", "fix(x): handle y", "ActivityWatch", "aw-core")
+    assert direct.format() == (
+        "fix(x): handle y ([`abc1234`](https://github.com/ActivityWatch/aw-core/commit/abc1234))"
+    )
+    # An issue reference mid-message is not the change's PR; keep the commit link.
+    mention = changelog.Commit("abc1234", "fix(x): close #12 race", "ActivityWatch", "aw-core")
+    assert "/commit/abc1234" in mention.format()
+
+
 def test_shared_submodule_gets_a_single_section(bundle):
     until = bundle["release"]()
     out = render(bundle["path"], bundle["since"], until)
