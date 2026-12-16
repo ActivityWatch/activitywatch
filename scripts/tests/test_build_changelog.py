@@ -6,6 +6,8 @@ one changelog section per parent (see the v0.14.0b8 release notes).
 """
 
 import importlib.util
+import os
+import shutil
 import subprocess
 from pathlib import Path
 from typing import List
@@ -435,3 +437,79 @@ def test_support_section_reaches_the_assembled_bundle_notes(bundle, tmp_path, mo
         < notes.index("# Support ActivityWatch")
         < notes.index("# Contributors")
     )
+
+# --- scripts/get_latest_release.sh: the release the changelog starts from ---
+
+LATEST_RELEASE_SCRIPT = Path(__file__).parents[1] / "get_latest_release.sh"
+
+needs_gnu_grep = pytest.mark.skipif(
+    subprocess.run(["grep", "-P", "x"], input=b"x", capture_output=True).returncode != 0,
+    reason="needs grep -P (GNU grep)",
+)
+
+
+def _glr_git(cwd, *args, date="2026-12-16T12:00:00Z"):
+    env = {
+        "GIT_COMMITTER_DATE": date,
+        "GIT_AUTHOR_DATE": date,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "PATH": os.environ.get("PATH", ""),
+    }
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, env=env)
+
+
+def _glr_commit_and_tag(repo, *tags, date):
+    _glr_git(repo, "commit", "-q", "--allow-empty", "-m", tags[0], date=date)
+    for tag in tags:
+        _glr_git(repo, "tag", "-a", tag, "-m", tag, date=date)
+
+
+def _glr_latest(repo, stable_only):
+    out = subprocess.run(
+        ["bash", str(LATEST_RELEASE_SCRIPT)],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "STABLE_ONLY": "true" if stable_only else "false"},
+    )
+    return out.stdout.strip()
+
+
+@pytest.fixture
+def tagged_repo(tmp_path):
+    if not shutil.which("git"):
+        pytest.skip("needs git")
+    _glr_git(tmp_path, "init", "-q")
+    _glr_commit_and_tag(tmp_path, "v0.14.3", date="2026-11-15T12:00:00Z")
+    _glr_commit_and_tag(tmp_path, "v0.14.4b3", "v0.14.4b3-research", date="2026-12-14T12:00:00Z")
+    return tmp_path
+
+
+@needs_gnu_grep
+def test_latest_release_prerelease_with_research_tag_on_the_same_commit(tagged_repo):
+    # v0.14.4b4 shipped notes for v0.14.4b4...v0.14.4b4: the research tag,
+    # pushed second, was the only tag filtered out.
+    _glr_commit_and_tag(tagged_repo, "v0.14.4b4", date="2026-12-16T18:00:00Z")
+    _glr_git(tagged_repo, "tag", "-a", "v0.14.4b4-research", "-m", "r", date="2026-12-16T18:01:00Z")
+    assert _glr_latest(tagged_repo, stable_only=False) == "v0.14.4b3"
+
+
+@needs_gnu_grep
+def test_latest_release_stable_with_research_tag_on_the_same_commit(tagged_repo):
+    _glr_commit_and_tag(tagged_repo, "v0.14.4", date="2026-12-17T12:00:00Z")
+    _glr_git(tagged_repo, "tag", "-a", "v0.14.4-research", "-m", "r", date="2026-12-17T12:01:00Z")
+    assert _glr_latest(tagged_repo, stable_only=True) == "v0.14.3"
+    assert _glr_latest(tagged_repo, stable_only=False) == "v0.14.4b3"
+
+
+@needs_gnu_grep
+def test_latest_release_untagged_commit_returns_the_latest_release(tagged_repo):
+    _glr_git(tagged_repo, "commit", "-q", "--allow-empty", "-m", "dev", date="2026-12-16T13:00:00Z")
+    assert _glr_latest(tagged_repo, stable_only=False) == "v0.14.4b3"
+    assert _glr_latest(tagged_repo, stable_only=True) == "v0.14.3"
