@@ -41,6 +41,9 @@ TARGETS = {
     "linux-x86_64-rpm": ("rpm",),
     "windows-x86_64": ("exe", "nsis.zip", "msi", "msi.zip"),
 }
+# release.yml ships no Windows updater artifact until the Inno installer is the
+# payload (#1493). Requiring it would refuse every real research manifest.
+NOT_YET_SHIPPED = {"windows-x86_64"}
 CHANNELS = {
     "research": {
         "ref": "refs/heads/research-updates",
@@ -139,7 +142,7 @@ def validate_manifest(manifest, release, tag, fetch=None, channel="research"):
         )
     keys = set(manifest["platforms"])
     if cfg["require_complete_matrix"]:
-        if keys != set(TARGETS):
+        if not set(TARGETS) - NOT_YET_SHIPPED <= keys <= set(TARGETS):
             raise ValueError(
                 "Manifest must contain exactly the complete required target matrix"
             )

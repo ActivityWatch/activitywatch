@@ -507,9 +507,29 @@ def test_beta_rejects_research_tag_and_research_assets():
         validate(manifest, release, tag, channel="beta")
 
 
-def test_research_still_requires_complete_matrix():
+def test_research_accepts_the_platforms_releases_ship():
     manifest, release, tag = fixture()
     drop_targets(manifest, release, ["windows-x86_64"])
+    # Literal platforms of the published v0.14.4b4-research latest-research.json.
+    assert set(manifest["platforms"]) == {
+        "darwin-aarch64",
+        "darwin-x86_64",
+        "linux-aarch64",
+        "linux-aarch64-deb",
+        "linux-aarch64-rpm",
+        "linux-x86_64",
+        "linux-x86_64-deb",
+        "linux-x86_64-rpm",
+    }
+    validate(manifest, release, tag)
+
+
+@pytest.mark.parametrize(
+    "target", sorted(set(publisher.TARGETS) - {"windows-x86_64"})
+)
+def test_research_still_requires_every_shipped_target(target):
+    manifest, release, tag = fixture()
+    drop_targets(manifest, release, ["windows-x86_64", target])
     with pytest.raises(ValueError, match="complete required target matrix"):
         validate(manifest, release, tag)
 
