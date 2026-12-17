@@ -12,10 +12,18 @@ set -euo pipefail
 TAG="$1"
 cd "$(dirname "$0")/.."
 
+# Every tag on the release commit is excluded, not just $TAG: a stable
+# research tag can share its commit with the beta it was promoted from.
+HEAD_TAGS=$(git tag --points-at "$TAG^{commit}")
+EXCLUDES=()
+while IFS= read -r t; do
+    [ -n "$t" ] && EXCLUDES+=(--exclude "$t")
+done <<< "$HEAD_TAGS"
+
 if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-research$ ]]; then
     prev_stable=$(git tag --merged "$TAG" --list 'v*-research' \
         | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-research$' \
-        | grep -vxF "$TAG" \
+        | grep -vxF -f <(echo "$HEAD_TAGS") \
         | sort -V | tail -n1 || true)
     if [ -n "$prev_stable" ]; then
         echo "$prev_stable"
@@ -24,11 +32,11 @@ if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-research$ ]]; then
 fi
 
 # get_latest_release.sh only matches standard tags; use git describe to find
-# the topologically nearest ancestral research release. Excluding the current
-# tag also ignores newer or unrelated lineages.
+# the topologically nearest ancestral research release. Excluding the release
+# commit's tags also ignores newer or unrelated lineages.
 LAST_RELEASE=$(STABLE_ONLY=false ./scripts/get_latest_release.sh)
 prev_research=$(git describe --tags --abbrev=0 \
-    --match '*-research' --exclude "$TAG" \
+    --match '*-research' "${EXCLUDES[@]}" \
     "$TAG" 2>/dev/null || true)
 if [ -n "$LAST_RELEASE" ] && [ -n "$prev_research" ] && \
    git merge-base --is-ancestor "$LAST_RELEASE" "$prev_research"; then

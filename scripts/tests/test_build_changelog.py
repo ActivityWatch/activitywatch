@@ -585,3 +585,18 @@ def test_research_prerelease_starts_from_the_nearest_research_tag(tagged_repo):
     _glr_commit_and_tag(tagged_repo, "v0.14.5b1", "v0.14.5b1-research", date="2027-01-10T12:00:00Z")
     _glr_commit_and_tag(tagged_repo, "v0.14.5b2", "v0.14.5b2-research", date="2027-01-15T12:00:00Z")
     assert _glr_research(tagged_repo, "v0.14.5b2-research") == "v0.14.5b1-research"
+
+
+@needs_gnu_grep
+def test_research_stable_promoted_from_a_beta_commit_skips_that_beta(tagged_repo):
+    # v0.14.4-research on the same commit as v0.14.4b4-research: the beta is not
+    # its own previous release, or the range would be empty.
+    _glr_commit_and_tag(
+        tagged_repo,
+        "v0.14.4b4",
+        "v0.14.4b4-research",
+        "v0.14.4",
+        "v0.14.4-research",
+        date="2026-12-17T02:00:00Z",
+    )
+    assert _glr_research(tagged_repo, "v0.14.4-research") == "v0.14.4b3-research"
