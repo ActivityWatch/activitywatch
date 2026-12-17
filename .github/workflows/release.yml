@@ -464,6 +464,11 @@ jobs:
           cp aw-qt/aw_qt/config.py "$RUNNER_TEMP/aw_qt_config.py"
           python3 scripts/patch_research_edition_awqt.py "$RUNNER_TEMP/aw_qt_config.py"
 
+      # Both patchers also run against the pinned submodules, so a bump that
+      # moves an anchor fails here instead of in a research release.
+      - name: Test research export and awatcher patchers
+        run: python3 -m pytest scripts/tests/test_patch_research_edition_export.py scripts/tests/test_patch_research_edition_awatcher.py -q
+
       # Research bundles ship only aw-server-rust (the sanitized server): a
       # bundled Python aw-server would be startable from aw-qt's tray menu.
       - name: Test research bundles leave out the Python aw-server
@@ -734,6 +739,8 @@ jobs:
           # Participants' machines must resume tracking after reboots without
           # setup steps: enable start-at-login on first launch (aw-qt#131).
           python3 scripts/patch_research_edition_awqt.py aw-qt/aw_qt/config.py
+          # aw-awatcher replaces aw-watcher-window on Wayland: same title filter.
+          python3 scripts/patch_research_edition_awatcher.py
 
       # Watchers store buckets as `{client}_{hostname}`. That hostname is a
       # participant identifier on named machines, and /api/0/export copies it
@@ -1115,6 +1122,8 @@ jobs:
           # Participants' machines must resume tracking after reboots without
           # setup steps: enable start-at-login on first launch (aw-qt#131).
           python3 scripts/patch_research_edition_awqt.py aw-qt/aw_qt/config.py
+          # aw-awatcher replaces aw-watcher-window on Wayland: same title filter.
+          python3 scripts/patch_research_edition_awatcher.py
 
       - name: Patch research edition export hostname sanitizer
         if: env.AW_RESEARCH_EDITION == 'true'
@@ -1435,7 +1444,10 @@ jobs:
 
       - name: Patch research edition defaults
         if: env.AW_RESEARCH_EDITION == 'true'
-        run: python3 scripts/patch_research_edition_config.py aw-watcher-window/aw_watcher_window/config.py
+        run: |
+          python3 scripts/patch_research_edition_config.py aw-watcher-window/aw_watcher_window/config.py
+          # aw-tauri records with aw-awatcher on Linux: same title filter.
+          python3 scripts/patch_research_edition_awatcher.py
 
       # Watchers store buckets as `{client}_{hostname}`. That hostname is a
       # participant identifier on named machines, and /api/0/export copies it
@@ -1565,7 +1577,10 @@ jobs:
               # `make build` staged the unpatched aw-sync on Linux.
               make --directory=aw-server-rust aw-sync SKIP_WEBUI=true
               if [ -d aw-tauri/src-tauri/modules ]; then
-                cp aw-server-rust/target/release/aw-sync aw-tauri/src-tauri/modules/aw-sync
+                # Same choice as both Makefiles: RELEASE=false (PR builds) is a debug build.
+                targetdir=release
+                if [ "${RELEASE:-}" = false ]; then targetdir=debug; fi
+                cp "aw-server-rust/target/$targetdir/aw-sync" aw-tauri/src-tauri/modules/aw-sync
               fi
             fi
             make --directory=aw-tauri build
