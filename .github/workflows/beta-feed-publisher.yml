@@ -26,8 +26,9 @@ jobs:
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
-      # Workflow file comes from the default branch; always run the latest
-      # publisher against the published release's latest.json asset.
+      # On release events this workflow file comes from the tagged commit, so a
+      # tag without it starts no run (dispatch it by hand; see BETA_FEED.md).
+      # The checkout always uses the latest publisher from the default branch.
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.repository.default_branch }}

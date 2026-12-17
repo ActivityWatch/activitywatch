@@ -11,6 +11,11 @@ never tag push) and on `workflow_dispatch` for initial provisioning. Research
 tags (`*-research`) are skipped. The feed uses the standard signing key; it is
 not a new trust root.
 
+GitHub runs a release event with the workflow file from the **tagged commit**.
+Publishing a tag that predates this workflow (for example `v0.14.4`), or one cut
+from a branch without it, starts no run. Publish those by hand:
+`gh workflow run "Publish beta updater feed" -f tag=<tag>`.
+
 Clients that set `[updates] channel = "beta"` read:
 
 ```text
