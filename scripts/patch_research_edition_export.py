@@ -3,7 +3,8 @@
 
 Run as part of the CI build for research edition:
 
-    python3 scripts/patch_research_edition_export.py [repo-root]
+    python3 scripts/patch_research_edition_export.py [repo-root]           # Qt
+    python3 scripts/patch_research_edition_export.py --tauri [repo-root]   # Tauri
 
 Standard builds never run this script, so the export endpoints stay unchanged
 outside Research Edition. The patch is fail-closed: every anchor below must
@@ -32,16 +33,23 @@ that assert the standard behaviour (the CSV export test in aw-server, and the
 export round trip in aw-client-rust) are rewritten to assert the research
 behaviour: CSV export is 403, and exports contain no real hostname or bucket id.
 
+C. ``--tauri``: aw-tauri compiles aw-server-rust from the Git revision in its own
+   Cargo.lock, so patching the submodule alone never reached the Tauri bundle.
+   With this flag, aw-tauri's aw-server-rust dependencies become path
+   dependencies on the patched submodule. ``check_tauri_server.py`` has already
+   verified that both are the same revision, so only the sanitizer differs.
+
 Tempfiles come from ``tempfile::tempfile()``, which are unnamed (unlinked on
 Unix, delete-on-close on Windows), so they are removed on every path, including
 errors, as soon as the handle is dropped.
 """
 from __future__ import annotations
 
+import argparse
 import pathlib
 import shutil
 import sys
-from typing import List, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 # One marker per anchor, so a partially patched tree is detected.
 MARKER = "RESEARCH_EDITION_EXPORT_SANITIZE"
@@ -323,10 +331,40 @@ TEST_EDITS: List[Tuple[str, List[Tuple[str, str, str, str]]]] = [
 ]
 
 
-def repo_root_from_args(argv: list[str]) -> pathlib.Path:
-    if len(argv) > 1:
-        return pathlib.Path(argv[1]).resolve()
-    return pathlib.Path.cwd().resolve()
+# C: aw-tauri's dependencies on aw-server-rust crates.
+TAURI_CARGO_TOML = "aw-tauri/src-tauri/Cargo.toml"
+TAURI_SERVER_CRATES = ("aw-server", "aw-datastore", "aw-models")
+SERVER_RUST_GIT = "ActivityWatch/aw-server-rust"
+
+
+def _tauri_manifest_text(path: pathlib.Path) -> str:
+    """aw-tauri's Cargo.toml, with aw-server-rust crates taken from the submodule.
+
+    The dependency lines are rewritten rather than overridden with ``[patch]``:
+    Cargo only warns about a ``[patch]`` that matches nothing, which would
+    silently ship the unsanitized server again.
+    """
+    text = path.read_text(encoding="utf-8")
+    for crate in TAURI_SERVER_CRATES:
+        git = (
+            f'{crate} = {{ git = "https://github.com/{SERVER_RUST_GIT}.git", '
+            'branch = "master" }\n'
+        )
+        local = f'{crate} = {{ path = "../../aw-server-rust/{crate}" }}\n'
+        if local in text:
+            continue  # already patched
+        count = text.count(git)
+        if count != 1:
+            raise ValueError(
+                f"{path}: expected exactly one {crate} Git dependency, found {count}"
+            )
+        text = text.replace(git, local, 1)
+    if SERVER_RUST_GIT.lower() in text.lower():
+        raise ValueError(
+            f"{path}: still depends on {SERVER_RUST_GIT} from Git; add the new "
+            "crate to TAURI_SERVER_CRATES"
+        )
+    return text
 
 
 def _edited_text(path: pathlib.Path, edits: List[Tuple[str, str, str, str]]) -> str:
@@ -344,7 +382,7 @@ def _edited_text(path: pathlib.Path, edits: List[Tuple[str, str, str, str]]) -> 
     return text
 
 
-def patch_tree(repo_root: pathlib.Path) -> None:
+def patch_tree(repo_root: pathlib.Path, tauri: bool = False) -> None:
     script_dir = pathlib.Path(__file__).resolve().parent
     source = script_dir / "research_edition" / "export_sanitize.rs"
     if not source.is_file():
@@ -369,27 +407,42 @@ def patch_tree(repo_root: pathlib.Path) -> None:
         [("export-sanitize module", MOD_NEEDLE, MOD_REPLACEMENT, "mod export_sanitize;")],
     )
     server_rust = repo_root / "aw-server-rust"
-    test_texts = []
+    patched = []
     for relative, edits in TEST_EDITS:
         path = server_rust / relative
         if not path.is_file():
             raise FileNotFoundError(f"expected Rust test source at {path}")
-        test_texts.append((path, _edited_text(path, edits)))
+        patched.append((path, _edited_text(path, edits)))
+    if tauri:
+        manifest = repo_root / TAURI_CARGO_TOML
+        if not manifest.is_file():
+            raise FileNotFoundError(f"expected aw-tauri manifest at {manifest}")
+        patched.append((manifest, _tauri_manifest_text(manifest)))
     shutil.copyfile(source, dest)
     util_rs.write_text(util_text, encoding="utf-8")
     mod_rs.write_text(mod_text, encoding="utf-8")
-    for path, text in test_texts:
+    for path, text in patched:
         path.write_text(text, encoding="utf-8")
 
 
-def main() -> None:
-    repo_root = repo_root_from_args(sys.argv)
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("repo_root", nargs="?", type=pathlib.Path, default=pathlib.Path.cwd())
+    parser.add_argument(
+        "--tauri",
+        action="store_true",
+        help="also build aw-tauri against the patched aw-server-rust submodule",
+    )
+    args = parser.parse_args(argv)
+    repo_root = args.repo_root.resolve()
     try:
-        patch_tree(repo_root)
+        patch_tree(repo_root, tauri=args.tauri)
     except (OSError, ValueError) as error:
         print(f"Error: {error}", file=sys.stderr)
         sys.exit(1)
     print(f"Patched Research Edition export sanitizer under {repo_root / 'aw-server-rust'}")
+    if args.tauri:
+        print(f"{TAURI_CARGO_TOML} now builds the patched aw-server-rust submodule")
 
 
 if __name__ == "__main__":

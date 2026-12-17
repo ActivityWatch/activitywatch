@@ -809,14 +809,14 @@ def web_ui_check(
     return report
 
 
-# Tauri compiles aw-server-rust from the git revision in aw-tauri's Cargo.lock,
-# so the export sanitizer patched into the aw-server-rust submodule never
-# reaches it, and aw-tauri/awatcher keep using the standard dirs. Tauri was
-# scoped out of the Research Edition participant path (#1408), so these checks
-# are reported as known gaps on Tauri, not failures: otherwise every -research
-# tag would be blocked on an artifact nobody is fixing. The boot, profile and
-# research-dir checks still fail as usual.
-TAURI_RESEARCH_GAP = "known Tauri research gap (no export sanitizer, #1408 scoped Tauri out)"
+# Linux Tauri bundles record with aw-awatcher, which has no research filter: it
+# stores raw window titles, and the export sanitizer then refuses the export
+# (409). aw-tauri/awatcher also still create some standard dirs. Tauri was
+# scoped out of the Research Edition participant path (#1408), so these are
+# reported as known gaps on Tauri, not failures: otherwise every -research tag
+# would be blocked on them. A hostname in the export, a served CSV export, and
+# the boot, profile and research-dir checks fail on Tauri as they do on Qt.
+TAURI_RESEARCH_GAP = "known Tauri research gap (#1408 scoped Tauri out)"
 
 
 def research_checks(
@@ -826,8 +826,6 @@ def research_checks(
     failures: List[str] = []
     known_gaps: List[str] = []
     details: Dict[str, object] = {}
-    # Privacy checks Tauri is known to fail; see TAURI_RESEARCH_GAP.
-    privacy = known_gaps if app == "tauri" else failures
 
     info = get_json(f"{base}/info")
     if info.get("profile") != "research":
@@ -836,18 +834,27 @@ def research_checks(
     # The sanitizer must strip the real hostname from exports, and the
     # per-bucket CSV export (which bypasses it) must be refused.
     hostname = socket.gethostname()
-    with urllib.request.urlopen(f"{base}/export", timeout=30) as resp:
-        export = resp.read()
+    try:
+        with urllib.request.urlopen(f"{base}/export", timeout=30) as resp:
+            export = resp.read()
+    except urllib.error.HTTPError as e:
+        if e.code != 409:
+            raise
+        # The sanitizer refuses a database with raw titles: no leak, but no
+        # export either. Expected only where aw-awatcher records (see above).
+        export = e.read()
+        refusal = f"/api/0/export was refused (409): {export.decode(errors='replace')[:300]}"
+        (known_gaps if app == "tauri" and sys.platform.startswith("linux") else failures).append(refusal)
     details["export_bytes"] = len(export)
     if hostname and hostname.encode() in export:
-        privacy.append(f"/api/0/export contains the real hostname {hostname!r}")
+        failures.append(f"/api/0/export contains the real hostname {hostname!r}")
     bucket = next((ids[0] for ids in buckets.values() if ids), None)
     if bucket:
         status, content_type = http_status(f"{base}/buckets/{bucket}/export/csv")
         details["csv_export_status"] = status
         details["csv_export_content_type"] = content_type
         if serves_export(status, content_type):
-            privacy.append(
+            failures.append(
                 f"per-bucket CSV export of {bucket} returned {status} ({content_type or 'no content type'}), expected refusal"
             )
 

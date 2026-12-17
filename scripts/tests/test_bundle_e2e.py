@@ -1253,8 +1253,8 @@ def test_windows_driver_needs_powershell(monkeypatch):
 
 
 @pytest.mark.parametrize("app", ["qt", "tauri"])
-def test_tauri_research_privacy_checks_are_known_gaps(app, tmp_path, monkeypatch):
-    """A leaky export fails Qt research but is a named known gap on Tauri."""
+def test_research_export_leaks_fail_on_both_apps(app, tmp_path, monkeypatch):
+    """b4-research Tauri shipped the real hostname and served CSV, as warnings."""
     import io
 
     home = tmp_path / "home"
@@ -1270,14 +1270,45 @@ def test_tauri_research_privacy_checks_are_known_gaps(app, tmp_path, monkeypatch
 
     result = e2e.research_checks("http://127.0.0.1:5667/api/0", tmp_path, home, buckets, app)
 
-    privacy = [*result["failures"], *result["known_gaps"]]
-    assert any("real hostname" in f for f in privacy)
-    assert any("CSV export" in f for f in privacy)
-    if app == "tauri":
-        assert result["failures"] == []
-        assert len(result["known_gaps"]) == len(privacy)
-    else:
-        assert result["known_gaps"] == []
+    assert any("real hostname" in f for f in result["failures"])
+    assert any("CSV export" in f for f in result["failures"])
+    assert result["known_gaps"] == []
+
+
+@pytest.mark.parametrize(
+    "app,platform,is_gap",
+    [("tauri", "linux", True), ("tauri", "win32", False), ("tauri", "darwin", False), ("qt", "linux", False)],
+)
+def test_refused_research_export_is_a_gap_only_with_awatcher(app, platform, is_gap, tmp_path, monkeypatch):
+    """aw-awatcher (Linux Tauri) records raw titles, so the sanitizer answers 409."""
+    import io
+
+    def refuse(url, timeout=30):
+        raise e2e.urllib.error.HTTPError(url, 409, "Conflict", {}, io.BytesIO(b"contains unfiltered event data"))
+
+    monkeypatch.setattr(e2e.sys, "platform", platform)
+    monkeypatch.setattr(e2e.socket, "gethostname", lambda: "leaky-host")
+    monkeypatch.setattr(e2e, "get_json", lambda url, timeout=3.0: {"profile": "research"})
+    monkeypatch.setattr(e2e.urllib.request, "urlopen", refuse)
+    monkeypatch.setattr(e2e, "bundle_contains", lambda root, needle: True)
+
+    result = e2e.research_checks("http://127.0.0.1:5667/api/0", tmp_path, tmp_path, {}, app)
+
+    refused = [f for f in result["known_gaps" if is_gap else "failures"] if "refused (409)" in f]
+    assert len(refused) == 1 and "unfiltered event data" in refused[0]
+    assert not any("refused" in f for f in result["failures" if is_gap else "known_gaps"])
+
+
+def test_other_export_errors_are_not_treated_as_a_refusal(tmp_path, monkeypatch):
+    import io
+
+    def broken(url, timeout=30):
+        raise e2e.urllib.error.HTTPError(url, 500, "Internal Server Error", {}, io.BytesIO(b""))
+
+    monkeypatch.setattr(e2e, "get_json", lambda url, timeout=3.0: {"profile": "research"})
+    monkeypatch.setattr(e2e.urllib.request, "urlopen", broken)
+    with pytest.raises(e2e.urllib.error.HTTPError):
+        e2e.research_checks("http://127.0.0.1:5667/api/0", tmp_path, tmp_path, {}, "tauri")
 
 
 def test_tauri_research_still_fails_on_wrong_profile(tmp_path, monkeypatch):
