@@ -534,3 +534,54 @@ def test_latest_release_untagged_commit_returns_the_latest_release(tagged_repo):
     _glr_git(tagged_repo, "commit", "-q", "--allow-empty", "-m", "dev", date="2026-12-16T13:00:00Z")
     assert _glr_latest(tagged_repo, stable_only=False) == "v0.14.4b3"
     assert _glr_latest(tagged_repo, stable_only=True) == "v0.14.3"
+
+
+# --- scripts/get_previous_research_release.sh: where research notes start ---
+
+RESEARCH_SCRIPT = Path(__file__).parents[1] / "get_previous_research_release.sh"
+
+
+def _glr_research(repo, tag):
+    # Run a copy inside the temporary repo: the script cds to its own repo root.
+    scripts = repo / "scripts"
+    scripts.mkdir(exist_ok=True)
+    for src in (RESEARCH_SCRIPT, LATEST_RELEASE_SCRIPT):
+        (scripts / src.name).write_text(src.read_text())
+        (scripts / src.name).chmod(0o755)
+    out = subprocess.run(
+        ["bash", str(scripts / RESEARCH_SCRIPT.name), tag],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+        env={
+            **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+        },
+    )
+    return out.stdout.strip()
+
+
+@needs_gnu_grep
+def test_research_stable_without_earlier_stable_research_starts_from_latest_beta(tagged_repo):
+    # v0.14.4-research: no stable research release exists yet.
+    _glr_commit_and_tag(tagged_repo, "v0.14.4b4", "v0.14.4b4-research", date="2026-12-16T18:00:00Z")
+    _glr_commit_and_tag(tagged_repo, "v0.14.4", "v0.14.4-research", date="2026-12-17T02:00:00Z")
+    assert _glr_research(tagged_repo, "v0.14.4-research") == "v0.14.4b4-research"
+
+
+@needs_gnu_grep
+def test_research_stable_starts_from_the_previous_stable_research(tagged_repo):
+    _glr_commit_and_tag(tagged_repo, "v0.14.4", "v0.14.4-research", date="2026-12-17T02:00:00Z")
+    _glr_commit_and_tag(tagged_repo, "v0.14.5b1", "v0.14.5b1-research", date="2027-01-10T12:00:00Z")
+    _glr_commit_and_tag(tagged_repo, "v0.14.5", "v0.14.5-research", date="2027-01-20T12:00:00Z")
+    assert _glr_research(tagged_repo, "v0.14.5-research") == "v0.14.4-research"
+
+
+@needs_gnu_grep
+def test_research_prerelease_starts_from_the_nearest_research_tag(tagged_repo):
+    _glr_commit_and_tag(tagged_repo, "v0.14.4", "v0.14.4-research", date="2026-12-17T02:00:00Z")
+    _glr_commit_and_tag(tagged_repo, "v0.14.5b1", "v0.14.5b1-research", date="2027-01-10T12:00:00Z")
+    _glr_commit_and_tag(tagged_repo, "v0.14.5b2", "v0.14.5b2-research", date="2027-01-15T12:00:00Z")
+    assert _glr_research(tagged_repo, "v0.14.5b2-research") == "v0.14.5b1-research"
