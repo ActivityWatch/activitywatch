@@ -50,6 +50,12 @@ def test_research_runs_on_its_own_port():
         ("v0.14.3", "v0.14.3", True),
         ("v0.14.3 (rust)", "0.14.3", True),
         ("v0.14.0b5", "v0.14.0b5", True),
+        # aw-server-rust reports prereleases in semver form.
+        ("v0.14.4-beta.3 (rust)", "v0.14.4b3", True),
+        ("v0.14.4-rc.1 (rust)", "v0.14.4rc1", True),
+        ("v0.14.4-alpha.2 (rust)", "v0.14.4a2", True),
+        ("v0.14.4-beta.2 (rust)", "v0.14.4b3", False),
+        ("v0.14.4-beta.3 (rust)", "v0.14.4", False),
         ("v0.14.2", "v0.14.3", False),
         ("", "v0.14.3", False),
     ],
@@ -65,6 +71,11 @@ def test_version_matches(reported, expected, ok):
         ("v0.14.4b3-research", "research", True),
         # The Qt research bundle's servers report the plain version.
         ("v0.14.4b3", "research", True),
+        # Since #1608 the Qt research bundle runs only aw-server-rust, which
+        # reports the semver prerelease plus the edition suffix.
+        ("v0.14.4-beta.3-research (rust)", "research", True),
+        ("v0.14.4-beta.3-research (rust)", "standard", False),
+        ("v0.14.4-beta.2-research (rust)", "research", False),
         # A standard bundle reporting the research build is a wrong artifact.
         ("v0.14.4b3-research", "standard", False),
         ("v0.14.4b2-research", "research", False),
@@ -84,6 +95,7 @@ def test_research_bundle_may_report_its_edition_suffix(reported, edition, ok):
         ("standard qt", "v0.14.4b3", "v0.14.4b3", "standard"),
         ("standard tauri", "v0.14.4b3", "v0.14.4b3", "standard"),
         ("research qt", "v0.14.4b3", "v0.14.4b3", "research"),
+        ("research qt, rust server", "v0.14.4b3", "v0.14.4-beta.3-research (rust)", "research"),
         ("research tauri, stripped tag", "v0.14.4b3", "v0.14.4b3-research", "research"),
         ("research tauri, full tag", "v0.14.4b3-research", "v0.14.4b3-research", "research"),
         ("research tauri, full tag, plain server", "v0.14.4b3-research", "v0.14.4b3", "research"),
@@ -92,7 +104,7 @@ def test_research_bundle_may_report_its_edition_suffix(reported, edition, ok):
 def test_workflow_expect_version_matches_each_leg(leg, expected, reported, edition):
     assert e2e.version_matches(reported, expected, edition), leg
     # A stale server still fails on every leg, whichever form was passed.
-    stale = reported.replace("b3", "b2")
+    stale = reported.replace("b3", "b2").replace("beta.3", "beta.2")
     assert not e2e.version_matches(stale, expected, edition), leg
 
 
@@ -1827,6 +1839,12 @@ if n > 1 and os.environ.get("FAKE_AW_IMPORT_STANDARD"):
 for b in ("aw-watcher-afk_h", "aw-watcher-window_h", "aw-watcher-web-chrome_h"):
     now = datetime.now(timezone.utc).isoformat()
     events.setdefault(b, []).append({"timestamp": now, "duration": 300, "data": {"start": n}})
+# Like the real watchers, each start logs reaching the server in a new file.
+if not (n > 1 and os.environ.get("FAKE_AW_NO_RESUME")):
+    for w in ("aw-watcher-afk", "aw-watcher-window"):
+        log = home / "Logs" / w / f"{w}_{n}.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("Connection to aw-server established by " + w + "\n")
 db.write_text(json.dumps(events))
 
 class H(BaseHTTPRequestHandler):
@@ -1873,7 +1891,7 @@ def _free_port():
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="script entry point")
-@pytest.mark.parametrize("loss_mode", [None, "all", "web", "import", "duration"])
+@pytest.mark.parametrize("loss_mode", [None, "all", "web", "import", "duration", "no-resume"])
 def test_restart_check_reads_back_the_first_runs_events(tmp_path, monkeypatch, loss_mode):
     entry = tmp_path / "bundle" / "activitywatch" / "aw-qt"
     entry.parent.mkdir(parents=True)
@@ -1885,14 +1903,16 @@ def test_restart_check_reads_back_the_first_runs_events(tmp_path, monkeypatch, l
         monkeypatch.setenv("FAKE_AW_LOSE_DATA", loss_mode)
     if loss_mode == "duration":
         monkeypatch.setenv("FAKE_AW_SHRINK_DURATION", "1")
+    if loss_mode == "no-resume":
+        monkeypatch.setenv("FAKE_AW_NO_RESUME", "1")
     if loss_mode == "import":
         monkeypatch.setenv("FAKE_AW_IMPORT_STANDARD", "1")
         # Isolate the restart's import assertion from first-start privacy checks.
         monkeypatch.setattr(e2e, "research_checks", lambda *a: {"failures": []})
     args = e2e.parse_args(
         [str(tmp_path / "bundle"), "--app", "qt", "--port", str(port), "--duration", "1", "--interval", "0.5",
-         "--restart-check", "--restart-settle", "0", "--startup-timeout", "10", "--shutdown-timeout", "5",
-         "--workdir", str(tmp_path / "work")]
+         "--restart-check", "--restart-settle", "0", "--restart-module-wait", "1",
+         "--startup-timeout", "10", "--shutdown-timeout", "5", "--workdir", str(tmp_path / "work")]
     )
     if loss_mode == "import":
         args.edition = "research"
@@ -1915,6 +1935,10 @@ def test_restart_check_reads_back_the_first_runs_events(tmp_path, monkeypatch, l
                 "1 event(s) in aw-watcher-afk_h lost duration after a restart",
                 "1 event(s) in aw-watcher-web-chrome_h lost duration after a restart",
                 "1 event(s) in aw-watcher-window_h lost duration after a restart",
+            ],
+            "no-resume": [
+                "aw-watcher-afk did not connect to the server within 1s of a restart",
+                "aw-watcher-window did not connect to the server within 1s of a restart",
             ],
         }
         assert sorted(restart["failures"]) == expected[loss_mode]
@@ -1954,6 +1978,47 @@ def test_malformed_tier1_json_keeps_report_and_shutdown(tmp_path, monkeypatch):
 def test_restart_check_is_skipped_without_the_flag(tmp_path):
     args = e2e.parse_args([str(tmp_path)])
     assert args.restart_check is False and args.restart_settle == e2e.RESTART_SETTLE
+    assert args.restart_module_wait == e2e.RESTART_MODULE_WAIT
+
+
+def test_restart_waits_for_watchers_that_are_still_starting(tmp_path, monkeypatch):
+    """The 2026-12-16 macOS Tauri nightly stopped a restart while aw-tauri was spawning its watchers."""
+    logs = tmp_path / "Library" / "Logs" / "activitywatch"
+    for name in ("aw-watcher-afk", "aw-watcher-window"):
+        (logs / name).mkdir(parents=True)
+        (logs / name / f"{name}_1.log").write_text(f"{e2e.WATCHER_READY_LINE} by {name}\n")
+    (logs / "aw-watcher-web.log").write_text("no watcher log for the browser\n")
+    before = e2e.watcher_logs(tmp_path, ["aw-watcher-afk", "aw-watcher-window", "aw-watcher-web-"])
+    assert not before["aw-watcher-web-"]
+    # Restart: afk connects at once; window first logs only its start, then connects.
+    (logs / "aw-watcher-afk" / "aw-watcher-afk_2.log").write_text(f"{e2e.WATCHER_READY_LINE}\n")
+    window = logs / "aw-watcher-window" / "aw-watcher-window_2.log"
+    window.write_text("aw-watcher-window started\n")
+    sleeps = []
+
+    def connect_on_sleep(seconds):
+        sleeps.append(seconds)
+        window.write_text(f"aw-watcher-window started\n{e2e.WATCHER_READY_LINE}\n")
+
+    monkeypatch.setattr(e2e.time, "sleep", connect_on_sleep)
+    assert e2e.wait_for_watchers(tmp_path, before, 30) == []
+    assert sleeps == [1.0]
+
+
+def test_restart_names_watchers_that_never_connect_again(tmp_path, monkeypatch):
+    log = tmp_path / "aw-watcher-afk" / "aw-watcher-afk_1.log"
+    log.parent.mkdir()
+    log.write_text(f"{e2e.WATCHER_READY_LINE}\n")
+    before = e2e.watcher_logs(tmp_path, ["aw-watcher-afk"])
+    clock = iter([0.0, 10.0, 20.0])
+    sleeps = []
+    monkeypatch.setattr(e2e.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(e2e.time, "sleep", sleeps.append)
+    # The first-run log alone does not count as a restart connecting.
+    assert e2e.wait_for_watchers(tmp_path, before, 15) == [
+        "aw-watcher-afk did not connect to the server within 15s of a restart"
+    ]
+    assert sleeps == [1.0]  # never sleeps past the deadline
 
 
 def test_restart_settle_crosses_the_datastore_commit_boundary(monkeypatch):
