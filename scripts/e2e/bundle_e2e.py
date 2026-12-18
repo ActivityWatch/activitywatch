@@ -1914,6 +1914,202 @@ def restart_check(
     return result
 
 
+def autostart_entries(home: Path) -> List[Path]:
+    """Return enabled ActivityWatch XDG autostart .desktop files under `home`."""
+    autostart_dir = home / ".config" / "autostart"
+    if not autostart_dir.is_dir():
+        return []
+    entries: List[Path] = []
+    for desktop in sorted(autostart_dir.glob("*.desktop")):
+        if not desktop.is_file():
+            continue
+        try:
+            text = desktop.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if any(
+            line.strip().lower() in ("hidden=true", "x-gnome-autostart-enabled=false")
+            for line in text.splitlines()
+        ):
+            continue
+        haystack = (desktop.name + "\n" + text).lower()
+        if any(token in haystack for token in ("activitywatch", "aw-qt", "aw-tauri")):
+            entries.append(desktop)
+    return entries
+
+
+def port_listener_pids(port: int) -> Optional[List[int]]:
+    """Return sorted distinct PIDs listening on TCP `port`, or None if unsupported."""
+    if sys.platform != "linux":
+        return None
+    ss = shutil.which("ss")
+    if not ss:
+        return None
+    proc = subprocess.run(
+        [ss, "-H", "-ltnp", f"sport = :{port}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    pids = sorted({int(m) for m in re.findall(r"pid=(\d+)", proc.stdout)})
+    if pids or not proc.stdout.strip():
+        return pids
+    return None
+
+
+def _run_switch_leg(
+    entry: Path,
+    app: str,
+    env: Dict[str, str],
+    log_path: Path,
+    port: int,
+    before: Dict[str, List[PersistedEvent]],
+    require_persisted: bool,
+    args: argparse.Namespace,
+    previous: Optional[Dict[str, object]],
+    label: str,
+) -> Dict[str, object]:
+    """Launch `entry` in the same isolated HOME and verify switch invariants."""
+    result: Dict[str, object] = {
+        "label": label,
+        "app": app,
+        "buckets": len(before),
+        "events_before": sum(len(v) for v in before.values()),
+        "failures": [],
+    }
+    failures: List[str] = result["failures"]  # type: ignore[assignment]
+    old_pids = sorted(
+        {
+            int(p)
+            for key in ("signalled", "killed", "still_running")
+            for p in ((previous or {}).get(key) or {})  # type: ignore[union-attr]
+        }
+    )
+    left = wait_gone(old_pids, args.shutdown_timeout)
+    if left:
+        names = process_names(left)
+        failures.append(
+            f"[{label}] previous instance still running {args.shutdown_timeout:.0f}s after SIGTERM and SIGKILL ("
+            + ", ".join(f"PID {p}: {names.get(p, '?')}" for p in left)
+            + "); cannot switch"
+        )
+        return result
+    deadline = time.monotonic() + args.shutdown_timeout
+    while port_in_use(port) and time.monotonic() < deadline:
+        time.sleep(0.5)
+    if port_in_use(port):
+        failures.append(f"[{label}] port {port} still answers {args.shutdown_timeout:.0f}s after shutdown; cannot switch")
+        return result
+    base = f"http://127.0.0.1:{port}/api/0"
+    home = Path(env.get("HOME") or log_path.parent)
+    prefixes = getattr(args, "bucket_prefix", None) or DEFAULT_BUCKET_PREFIXES
+    watchers = watcher_logs(home, sorted({p.rstrip("_") for p in prefixes}))
+    start = time.monotonic()
+    proc = launch(entry, app, env, log_path, gui=not args.no_gui)
+    try:
+        info = wait_for_server(proc, base, args.startup_timeout)
+        if info is None:
+            failures.append(
+                f"[{label}] server did not answer within {args.startup_timeout:.0f}s"
+                + (f" (entry point exited {proc.poll()})" if proc.poll() is not None else "")
+            )
+            return result
+        result["server_up_after_s"] = round(time.monotonic() - start, 1)
+        result["info"] = info
+        if info.get("testing") is not False:
+            failures.append(f"[{label}] server reports testing={info.get('testing')!r}, expected false")
+        if args.expect_version and not version_matches(
+            str(info.get("version", "")), args.expect_version, args.edition
+        ):
+            failures.append(f"[{label}] server version {info.get('version')!r} != expected {args.expect_version!r}")
+        listener_pids = port_listener_pids(port)
+        if listener_pids is not None:
+            result["port_listener_pids"] = listener_pids
+            if len(listener_pids) > 1:
+                names = process_names(listener_pids)
+                failures.append(
+                    f"[{label}] multiple processes listening on port {port}: "
+                    + ", ".join(f"PID {p}: {names.get(p, '?')}" for p in listener_pids)
+                )
+        entries = autostart_entries(home)
+        result["autostart_entries"] = [p.name for p in entries]
+        if len(entries) > 1:
+            failures.append(
+                f"[{label}] duplicate autostart entries for profile ({len(entries)}): "
+                + ", ".join(p.name for p in entries)
+            )
+        present = set(get_json(f"{base}/buckets/"))
+        if args.edition == "research" and os.name != "nt" and SENTINEL_BUCKET in present:
+            failures.append(f"[{label}] research server imported the standard install's history")
+        if require_persisted:
+            for msg in check_persisted(before, persisted_events(base, [b for b in before if b in present])):
+                failures.append(f"[{label}] {msg}")
+        for msg in wait_for_watchers(home, watchers, args.restart_module_wait):
+            failures.append(f"[{label}] {msg}")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        failures.append(f"[{label}] could not read the switched server: {e}")
+    finally:
+        result["shutdown"] = shutdown(proc, args.shutdown_timeout, appimage=entry.name.endswith(".AppImage"))
+    return result
+
+
+def distribution_switch_check(
+    first_entry: Path,
+    first_app: str,
+    switch_entry: Path,
+    switch_app: str,
+    env: Dict[str, str],
+    workdir: Path,
+    port: int,
+    before: Dict[str, List[PersistedEvent]],
+    args: argparse.Namespace,
+    previous: Optional[Dict[str, object]] = None,
+) -> Dict[str, object]:
+    """Switch from `first_entry` to `switch_entry` in the same HOME, then switch back."""
+    forward_log = workdir / "entrypoint-switch-forward-output.log"
+    back_log = workdir / "entrypoint-switch-back-output.log"
+    # Qt -> Tauri must import Qt-era events; Tauri -> Qt does not require importing
+    # aw-server-rust history into Python aw-server.
+    require_forward = not (first_app == "tauri" and switch_app == "qt")
+    forward = _run_switch_leg(
+        switch_entry,
+        switch_app,
+        env,
+        forward_log,
+        port,
+        before,
+        require_persisted=require_forward,
+        args=args,
+        previous=previous,
+        label=f"{first_app}->{switch_app}",
+    )
+    back = _run_switch_leg(
+        first_entry,
+        first_app,
+        env,
+        back_log,
+        port,
+        before,
+        require_persisted=True,
+        args=args,
+        previous=forward.get("shutdown"),  # type: ignore[arg-type]
+        label=f"{switch_app}->{first_app}",
+    )
+    failures: List[str] = [
+        *(forward.get("failures") or []),  # type: ignore[misc]
+        *(back.get("failures") or []),  # type: ignore[misc]
+    ]
+    return {
+        "from_app": first_app,
+        "to_app": switch_app,
+        "forward": forward,
+        "back": back,
+        "failures": failures,
+    }
+
+
 def launch(entry: Path, app: str, env: Dict[str, str], log_path: Path, gui: bool) -> subprocess.Popen:
     args = [str(entry)]
     if app == "qt":
@@ -2027,6 +2223,11 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
     artifact = Path(args.artifact).resolve()
     if not artifact.exists():
         raise SetupError(f"artifact not found: {artifact}")
+    switch_artifact: Optional[Path] = None
+    if args.switch_to:
+        switch_artifact = Path(args.switch_to).resolve()
+        if not switch_artifact.exists():
+            raise SetupError(f"--switch-to artifact not found: {switch_artifact}")
     app = args.app or detect_app(artifact.name)
     edition = args.edition or detect_edition(artifact.name)
     port = args.port or default_port(edition)
@@ -2055,6 +2256,12 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
 
     root = unpack(artifact, workdir / "unpacked")
     entry = find_entrypoint(root, app)
+    switch_entry: Optional[Path] = None
+    switch_app: Optional[str] = None
+    if switch_artifact is not None:
+        switch_app = args.switch_app or detect_app(switch_artifact.name)
+        switch_root = unpack(switch_artifact, workdir / "unpacked-switch")
+        switch_entry = find_entrypoint(switch_root, switch_app)
     home = workdir / "home"
     env = isolated_env(home)
     # Windows' known folders ignore the redirected env, so there is no isolated
@@ -2139,7 +2346,7 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
                 if gaps:
                     warnings: List[str] = report.setdefault("warnings", [])  # type: ignore[assignment]
                     warnings.extend(f"{TAURI_RESEARCH_GAP}: {gap}" for gap in gaps)
-            if args.restart_check and not down_polls and proc.poll() is None:
+            if (args.restart_check or args.switch_to) and not down_polls and proc.poll() is None:
                 try:
                     # Refresh after all drivers: the browser creates its bucket
                     # after the initial AFK/window observation loop.
@@ -2163,6 +2370,7 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
                 or args.drive_afk
                 or args.drive_web_extension
                 or args.restart_check
+                or args.switch_to
             ):
                 failures.append(f"entry point exited with {proc.poll()} during Tier 1 checks")
             if down_polls:
@@ -2176,7 +2384,9 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
         report["shutdown"] = shutdown(proc, args.shutdown_timeout, appimage=entry.name.endswith(".AppImage"))
 
     restart_log = workdir / "entrypoint-restart-output.log"
-    if snapshot is not None:
+    switch_forward_log = workdir / "entrypoint-switch-forward-output.log"
+    switch_back_log = workdir / "entrypoint-switch-back-output.log"
+    if snapshot is not None and args.restart_check:
         # Pass the resolved edition (which may have come from the artifact name).
         restart_args = argparse.Namespace(**vars(args))
         restart_args.edition = edition
@@ -2193,6 +2403,35 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
             failures.append(
                 f"{len(again['surviving_children'])} child process(es) survived SIGTERM after the restart"
             )
+
+    if snapshot is not None and switch_entry is not None and switch_app is not None:
+        switch_args = argparse.Namespace(**vars(args))
+        switch_args.edition = edition
+        previous_shut = (
+            (report.get("restart") or {}).get("shutdown")  # type: ignore[union-attr]
+            if args.restart_check
+            else report.get("shutdown")
+        )
+        switch_report = distribution_switch_check(
+            entry,
+            app,
+            switch_entry,
+            switch_app,
+            env,
+            workdir,
+            port,
+            snapshot,
+            switch_args,
+            previous=previous_shut,  # type: ignore[arg-type]
+        )
+        report["distribution_switch"] = switch_report
+        failures.extend(switch_report["failures"])  # type: ignore[index]
+        for leg_key in ("forward", "back"):
+            leg_shut = (switch_report.get(leg_key) or {}).get("shutdown")  # type: ignore[union-attr]
+            if isinstance(leg_shut, dict) and leg_shut.get("surviving_children"):
+                failures.append(
+                    f"{len(leg_shut['surviving_children'])} child process(es) survived SIGTERM after distribution switch ({leg_key})"
+                )
 
     # Compared after shutdown (and the restart) so that writes on exit, and a
     # second start's legacy import, count too.
@@ -2217,7 +2456,18 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
                 f"entry point stopped its children but did not exit within {args.shutdown_timeout:.0f}s of SIGTERM"
                 + (f" (SIGKILLed {', '.join(map(str, shut['killed'].values()))})" if shut.get("killed") else "")
             )
-    for label, result in (("", shut), (" after the restart", (report.get("restart") or {}).get("shutdown"))):  # type: ignore[union-attr]
+    for label, result in (
+        ("", shut),
+        (" after the restart", (report.get("restart") or {}).get("shutdown")),  # type: ignore[union-attr]
+        (
+            " after distribution switch (forward)",
+            ((report.get("distribution_switch") or {}).get("forward") or {}).get("shutdown"),  # type: ignore[union-attr]
+        ),
+        (
+            " after distribution switch (back)",
+            ((report.get("distribution_switch") or {}).get("back") or {}).get("shutdown"),  # type: ignore[union-attr]
+        ),
+    ):
         if isinstance(result, dict) and result.get("still_running"):
             failures.append(
                 f"{len(result['still_running'])} process(es) still running after SIGKILL{label}: "
@@ -2225,8 +2475,9 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
             )
 
     log_dirs = [entry_log, home, *[Path(p) for p in args.log_dir]]
-    if restart_log.exists():
-        log_dirs.insert(1, restart_log)
+    for extra_log in (switch_back_log, switch_forward_log, restart_log):
+        if extra_log.exists():
+            log_dirs.insert(1, extra_log)
     if os.name == "nt" and os.environ.get("LOCALAPPDATA"):
         # Windows resolves user dirs through the known-folder API, not the
         # redirected env vars, so the logs land in the runner's real profile.
@@ -2326,6 +2577,18 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         type=float,
         default=RESTART_MODULE_WAIT,
         help="seconds a restart waits for every watcher that connected in the first run to connect again",
+    )
+    p.add_argument(
+        "--switch-to",
+        metavar="ARTIFACT",
+        help="Tier 1 (Linux): after the first run shuts down, launch this other-distribution artifact in the same "
+        "isolated HOME, assert persisted events, single port listener and at most one autostart entry, then switch "
+        "back to the first artifact and assert again",
+    )
+    p.add_argument(
+        "--switch-app",
+        choices=sorted(ENTRYPOINTS),
+        help="override app type for --switch-to (default: from the file name)",
     )
     p.add_argument("--web-dwell", type=float, default=8, help="seconds per page for --drive-web-extension")
     p.add_argument("--log-dir", action="append", default=[], help="extra dir to scan for crash lines")
