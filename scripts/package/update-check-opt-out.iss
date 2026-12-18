@@ -1,9 +1,9 @@
-; Shared Inno [Code] for the update-check opt-out.
-; Included from activitywatch-setup.iss and aw-tauri.iss after their [Files]
-; sections. Requires:
-;   #define AWUpdateCheckBundle "qt"   or "tauri"
-;   a [Tasks] entry named "updatecheck" (checked by default)
-;   Source: "apply-update-check-opt-out.ps1" in [Files] with Flags: dontcopy
+// Shared Inno [Code] for the update-check opt-out.
+// Included from activitywatch-setup.iss and aw-tauri.iss after [Code].
+// Requires:
+//   #define AWUpdateCheckBundle "qt"   or "tauri"
+//   a [Tasks] entry named "updatecheck" (checked by default)
+//   Source: "apply-update-check-opt-out.ps1" in [Files] with Flags: dontcopy
 
 procedure ApplyUpdateCheckOptOut;
 var
@@ -16,7 +16,7 @@ begin
   ExtractTemporaryFile('apply-update-check-opt-out.ps1');
   ScriptPath := ExpandConstant('{tmp}\apply-update-check-opt-out.ps1');
   Params := '-NoProfile -ExecutionPolicy Bypass -File "' + ScriptPath + '" -Bundle {#AWUpdateCheckBundle}';
-  if not Exec('powershell.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  if not ExecAsOriginalUser('powershell.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
   begin
     Log('Failed to launch update-check opt-out helper');
     Exit;

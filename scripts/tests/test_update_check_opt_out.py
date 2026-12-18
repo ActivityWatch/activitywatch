@@ -97,6 +97,22 @@ def test_tauri_replaces_existing_check_true(tmp_path: Path):
     assert "check = true" not in text
 
 
+def test_tauri_replaces_indented_check_with_comment_without_duplicate(tmp_path: Path):
+    config_dir = tmp_path / "activitywatch" / "aw-tauri"
+    config_dir.mkdir(parents=True)
+    (config_dir / "config.toml").write_text(
+        "port = 5600\ncheck = true\n\n[updates]\n  check = true # notify me\nauto_download = true\n",
+        encoding="utf-8",
+    )
+    opt_out.apply_tauri_opt_out(config_dir)
+    text = (config_dir / "config.toml").read_text(encoding="utf-8")
+    assert "  check = false # notify me" in text
+    assert text.count("check = false") == 1
+    assert "\ncheck = true\n" in text
+    assert "auto_download = true" in text
+    assert "port = 5600" in text
+
+
 @pytest.mark.parametrize("iss_path", ISS_FILES, ids=lambda p: p.name)
 def test_iss_wires_privacy_page_and_opt_out(iss_path: Path):
     text = iss_path.read_text(encoding="utf-8")
@@ -106,6 +122,7 @@ def test_iss_wires_privacy_page_and_opt_out(iss_path: Path):
     assert "dontcopy" in text
     assert "apply-update-check-opt-out.ps1" in text
     assert '#include "update-check-opt-out.iss"' in text
+    assert "checkedonce" not in text
     if iss_path.name == "aw-tauri.iss":
         assert '#define AWUpdateCheckBundle "tauri"' in text
     else:
@@ -126,4 +143,7 @@ def test_code_include_runs_on_postinstall_only_when_unchecked():
     assert "WizardIsTaskSelected('updatecheck')" in text
     assert "ssPostInstall" in text
     assert "apply-update-check-opt-out.ps1" in text
+    assert "ExecAsOriginalUser" in text
+    assert "Get-Content" not in PS1.read_text(encoding="utf-8")
+    assert text.lstrip().startswith("//")
     assert PS1.is_file()

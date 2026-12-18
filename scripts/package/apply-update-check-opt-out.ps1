@@ -17,6 +17,10 @@ function Write-Utf8NoBom([string]$Path, [string]$Text) {
     [System.IO.File]::WriteAllText($Path, $Text, $Utf8NoBom)
 }
 
+function Read-Utf8NoBom([string]$Path) {
+    return [System.IO.File]::ReadAllText($Path, $Utf8NoBom)
+}
+
 function Apply-QtSettings([string]$Root) {
     $path = Join-Path $Root "activitywatch\aw-server\settings.json"
     $dir = Split-Path $path
@@ -24,13 +28,9 @@ function Apply-QtSettings([string]$Root) {
 
     $obj = $null
     if (Test-Path $path) {
-        try {
-            $raw = Get-Content -Raw -Path $path
-            if ($raw -and $raw.Trim().Length -gt 0) {
-                $obj = $raw | ConvertFrom-Json
-            }
-        } catch {
-            $obj = $null
+        $raw = Read-Utf8NoBom $path
+        if ($raw -and $raw.Trim().Length -gt 0) {
+            $obj = $raw | ConvertFrom-Json
         }
     }
     if ($null -eq $obj) {
@@ -70,11 +70,21 @@ function Apply-TauriOptOut([string]$Root) {
     if (-not (Test-Path $configPath)) {
         return
     }
-    $text = Get-Content -Raw -Path $configPath
-    if ($text -match "(?im)^check\s*=\s*(true|false)\s*$") {
-        $text = [regex]::Replace($text, "(?im)^check\s*=\s*(true|false)\s*$", "check = false", 1)
-    } elseif ($text -match "(?im)^\[updates\]\s*$") {
-        $text = [regex]::Replace($text, "(?im)^\[updates\]\s*$", "[updates]`ncheck = false", 1)
+    $text = Read-Utf8NoBom $configPath
+    $header = [regex]::Match($text, "(?im)^[ \t]*\[updates\][ \t]*$")
+    if ($header.Success) {
+        $start = $header.Index + $header.Length
+        $nxt = [regex]::Match($text.Substring($start), "(?im)^[ \t]*\[")
+        $end = if ($nxt.Success) { $start + $nxt.Index } else { $text.Length }
+        $body = $text.Substring($start, $end - $start)
+        $check = [regex]::Match($body, "(?im)^([ \t]*check\s*=\s*)(true|false)\b")
+        if ($check.Success) {
+            $abs = $start + $check.Groups[2].Index
+            $len = $check.Groups[2].Length
+            $text = $text.Substring(0, $abs) + "false" + $text.Substring($abs + $len)
+        } else {
+            $text = $text.Substring(0, $start) + "`ncheck = false" + $text.Substring($start)
+        }
     } else {
         if ($text.Length -gt 0 -and -not $text.EndsWith("`n")) {
             $text += "`n"

@@ -33,8 +33,9 @@ NEW_RELEASE_CHECK = {
 DISABLE_MARKER_NAME = "disable-update-check"
 QT_SETTINGS_REL = Path("activitywatch") / "aw-server" / "settings.json"
 
-_CHECK_LINE = re.compile(r"(?im)^check\s*=\s*(true|false)\s*$")
-_UPDATES_HEADER = re.compile(r"(?im)^\[updates\]\s*$")
+_UPDATES_HEADER = re.compile(r"(?im)^[ \t]*\[updates\][ \t]*$")
+_CHECK_IN_SECTION = re.compile(r"(?im)^([ \t]*check\s*=\s*)(true|false)\b")
+_NEXT_TABLE = re.compile(r"(?im)^[ \t]*\[")
 
 
 def apply_qt_settings(settings_path: Path) -> dict:
@@ -60,13 +61,23 @@ def apply_qt_settings(settings_path: Path) -> dict:
 
 
 def _set_updates_check_false(toml_text: str) -> str:
-    """Set ``[updates] check = false`` in a Tauri config body, preserving the rest."""
-    if _CHECK_LINE.search(toml_text):
-        return _CHECK_LINE.sub("check = false", toml_text, count=1)
-    match = _UPDATES_HEADER.search(toml_text)
-    if match:
-        insert_at = match.end()
-        return toml_text[:insert_at] + "\ncheck = false" + toml_text[insert_at:]
+    """Set ``[updates] check = false`` in a Tauri config body, preserving the rest.
+
+    Only the ``[updates]`` table is edited. Indented keys and trailing comments
+    are kept; a missing ``check`` is inserted under the header.
+    """
+    header = _UPDATES_HEADER.search(toml_text)
+    if header:
+        start = header.end()
+        nxt = _NEXT_TABLE.search(toml_text, start)
+        end = nxt.start() if nxt else len(toml_text)
+        body = toml_text[start:end]
+        check = _CHECK_IN_SECTION.search(body)
+        if check:
+            value_start = start + check.start(2)
+            value_end = start + check.end(2)
+            return toml_text[:value_start] + "false" + toml_text[value_end:]
+        return toml_text[:start] + "\ncheck = false" + toml_text[start:]
     if toml_text and not toml_text.endswith("\n"):
         toml_text += "\n"
     return toml_text + "\n[updates]\ncheck = false\n"
