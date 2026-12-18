@@ -1841,6 +1841,10 @@ for b in ("aw-watcher-afk_h", "aw-watcher-window_h", "aw-watcher-web-chrome_h"):
     events.setdefault(b, []).append({"timestamp": now, "duration": 300, "data": {"start": n}})
 # Like the real watchers, each start logs reaching the server in a new file.
 # Linux Tauri runs aw-awatcher, which writes no aw-watcher-* logs.
+if os.environ.get("FAKE_AW_WRITE_STANDARD_FOR") == Path(sys.argv[0]).name:
+    std = home / ".local" / "share" / "activitywatch"
+    std.mkdir(parents=True, exist_ok=True)
+    (std / ("written-by-" + Path(sys.argv[0]).name)).write_text("x")
 no_logs = os.environ.get("FAKE_AW_NO_WATCHER_LOGS_FOR") == Path(sys.argv[0]).name
 if not no_logs and not (n > 1 and os.environ.get("FAKE_AW_NO_RESUME")):
     for w in ("aw-watcher-afk", "aw-watcher-window"):
@@ -2365,3 +2369,45 @@ def test_distribution_switch_qt_to_tauri_and_back(tmp_path, monkeypatch, failure
     elif failure_mode == "lose_data":
         assert report["passed"] is False
         assert any("gone after a restart" in f for f in sw["forward"]["failures"])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows does not seed an isolated standard install")
+@pytest.mark.parametrize("writer,expect_failure", [("aw-tauri", False), ("aw-qt", True)])
+def test_distribution_switch_attributes_standard_install_writes(tmp_path, monkeypatch, writer, expect_failure):
+    # Tauri's writes to the standard install are the known research gap; Qt's
+    # stay failures even when a Tauri switch leg ran in the same HOME.
+    for bundle, name in (("qt-bundle", "aw-qt"), ("tauri-bundle", "aw-tauri")):
+        entry = tmp_path / bundle / "activitywatch" / name
+        entry.parent.mkdir(parents=True)
+        entry.write_text(f"#!{sys.executable}\n{FAKE_SERVER}")
+        entry.chmod(0o755)
+    port = _free_port()
+    monkeypatch.setenv("FAKE_AW_PORT", str(port))
+    monkeypatch.setenv("FAKE_AW_WRITE_STANDARD_FOR", writer)
+    args = e2e.parse_args(
+        [
+            str(tmp_path / "qt-bundle"),
+            "--app", "qt",
+            "--edition", "research",
+            "--switch-to", str(tmp_path / "tauri-bundle"),
+            "--switch-app", "tauri",
+            "--port", str(port),
+            "--duration", "1",
+            "--interval", "0.5",
+            "--restart-settle", "0",
+            "--restart-module-wait", "1",
+            "--startup-timeout", "10",
+            "--shutdown-timeout", "5",
+            "--workdir", str(tmp_path / "work"),
+        ]
+    )
+    report = e2e.run(args)
+    marker = f"written-by-{writer}"
+    failed = [f for f in report["failures"] if "changed the standard install" in f]
+    warned = [w for w in report.get("warnings", []) if "changed the standard install" in w]
+    assert any(marker in c for c in report["standard_install_changes"]), report
+    if expect_failure:
+        assert any(marker in f for f in failed), report
+    else:
+        assert not failed, report
+        assert any(marker in w for w in warned), report

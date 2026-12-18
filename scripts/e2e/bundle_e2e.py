@@ -2081,8 +2081,15 @@ def distribution_switch_check(
     before: Dict[str, List[PersistedEvent]],
     args: argparse.Namespace,
     previous: Optional[Dict[str, object]] = None,
+    standard_before: Optional[Dict[str, str]] = None,
 ) -> Dict[str, object]:
-    """Switch from `first_entry` to `switch_entry` in the same HOME, then switch back."""
+    """Switch from `first_entry` to `switch_entry` in the same HOME, then switch back.
+
+    With `standard_before` (a snapshot of the standard install's dirs taken
+    before the switch), the changes each leg made to those dirs are reported
+    under `standard_install_changes`, so a write is attributed to the
+    distribution that launched it.
+    """
     forward_log = workdir / "entrypoint-switch-forward-output.log"
     back_log = workdir / "entrypoint-switch-back-output.log"
     home = Path(env.get("HOME") or workdir)
@@ -2107,6 +2114,11 @@ def distribution_switch_check(
         previous=previous,
         label=f"{first_app}->{switch_app}",
     )
+    standard_changes: Dict[str, List[str]] = {}
+    standard_mid: Optional[Dict[str, str]] = None
+    if standard_before is not None:
+        standard_mid = snapshot_standard_dirs(home)
+        standard_changes["forward"] = snapshot_changes(standard_before, standard_mid)
     back = _run_switch_leg(
         first_entry,
         first_app,
@@ -2120,6 +2132,8 @@ def distribution_switch_check(
         label=f"{switch_app}->{first_app}",
         expect_watchers=first_watchers,
     )
+    if standard_mid is not None:
+        standard_changes["back"] = snapshot_changes(standard_mid, snapshot_standard_dirs(home))
     failures: List[str] = [
         *(forward.get("failures") or []),  # type: ignore[misc]
         *(back.get("failures") or []),  # type: ignore[misc]
@@ -2130,6 +2144,7 @@ def distribution_switch_check(
         "forward": forward,
         "back": back,
         "failures": failures,
+        **({"standard_install_changes": standard_changes} if standard_mid is not None else {}),
     }
 
 
@@ -2430,6 +2445,9 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
     if snapshot is not None and switch_entry is not None and switch_app is not None:
         switch_args = argparse.Namespace(**vars(args))
         switch_args.edition = edition
+        # Writes up to here belong to the first distribution; the switch legs
+        # attribute their own.
+        standard_pre_switch = snapshot_standard_dirs(home) if standard_before is not None else None
         previous_shut = (
             (report.get("restart") or {}).get("shutdown")  # type: ignore[union-attr]
             if args.restart_check
@@ -2446,6 +2464,7 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
             snapshot,
             switch_args,
             previous=previous_shut,  # type: ignore[arg-type]
+            standard_before=standard_pre_switch,
         )
         report["distribution_switch"] = switch_report
         failures.extend(switch_report["failures"])  # type: ignore[index]
@@ -2459,12 +2478,23 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
     # Compared after shutdown (and the restart) so that writes on exit, and a
     # second start's legacy import, count too.
     if standard_before is not None:
-        changes = snapshot_changes(standard_before, snapshot_standard_dirs(home))
-        report["standard_install_changes"] = changes
-        if changes:
+        # Attributed per launcher: only Tauri's writes are the known gap, so a
+        # Qt write stays a failure even when a Tauri switch leg ran in the same HOME.
+        switch_changes = (report.get("distribution_switch") or {}).get("standard_install_changes")  # type: ignore[union-attr]
+        if switch_changes is None:
+            stages = [(app, snapshot_changes(standard_before, snapshot_standard_dirs(home)))]
+        else:
+            stages = [
+                (app, snapshot_changes(standard_before, standard_pre_switch)),  # type: ignore[arg-type]
+                (switch_app, switch_changes["forward"]),
+                (app, switch_changes["back"]),
+            ]
+        report["standard_install_changes"] = [c for _, changes in stages for c in changes]
+        for launcher, changes in stages:
+            if not changes:
+                continue
             message = f"research run changed the standard install: {', '.join(changes[:10])}"
-            # A switch leg can launch Tauri even when the first artifact is Qt.
-            if app == "tauri" or (switch_app == "tauri" and "distribution_switch" in report):
+            if launcher == "tauri":
                 report.setdefault("warnings", []).append(f"{TAURI_RESEARCH_GAP}: {message}")  # type: ignore[union-attr]
             else:
                 failures.append(message)
