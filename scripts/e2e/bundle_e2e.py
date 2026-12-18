@@ -64,7 +64,7 @@ from collections import defaultdict
 from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 STANDARD_PORT = 5600
 RESEARCH_PORT = 5667
@@ -1808,7 +1808,12 @@ def watcher_logs(root: Path, names: Sequence[str]) -> Dict[str, Set[Path]]:
     return found
 
 
-def wait_for_watchers(root: Path, before: Dict[str, Set[Path]], timeout: float) -> List[str]:
+def wait_for_watchers(
+    root: Path,
+    before: Dict[str, Set[Path]],
+    timeout: float,
+    names: Optional[Iterable[str]] = None,
+) -> List[str]:
     """Wait until every watcher that connected in the first run connects again.
 
     A restart that stops the app right after its server answers kills the
@@ -1817,8 +1822,11 @@ def wait_for_watchers(root: Path, before: Dict[str, Set[Path]], timeout: float) 
     new log file with the connection line also checks the modules really run
     again. Only watchers with a first-run log are waited for: the browser has
     none, and Windows' known-folder logs can sit outside the isolated home.
+    `names` restricts the wait to those watchers: a distribution switch shares
+    one HOME, so logs of the other distribution's watchers are not evidence the
+    destination should write new ones.
     """
-    pending = {name for name, logs in before.items() if logs}
+    pending = {name for name, logs in before.items() if logs and (names is None or name in names)}
     deadline = time.monotonic() + timeout
     while pending:
         now = watcher_logs(root, sorted(pending))
@@ -1970,8 +1978,15 @@ def _run_switch_leg(
     args: argparse.Namespace,
     previous: Optional[Dict[str, object]],
     label: str,
+    expect_watchers: Iterable[str] = (),
 ) -> Dict[str, object]:
-    """Launch `entry` in the same isolated HOME and verify switch invariants."""
+    """Launch `entry` in the same isolated HOME and verify switch invariants.
+
+    `expect_watchers` names the watchers this distribution is known to run in
+    this HOME (those it connected in an earlier run). Linux Tauri runs
+    aw-awatcher instead of aw-watcher-afk/window, so a destination that has
+    never run here has none.
+    """
     result: Dict[str, object] = {
         "label": label,
         "app": app,
@@ -2046,7 +2061,7 @@ def _run_switch_leg(
         if require_persisted:
             for msg in check_persisted(before, persisted_events(base, [b for b in before if b in present])):
                 failures.append(f"[{label}] {msg}")
-        for msg in wait_for_watchers(home, watchers, args.restart_module_wait):
+        for msg in wait_for_watchers(home, watchers, args.restart_module_wait, names=set(expect_watchers)):
             failures.append(f"[{label}] {msg}")
     except (urllib.error.URLError, OSError, ValueError) as e:
         failures.append(f"[{label}] could not read the switched server: {e}")
@@ -2070,9 +2085,14 @@ def distribution_switch_check(
     """Switch from `first_entry` to `switch_entry` in the same HOME, then switch back."""
     forward_log = workdir / "entrypoint-switch-forward-output.log"
     back_log = workdir / "entrypoint-switch-back-output.log"
-    # Qt -> Tauri must import Qt-era events; Tauri -> Qt does not require importing
-    # aw-server-rust history into Python aw-server.
-    require_forward = not (first_app == "tauri" and switch_app == "qt")
+    home = Path(env.get("HOME") or workdir)
+    prefixes = getattr(args, "bucket_prefix", None) or DEFAULT_BUCKET_PREFIXES
+    # Watchers the first distribution connected before the switch: the way back
+    # must see them connect again. The destination has no run in this HOME yet,
+    # so the forward leg cannot know which watchers it runs.
+    first_watchers = {
+        name for name, logs in watcher_logs(home, sorted({p.rstrip("_") for p in prefixes})).items() if logs
+    }
     forward = _run_switch_leg(
         switch_entry,
         switch_app,
@@ -2080,7 +2100,9 @@ def distribution_switch_check(
         forward_log,
         port,
         before,
-        require_persisted=require_forward,
+        # Qt -> Tauri must import Qt-era events; Tauri -> Qt does not require
+        # importing aw-server-rust history into Python aw-server.
+        require_persisted=(first_app, switch_app) != ("tauri", "qt"),
         args=args,
         previous=previous,
         label=f"{first_app}->{switch_app}",
@@ -2096,6 +2118,7 @@ def distribution_switch_check(
         args=args,
         previous=forward.get("shutdown"),  # type: ignore[arg-type]
         label=f"{switch_app}->{first_app}",
+        expect_watchers=first_watchers,
     )
     failures: List[str] = [
         *(forward.get("failures") or []),  # type: ignore[misc]
@@ -2440,7 +2463,8 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
         report["standard_install_changes"] = changes
         if changes:
             message = f"research run changed the standard install: {', '.join(changes[:10])}"
-            if app == "tauri":
+            # A switch leg can launch Tauri even when the first artifact is Qt.
+            if app == "tauri" or (switch_app == "tauri" and "distribution_switch" in report):
                 report.setdefault("warnings", []).append(f"{TAURI_RESEARCH_GAP}: {message}")  # type: ignore[union-attr]
             else:
                 failures.append(message)

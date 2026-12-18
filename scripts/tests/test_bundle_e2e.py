@@ -1840,7 +1840,9 @@ for b in ("aw-watcher-afk_h", "aw-watcher-window_h", "aw-watcher-web-chrome_h"):
     now = datetime.now(timezone.utc).isoformat()
     events.setdefault(b, []).append({"timestamp": now, "duration": 300, "data": {"start": n}})
 # Like the real watchers, each start logs reaching the server in a new file.
-if not (n > 1 and os.environ.get("FAKE_AW_NO_RESUME")):
+# Linux Tauri runs aw-awatcher, which writes no aw-watcher-* logs.
+no_logs = os.environ.get("FAKE_AW_NO_WATCHER_LOGS_FOR") == Path(sys.argv[0]).name
+if not no_logs and not (n > 1 and os.environ.get("FAKE_AW_NO_RESUME")):
     for w in ("aw-watcher-afk", "aw-watcher-window"):
         log = home / "Logs" / w / f"{w}_{n}.log"
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -2287,7 +2289,9 @@ def test_distribution_switch_missing_artifact_is_setup_error(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="script entry point")
-@pytest.mark.parametrize("failure_mode", [None, "duplicate_autostart", "multi_listener", "lose_data"])
+@pytest.mark.parametrize(
+    "failure_mode", [None, "duplicate_autostart", "multi_listener", "lose_data", "tauri_without_watcher_logs"]
+)
 def test_distribution_switch_qt_to_tauri_and_back(tmp_path, monkeypatch, failure_mode):
     qt_entry = tmp_path / "qt-bundle" / "activitywatch" / "aw-qt"
     qt_entry.parent.mkdir(parents=True)
@@ -2303,6 +2307,8 @@ def test_distribution_switch_qt_to_tauri_and_back(tmp_path, monkeypatch, failure
     monkeypatch.setenv("FAKE_AW_PORT", str(port))
     if failure_mode == "lose_data":
         monkeypatch.setenv("FAKE_AW_LOSE_DATA", "all")
+    if failure_mode == "tauri_without_watcher_logs":
+        monkeypatch.setenv("FAKE_AW_NO_WATCHER_LOGS_FOR", "aw-tauri")
 
     workdir = tmp_path / "work"
     if failure_mode == "duplicate_autostart":
@@ -2312,7 +2318,16 @@ def test_distribution_switch_qt_to_tauri_and_back(tmp_path, monkeypatch, failure
         (autostart / "aw-tauri.desktop").write_text("[Desktop Entry]\nName=ActivityWatch\nExec=aw-tauri\n")
     if failure_mode == "multi_listener":
         monkeypatch.setattr(e2e, "port_listener_pids", lambda p: [111, 222])
-        monkeypatch.setattr(e2e, "process_names", lambda pids: {111: "aw-server", 222: "aw-server-rust"})
+        real_process_names = e2e.process_names
+        fake_listeners = {111: "aw-server", 222: "aw-server-rust"}
+        # Only name the fake listeners: shutdown() and wait_gone() also call
+        # process_names for real PIDs, and fake "still running" PIDs that stay
+        # alive on a runner would abort the switch before the way back.
+        monkeypatch.setattr(
+            e2e,
+            "process_names",
+            lambda pids: fake_listeners if set(pids) == set(fake_listeners) else real_process_names(pids),
+        )
 
     args = e2e.parse_args(
         [
@@ -2335,7 +2350,9 @@ def test_distribution_switch_qt_to_tauri_and_back(tmp_path, monkeypatch, failure
     sw = report["distribution_switch"]
     assert sw["from_app"] == "qt" and sw["to_app"] == "tauri"
     assert (workdir / "home" / "starts").read_text() == "3"  # qt -> tauri -> qt
-    if failure_mode is None:
+    if failure_mode in (None, "tauri_without_watcher_logs"):
+        # The Qt run left aw-watcher-* logs in the shared HOME; a Tauri leg that
+        # writes none of its own must not be failed for them.
         assert sw["failures"] == [], report
         assert report["passed"] is True, report
     elif failure_mode == "duplicate_autostart":
@@ -2344,6 +2361,7 @@ def test_distribution_switch_qt_to_tauri_and_back(tmp_path, monkeypatch, failure
     elif failure_mode == "multi_listener":
         assert report["passed"] is False
         assert any("multiple processes listening on port" in f for f in sw["forward"]["failures"])
+        assert not any("still running" in f for f in report["failures"]), report
     elif failure_mode == "lose_data":
         assert report["passed"] is False
         assert any("gone after a restart" in f for f in sw["forward"]["failures"])
