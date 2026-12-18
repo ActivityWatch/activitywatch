@@ -71,7 +71,7 @@ function Apply-TauriOptOut([string]$Root) {
         return
     }
     $text = Read-Utf8NoBom $configPath
-    $header = [regex]::Match($text, "(?im)^[ \t]*\[updates\][ \t]*$")
+    $header = [regex]::Match($text, "(?im)^[ \t]*\[updates\][ \t]*\r?$")
     if ($header.Success) {
         $start = $header.Index + $header.Length
         $nxt = [regex]::Match($text.Substring($start), "(?im)^[ \t]*\[")

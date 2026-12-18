@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -131,8 +132,9 @@ def test_iss_wires_privacy_page_and_opt_out(iss_path: Path):
 
 def test_privacy_text_names_github_and_opt_out():
     text = PRIVACY.read_text(encoding="utf-8")
-    assert "github.com" in text
-    assert "api.github.com" in text
+    assert re.search(r"(?<![\w.])github\.com", text)
+    assert re.search(r"(?<![\w.])api\.github\.com", text)
+    assert text.isascii()  # Inno reads .txt as ANSI without a BOM
     assert "activity data" in text.lower()
     assert "Check for updates automatically" in text
     assert "SignPath" not in text  # no certificate claim before acceptance
@@ -147,3 +149,27 @@ def test_code_include_runs_on_postinstall_only_when_unchecked():
     assert "Get-Content" not in PS1.read_text(encoding="utf-8")
     assert text.lstrip().startswith("//")
     assert PS1.is_file()
+
+
+def test_tauri_crlf_config_gets_single_updates_table(tmp_path: Path):
+    config_dir = tmp_path / "activitywatch" / "aw-tauri"
+    config_dir.mkdir(parents=True)
+    config = config_dir / "config.toml"
+    config.write_bytes(b"port = 5600\r\n[updates]\r\ncheck = true\r\n")
+    opt_out.apply_tauri_opt_out(config_dir)
+    assert config.read_bytes() == b"port = 5600\r\n[updates]\r\ncheck = false\r\n"
+
+    config.write_bytes(b"[updates]\r\ninterval = 5\r\n")
+    opt_out.apply_tauri_opt_out(config_dir)
+    text = config.read_bytes().decode()
+    assert text.count("[updates]") == 1
+    assert "check = false" in text
+
+
+def test_ps1_updates_header_regex_accepts_crlf():
+    assert '[ \\t]*\\r?$"' in PS1.read_text(encoding="utf-8")
+
+
+def test_installer_surfaces_opt_out_failure():
+    text = CODE_INCLUDE.read_text(encoding="utf-8")
+    assert text.count("SuppressibleMsgBox(") == 2

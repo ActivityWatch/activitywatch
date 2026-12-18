@@ -33,7 +33,7 @@ NEW_RELEASE_CHECK = {
 DISABLE_MARKER_NAME = "disable-update-check"
 QT_SETTINGS_REL = Path("activitywatch") / "aw-server" / "settings.json"
 
-_UPDATES_HEADER = re.compile(r"(?im)^[ \t]*\[updates\][ \t]*$")
+_UPDATES_HEADER = re.compile(r"(?im)^[ \t]*\[updates\][ \t]*\r?$")
 _CHECK_IN_SECTION = re.compile(r"(?im)^([ \t]*check\s*=\s*)(true|false)\b")
 _NEXT_TABLE = re.compile(r"(?im)^[ \t]*\[")
 
@@ -90,8 +90,9 @@ def apply_tauri_opt_out(config_dir: Path) -> None:
     config_path = config_dir / "config.toml"
     if config_path.is_file():
         config_path.write_text(
-            _set_updates_check_false(config_path.read_text(encoding="utf-8")),
+            _set_updates_check_false(config_path.read_bytes().decode("utf-8")),
             encoding="utf-8",
+            newline="",
         )
 
 
