@@ -1,0 +1,129 @@
+"""Installer privacy opt-out: JSON/TOML persistence and ISS wiring."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+PACKAGE = Path(__file__).resolve().parents[1] / "package"
+SCRIPT = PACKAGE / "apply_update_check_opt_out.py"
+SPEC = importlib.util.spec_from_file_location("apply_update_check_opt_out", SCRIPT)
+assert SPEC and SPEC.loader
+opt_out = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(opt_out)
+
+ISS_FILES = (
+    PACKAGE / "activitywatch-setup.iss",
+    PACKAGE / "aw-tauri.iss",
+)
+PRIVACY = PACKAGE / "privacy-before-install.txt"
+PS1 = PACKAGE / "apply-update-check-opt-out.ps1"
+CODE_INCLUDE = PACKAGE / "update-check-opt-out.iss"
+
+
+def test_qt_creates_settings_json(tmp_path: Path):
+    settings = tmp_path / "activitywatch" / "aw-server" / "settings.json"
+    opt_out.apply_qt_settings(settings)
+    data = json.loads(settings.read_text(encoding="utf-8"))
+    assert data["newReleaseCheckData"]["isEnabled"] is False
+    assert data["newReleaseCheckData"]["howOftenToCheck"] == 86400
+    assert data["newReleaseCheckData"]["timesChecked"] == 0
+
+
+def test_qt_merges_existing_settings_without_dropping_other_keys(tmp_path: Path):
+    settings = tmp_path / "activitywatch" / "aw-server" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(
+        json.dumps(
+            {
+                "theme": "dark",
+                "newReleaseCheckData": {
+                    "isEnabled": True,
+                    "howOftenToCheck": 86400,
+                    "timesChecked": 3,
+                    "nextCheckTime": "2026-01-01T00:00:00.000Z",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    data = opt_out.apply_qt_settings(settings)
+    assert data["theme"] == "dark"
+    assert data["newReleaseCheckData"]["isEnabled"] is False
+    assert data["newReleaseCheckData"]["timesChecked"] == 3
+    assert data["newReleaseCheckData"]["nextCheckTime"] == "2026-01-01T00:00:00.000Z"
+
+
+def test_qt_cli(tmp_path: Path):
+    assert opt_out.main(["--bundle", "qt", "--localappdata", str(tmp_path)]) == 0
+    settings = tmp_path / opt_out.QT_SETTINGS_REL
+    assert json.loads(settings.read_text())["newReleaseCheckData"]["isEnabled"] is False
+
+
+def test_tauri_writes_marker_and_leaves_missing_config(tmp_path: Path):
+    config_dir = tmp_path / "activitywatch" / "aw-tauri"
+    opt_out.apply_tauri_opt_out(config_dir)
+    assert (config_dir / "disable-update-check").read_text(encoding="utf-8") == "true\n"
+    assert not (config_dir / "config.toml").exists()
+
+
+def test_tauri_sets_check_false_in_existing_config(tmp_path: Path):
+    config_dir = tmp_path / "activitywatch" / "aw-tauri"
+    config_dir.mkdir(parents=True)
+    (config_dir / "config.toml").write_text(
+        "port = 5600\n\n[updates]\nauto_download = true\n",
+        encoding="utf-8",
+    )
+    opt_out.apply_tauri_opt_out(config_dir)
+    text = (config_dir / "config.toml").read_text(encoding="utf-8")
+    assert "check = false" in text
+    assert "auto_download = true" in text
+    assert "port = 5600" in text
+
+
+def test_tauri_replaces_existing_check_true(tmp_path: Path):
+    config_dir = tmp_path / "activitywatch" / "aw-tauri"
+    config_dir.mkdir(parents=True)
+    (config_dir / "config.toml").write_text(
+        "[updates]\ncheck = true\nauto_download = true\n",
+        encoding="utf-8",
+    )
+    opt_out.apply_tauri_opt_out(config_dir)
+    text = (config_dir / "config.toml").read_text(encoding="utf-8")
+    assert text.count("check = false") == 1
+    assert "check = true" not in text
+
+
+@pytest.mark.parametrize("iss_path", ISS_FILES, ids=lambda p: p.name)
+def test_iss_wires_privacy_page_and_opt_out(iss_path: Path):
+    text = iss_path.read_text(encoding="utf-8")
+    assert "InfoBeforeFile=privacy-before-install.txt" in text
+    assert 'Name: "updatecheck"' in text
+    assert "Check for updates automatically" in text
+    assert "dontcopy" in text
+    assert "apply-update-check-opt-out.ps1" in text
+    assert '#include "update-check-opt-out.iss"' in text
+    if iss_path.name == "aw-tauri.iss":
+        assert '#define AWUpdateCheckBundle "tauri"' in text
+    else:
+        assert '#define AWUpdateCheckBundle "qt"' in text
+
+
+def test_privacy_text_names_github_and_opt_out():
+    text = PRIVACY.read_text(encoding="utf-8")
+    assert "github.com" in text
+    assert "api.github.com" in text
+    assert "activity data" in text.lower()
+    assert "Check for updates automatically" in text
+    assert "SignPath" not in text  # no certificate claim before acceptance
+
+
+def test_code_include_runs_on_postinstall_only_when_unchecked():
+    text = CODE_INCLUDE.read_text(encoding="utf-8")
+    assert "WizardIsTaskSelected('updatecheck')" in text
+    assert "ssPostInstall" in text
+    assert "apply-update-check-opt-out.ps1" in text
+    assert PS1.is_file()
