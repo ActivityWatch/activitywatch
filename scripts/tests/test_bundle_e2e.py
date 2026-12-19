@@ -1840,7 +1840,13 @@ for b in ("aw-watcher-afk_h", "aw-watcher-window_h", "aw-watcher-web-chrome_h"):
     now = datetime.now(timezone.utc).isoformat()
     events.setdefault(b, []).append({"timestamp": now, "duration": 300, "data": {"start": n}})
 # Like the real watchers, each start logs reaching the server in a new file.
-if not (n > 1 and os.environ.get("FAKE_AW_NO_RESUME")):
+# Linux Tauri runs aw-awatcher, which writes no aw-watcher-* logs.
+if os.environ.get("FAKE_AW_WRITE_STANDARD_FOR") == Path(sys.argv[0]).name:
+    std = home / ".local" / "share" / "activitywatch"
+    std.mkdir(parents=True, exist_ok=True)
+    (std / ("written-by-" + Path(sys.argv[0]).name)).write_text("x")
+no_logs = os.environ.get("FAKE_AW_NO_WATCHER_LOGS_FOR") == Path(sys.argv[0]).name
+if not no_logs and not (n > 1 and os.environ.get("FAKE_AW_NO_RESUME")):
     for w in ("aw-watcher-afk", "aw-watcher-window"):
         log = home / "Logs" / w / f"{w}_{n}.log"
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -2242,3 +2248,166 @@ def test_activity_day_seeds_once_and_reads_both_launches(tmp_path, monkeypatch, 
         assert second["failures"] == expected
         assert report["failures"] == expected
     assert report["passed"] == (fault is None)
+
+
+def test_autostart_entries_filters_hidden_and_unrelated(tmp_path):
+    autostart = tmp_path / ".config" / "autostart"
+    autostart.mkdir(parents=True)
+    (autostart / "aw-qt.desktop").write_text("[Desktop Entry]\nName=ActivityWatch\nExec=/usr/bin/aw-qt\n")
+    (autostart / "aw-tauri.desktop").write_text("[Desktop Entry]\nName=ActivityWatch\nExec=/usr/bin/aw-tauri\n")
+    (autostart / "aw-hidden.desktop").write_text("[Desktop Entry]\nName=ActivityWatch\nHidden=true\n")
+    (autostart / "aw-disabled.desktop").write_text(
+        "[Desktop Entry]\nName=ActivityWatch\nX-GNOME-Autostart-Enabled=false\n"
+    )
+    (autostart / "other.desktop").write_text("[Desktop Entry]\nName=OtherApp\nExec=/usr/bin/other\n")
+    found = [p.name for p in e2e.autostart_entries(tmp_path)]
+    assert found == ["aw-qt.desktop", "aw-tauri.desktop"]
+
+
+def test_port_listener_pids_parses_ss_output(monkeypatch):
+    monkeypatch.setattr(e2e.sys, "platform", "linux")
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: "/usr/bin/ss" if name == "ss" else None)
+    sample = (
+        'LISTEN 0 128 127.0.0.1:5600 0.0.0.0:* users:(("aw-server-rust",pid=101,fd=7))\n'
+        'LISTEN 0 128 [::1]:5600 [::]:* users:(("aw-server",pid=202,fd=8),("aw-server-rust",pid=101,fd=9))\n'
+    )
+    monkeypatch.setattr(
+        e2e.subprocess,
+        "run",
+        lambda *a, **kw: e2e.subprocess.CompletedProcess(a[0], 0, stdout=sample, stderr=""),
+    )
+    assert e2e.port_listener_pids(5600) == [101, 202]
+
+
+def test_distribution_switch_missing_artifact_is_setup_error(tmp_path):
+    bundle = tmp_path / "bundle" / "activitywatch"
+    bundle.mkdir(parents=True)
+    entry = bundle / "aw-qt"
+    entry.write_text("#!/bin/sh\n")
+    entry.chmod(0o755)
+    args = e2e.parse_args(
+        [str(tmp_path / "bundle"), "--app", "qt", "--switch-to", str(tmp_path / "missing.AppImage")]
+    )
+    with pytest.raises(e2e.SetupError, match="--switch-to artifact not found"):
+        e2e.run(args)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="script entry point")
+@pytest.mark.parametrize(
+    "failure_mode", [None, "duplicate_autostart", "multi_listener", "lose_data", "tauri_without_watcher_logs"]
+)
+def test_distribution_switch_qt_to_tauri_and_back(tmp_path, monkeypatch, failure_mode):
+    qt_entry = tmp_path / "qt-bundle" / "activitywatch" / "aw-qt"
+    qt_entry.parent.mkdir(parents=True)
+    qt_entry.write_text(f"#!{sys.executable}\n{FAKE_SERVER}")
+    qt_entry.chmod(0o755)
+
+    tauri_entry = tmp_path / "tauri-bundle" / "activitywatch-tauri" / "aw-tauri"
+    tauri_entry.parent.mkdir(parents=True)
+    tauri_entry.write_text(f"#!{sys.executable}\n{FAKE_SERVER}")
+    tauri_entry.chmod(0o755)
+
+    port = _free_port()
+    monkeypatch.setenv("FAKE_AW_PORT", str(port))
+    if failure_mode == "lose_data":
+        monkeypatch.setenv("FAKE_AW_LOSE_DATA", "all")
+    if failure_mode == "tauri_without_watcher_logs":
+        monkeypatch.setenv("FAKE_AW_NO_WATCHER_LOGS_FOR", "aw-tauri")
+
+    workdir = tmp_path / "work"
+    if failure_mode == "duplicate_autostart":
+        autostart = workdir / "home" / ".config" / "autostart"
+        autostart.mkdir(parents=True)
+        (autostart / "aw-qt.desktop").write_text("[Desktop Entry]\nName=ActivityWatch\nExec=aw-qt\n")
+        (autostart / "aw-tauri.desktop").write_text("[Desktop Entry]\nName=ActivityWatch\nExec=aw-tauri\n")
+    if failure_mode == "multi_listener":
+        monkeypatch.setattr(e2e, "port_listener_pids", lambda p: [111, 222])
+        real_process_names = e2e.process_names
+        fake_listeners = {111: "aw-server", 222: "aw-server-rust"}
+        # Only name the fake listeners: shutdown() and wait_gone() also call
+        # process_names for real PIDs, and fake "still running" PIDs that stay
+        # alive on a runner would abort the switch before the way back.
+        monkeypatch.setattr(
+            e2e,
+            "process_names",
+            lambda pids: fake_listeners if set(pids) == set(fake_listeners) else real_process_names(pids),
+        )
+
+    args = e2e.parse_args(
+        [
+            str(tmp_path / "qt-bundle"),
+            "--app", "qt",
+            "--switch-to", str(tmp_path / "tauri-bundle"),
+            "--switch-app", "tauri",
+            "--port", str(port),
+            "--duration", "1",
+            "--interval", "0.5",
+            "--restart-settle", "0",
+            "--restart-module-wait", "1",
+            "--startup-timeout", "10",
+            "--shutdown-timeout", "5",
+            "--workdir", str(workdir),
+        ]
+    )
+    report = e2e.run(args)
+    assert "distribution_switch" in report, report
+    sw = report["distribution_switch"]
+    assert sw["from_app"] == "qt" and sw["to_app"] == "tauri"
+    assert (workdir / "home" / "starts").read_text() == "3"  # qt -> tauri -> qt
+    if failure_mode in (None, "tauri_without_watcher_logs"):
+        # The Qt run left aw-watcher-* logs in the shared HOME; a Tauri leg that
+        # writes none of its own must not be failed for them.
+        assert sw["failures"] == [], report
+        assert report["passed"] is True, report
+    elif failure_mode == "duplicate_autostart":
+        assert report["passed"] is False
+        assert any("duplicate autostart entries" in f for f in sw["forward"]["failures"])
+    elif failure_mode == "multi_listener":
+        assert report["passed"] is False
+        assert any("multiple processes listening on port" in f for f in sw["forward"]["failures"])
+        assert not any("still running" in f for f in report["failures"]), report
+    elif failure_mode == "lose_data":
+        assert report["passed"] is False
+        assert any("gone after a restart" in f for f in sw["forward"]["failures"])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows does not seed an isolated standard install")
+@pytest.mark.parametrize("writer,expect_failure", [("aw-tauri", False), ("aw-qt", True)])
+def test_distribution_switch_attributes_standard_install_writes(tmp_path, monkeypatch, writer, expect_failure):
+    # Tauri's writes to the standard install are the known research gap; Qt's
+    # stay failures even when a Tauri switch leg ran in the same HOME.
+    for bundle, name in (("qt-bundle", "aw-qt"), ("tauri-bundle", "aw-tauri")):
+        entry = tmp_path / bundle / "activitywatch" / name
+        entry.parent.mkdir(parents=True)
+        entry.write_text(f"#!{sys.executable}\n{FAKE_SERVER}")
+        entry.chmod(0o755)
+    port = _free_port()
+    monkeypatch.setenv("FAKE_AW_PORT", str(port))
+    monkeypatch.setenv("FAKE_AW_WRITE_STANDARD_FOR", writer)
+    args = e2e.parse_args(
+        [
+            str(tmp_path / "qt-bundle"),
+            "--app", "qt",
+            "--edition", "research",
+            "--switch-to", str(tmp_path / "tauri-bundle"),
+            "--switch-app", "tauri",
+            "--port", str(port),
+            "--duration", "1",
+            "--interval", "0.5",
+            "--restart-settle", "0",
+            "--restart-module-wait", "1",
+            "--startup-timeout", "10",
+            "--shutdown-timeout", "5",
+            "--workdir", str(tmp_path / "work"),
+        ]
+    )
+    report = e2e.run(args)
+    marker = f"written-by-{writer}"
+    failed = [f for f in report["failures"] if "changed the standard install" in f]
+    warned = [w for w in report.get("warnings", []) if "changed the standard install" in w]
+    assert any(marker in c for c in report["standard_install_changes"]), report
+    if expect_failure:
+        assert any(marker in f for f in failed), report
+    else:
+        assert not failed, report
+        assert any(marker in w for w in warned), report
