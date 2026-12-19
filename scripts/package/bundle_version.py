@@ -33,3 +33,11 @@ def cf_bundle_version(version: str) -> str:
     if not match:
         raise ValueError(f"Cannot derive a numeric CFBundleVersion from {version!r}")
     return match.group(0)
+
+
+if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) != 2:
+        sys.exit(f"Usage: {sys.argv[0]} <version>")
+    print(cf_bundle_version(sys.argv[1]))
