@@ -3,7 +3,10 @@ name: Greetings
 on:
   issues:
     types: [opened]
-  pull_request:
+  # Not `pull_request`: its token is read-only for PRs from forks, so the comment
+  # fails with a 403 for the first-time contributors it is meant for.
+  # This token can write, so never check out or run PR code in this workflow.
+  pull_request_target:
     types: [opened]
 
 permissions:
@@ -14,7 +17,13 @@ jobs:
   greeting:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    if: github.repository_owner == 'ActivityWatch'  # don't run on forks
+    # Don't run on forks. For PRs, only greet authors without a merged commit here:
+    # the action itself only checks whether they have opened an issue before.
+    if: >-
+      github.repository_owner == 'ActivityWatch' &&
+      (github.event_name == 'issues' ||
+       contains(fromJSON('["FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "NONE"]'),
+                github.event.pull_request.author_association))
     steps:
     - uses: actions/first-interaction@v3
       with:
