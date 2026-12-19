@@ -124,6 +124,8 @@ def test_iss_wires_privacy_page_and_opt_out(iss_path: Path):
     assert "apply-update-check-opt-out.ps1" in text
     assert '#include "update-check-opt-out.iss"' in text
     assert "checkedonce" not in text
+    # Tasks default to unchecked in Inno Setup; the privacy page says enabled.
+    assert re.search(r'Name: "updatecheck"[^\n]*Flags: checked', text)
     if iss_path.name == "aw-tauri.iss":
         assert '#define AWUpdateCheckBundle "tauri"' in text
     else:
@@ -226,6 +228,13 @@ def test_tauri_crlf_header_with_comment_preserves_line_endings(tmp_path: Path):
     assert config.read_bytes() == (
         b"[updates] # update settings\r\ncheck = false\r\n"
     )
+
+
+def test_tauri_non_header_bracket_line_does_not_end_the_section(tmp_path: Path):
+    """Only a well-formed table header ends the [updates] section."""
+    text = _opt_out_config(tmp_path, "[updates]\n[broken\ncheck = true\n")
+    assert text.count("check = false") == 1
+    assert "check = true" not in text
 
 
 def test_module_does_not_use_python_310_only_write_text_kwarg():

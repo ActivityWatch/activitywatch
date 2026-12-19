@@ -39,7 +39,7 @@ _UPDATES_HEADER = re.compile(
 _UPDATES_INLINE = re.compile(r"(?im)^[ \t]*updates[ \t]*=[ \t]*\{")
 _CHECK_IN_SECTION = re.compile(r"(?im)^([ \t]*check\s*=\s*)(true|false)\b")
 _CHECK_INLINE = re.compile(r"\b(check[ \t]*=[ \t]*)(true|false)\b")
-_NEXT_TABLE = re.compile(r"(?im)^[ \t]*\[")
+_NEXT_TABLE = re.compile(r"(?im)^[ \t]*\[[ \t]*[A-Za-z0-9_.-]+[ \t]*\]")
 
 
 def apply_qt_settings(settings_path: Path) -> dict:
