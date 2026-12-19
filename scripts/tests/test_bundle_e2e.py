@@ -1850,10 +1850,38 @@ db.write_text(json.dumps(events))
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
+    def record(self, action):
+        with (home / "requests").open("a") as f:
+            print(n, action, self.path, file=f)
+    def do_POST(self):
+        self.record("POST")
+        bucket = self.path.split("/")[4]
+        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path.endswith("/events"):
+            events[bucket].extend(payload)
+        else:
+            events[bucket] = []
+        db.write_text(json.dumps(events))
+        self.send_response(200)
+        self.end_headers()
     def do_GET(self):
         path = self.path.split("?")[0]
         if path == "/api/0/info":
             body = {"version": "v0.0.0", "testing": False}
+        elif path == "/api/0/export":
+            self.record("GET")
+            if n == 1 and os.environ.get("FAKE_AW_EXPORT_ERROR"):
+                if os.environ["FAKE_AW_EXPORT_ERROR"] == "truncated":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "100")
+                    self.end_headers()
+                    self.wfile.write(b"{")
+                else:
+                    self.send_error(500)
+                return
+            body = {"buckets": {b: {"events": rows} for b, rows in events.items()}}
+            if n == 2 and os.environ.get("FAKE_AW_DROP_EXPORTED_AFK"):
+                body["buckets"].pop("aw-watcher-afk_journey-e2e", None)
         elif path == "/api/0/buckets/":
             body = {b: {"id": b} for b in events}
         elif path.startswith("/api/0/buckets/") and path.endswith("/events"):
@@ -2062,3 +2090,155 @@ def test_web_ui_check_fails_when_the_retry_fails_too(monkeypatch, tmp_path):
     assert len(calls) == 2
     assert result["failures"] == ["browser did not finish rendering the web UI in 1s"]
     assert [a["stderr_tail"] for a in result["attempts"]] == ["stuck", "stuck"]
+
+
+ACTIVITY_DAY = """
+<div>Host: <span>journey-e2e</span></div>
+<b>Time active:</b><span>18m 0s</span>
+<svg><text>Editor</text><text>15m 0s</text><text>Browser</text><text>3m 0s</text></svg>
+<div>Editor task 15m 0s Browser task 3m 0s</div>
+"""
+
+
+def test_activity_day_checks_the_requested_host_and_local_day(monkeypatch, tmp_path):
+    args = e2e.parse_args(["app.zip", "--check-activity-day"])
+    assert args.restart_check
+    assert not e2e.parse_args(["app.zip"]).check_activity_day
+
+    def fake_run(cmd, **kwargs):
+        assert cmd[-1] == "http://127.0.0.1:5600/#/activity/journey-e2e/day/2025-01-15"
+        return subprocess.CompletedProcess(cmd, 0, stdout=ACTIVITY_DAY, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    result = e2e.web_ui_check("http://127.0.0.1:5600", [], tmp_path, browser="chrome", activity_day=True)
+    assert result["failures"] == []
+
+
+@pytest.mark.parametrize("old,new", [
+    ("18m", "20m"), ("3m", "5m"), ("15m", "5m"), ("journey-e2e", "another-host"),
+    ("<text>Editor</text>", "<title>Editor 15m 0s</title>"),
+])
+def test_activity_day_rejects_wrong_chart_even_with_correct_title_chart(old, new):
+    assert e2e.check_activity_dom(ACTIVITY_DAY.replace(old, new, 1))
+
+
+@pytest.mark.parametrize("fault", ["duplicate", "missing", "duration", "status"])
+def test_activity_day_checks_raw_export_including_afk(fault):
+    buckets = {b: {"events": list(reversed(events))} for b, _, events in e2e.activity_fixture()}
+    export = {"buckets": buckets}
+    assert e2e.check_activity_export(export) == []
+    afk = buckets["aw-watcher-afk_journey-e2e"]["events"]
+    assert afk[1]["duration"] == 120
+    if fault == "duplicate":
+        afk.append(afk[1])
+    elif fault == "missing":
+        afk.pop(1)
+    elif fault == "duration":
+        afk[1]["duration"] -= 1
+    else:
+        afk[1]["data"]["status"] = "not-afk"
+    assert e2e.check_activity_export(export)
+
+
+def test_activity_day_rejects_colliding_host_before_writing(monkeypatch):
+    monkeypatch.setattr(e2e, "get_json", lambda url: {"existing": {"hostname": "journey-e2e"}})
+    monkeypatch.setattr(e2e.urllib.request, "urlopen", lambda *a, **kw: pytest.fail("unexpected write"))
+    with pytest.raises(e2e.SetupError, match="existing"):
+        e2e.seed_activity_day("http://localhost")
+
+
+@pytest.mark.parametrize("platform,edition", [("win32", "standard"), ("linux", "research"), ("linux", "standard")])
+def test_activity_day_requires_fresh_standard_linux_install(tmp_path, monkeypatch, platform, edition):
+    if platform == "linux" and edition == "standard":
+        (tmp_path / "home").mkdir()
+    monkeypatch.setattr(e2e, "port_in_use", lambda port: False)
+    monkeypatch.setattr(sys, "platform", platform)
+    args = e2e.parse_args([str(tmp_path), "--edition", edition, "--check-activity-day", "--workdir", str(tmp_path)])
+    with pytest.raises(e2e.SetupError, match="fresh workdir"):
+        e2e.run(args)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="activity day requires a standard Linux profile")
+@pytest.mark.parametrize("fault", [None, "lose-export", "http-error", "truncated", "silent-watcher", "focus", "focus-and-loss"])
+def test_activity_day_seeds_once_and_reads_both_launches(tmp_path, monkeypatch, fault):
+    entry = tmp_path / "bundle" / "aw-qt"
+    entry.parent.mkdir()
+    entry.write_text(f"#!{sys.executable}\n{FAKE_SERVER}")
+    entry.chmod(0o755)
+    port = _free_port()
+    monkeypatch.setenv("FAKE_AW_PORT", str(port))
+    if fault in ("lose-export", "focus-and-loss"):
+        monkeypatch.setenv("FAKE_AW_DROP_EXPORTED_AFK", "1")
+    if fault in ("http-error", "truncated"):
+        monkeypatch.setenv("FAKE_AW_EXPORT_ERROR", fault)
+    work = tmp_path / "work"
+    renders = []
+
+    def render(browser, url, ids, profile, *args, activity_day):
+        assert activity_day
+        renders.append(((work / "home" / "starts").read_text(), profile))
+        return [], "", ""
+
+    monkeypatch.setattr(e2e, "find_browser", lambda: "chrome")
+    monkeypatch.setattr(e2e, "render_web_ui", render)
+    args = e2e.parse_args([
+        str(entry.parent), "--app", "qt", "--port", str(port), "--check-activity-day",
+        "--duration", "0.5", "--interval", "0.25", "--restart-settle", "0",
+        "--restart-module-wait", "1", "--startup-timeout", "10", "--shutdown-timeout", "5",
+        "--workdir", str(work),
+    ])
+    if fault in ("silent-watcher", "focus", "focus-and-loss"):
+        args.drive_windows = 10
+
+        def drive(titles, dwell, rounds=2):
+            if fault != "silent-watcher" and (work / "home" / "starts").read_text() == "2":
+                raise e2e.SetupError("window never activated")
+            return [{"title": titles[0], "at": 0}, {"title": titles[1], "at": 10}, {"title": None, "at": 20}]
+
+        monkeypatch.setattr(e2e, "drive_windows_x11", drive)
+
+        def poll(base, bucket, log, check):
+            assert bucket == "aw-watcher-window_h"
+            if (work / "home" / "starts").read_text() == "1":
+                return [], []
+            assert log[1]["title"].startswith("aw-e2e-restart-")
+            return [], check([], log)
+
+        monkeypatch.setattr(e2e, "poll_checked_events", poll)
+
+    report = e2e.run(args)
+    assert [launch for launch, _ in renders] == ["1", "2"], report
+    assert renders[0][1] != renders[1][1]
+    assert report["restart"]["events_before"] == 3  # watcher events only
+    assert (work / "home" / "requests").read_text().splitlines() == [
+        "1 POST /api/0/buckets/aw-watcher-window_journey-e2e",
+        "1 POST /api/0/buckets/aw-watcher-window_journey-e2e/events",
+        "1 POST /api/0/buckets/aw-watcher-afk_journey-e2e",
+        "1 POST /api/0/buckets/aw-watcher-afk_journey-e2e/events",
+        "1 GET /api/0/export",
+        "2 GET /api/0/export",
+    ]
+    first = report["activity_day"]
+    second = report["restart"]["activity_day"]
+    if fault in ("http-error", "truncated"):
+        assert first["browser"] == "chrome"
+        error = "HTTP Error 500" if fault == "http-error" else "IncompleteRead"
+        assert error in first["export_failures"][0]
+        assert report["failures"] == first["export_failures"]
+        assert second["failures"] == []
+    elif fault in ("focus", "focus-and-loss"):
+        assert "window never activated" in report["setup_error"]
+        assert bool(second["export_failures"]) == (fault == "focus-and-loss")
+        assert report["failures"] == second["export_failures"]
+        monkeypatch.setattr(e2e, "run", lambda args: report)
+        assert e2e.main(["app.zip"]) == (2 if fault == "focus" else 1)
+    elif fault == "silent-watcher":
+        assert not first["failures"] and not second["failures"]
+        assert "aw-e2e-restart-" in report["restart"]["activity"]["failures"][0]
+        assert report["failures"] == report["restart"]["activity"]["failures"]
+    else:
+        expected = ["raw export differs from the seeded events for aw-watcher-afk_journey-e2e"] if fault else []
+        assert first["failures"] == []
+        assert second["failures"] == expected
+        assert report["failures"] == expected
+    assert report["passed"] == (fault is None)
