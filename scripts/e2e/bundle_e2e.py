@@ -39,6 +39,7 @@ import argparse
 import base64
 import functools
 import hashlib
+import http.client
 import http.server
 import json
 import os
@@ -63,7 +64,7 @@ from collections import defaultdict
 from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 STANDARD_PORT = 5600
 RESEARCH_PORT = 5667
@@ -677,7 +678,7 @@ DAY_HOST = "journey-e2e"
 DAY_DATE = "2025-01-15"
 
 
-def activity_fixture():
+def activity_fixture() -> Iterator[Tuple[str, Dict[str, str], List[dict]]]:
     """Twenty local minutes. Two AFK minutes fall inside the five-minute Browser session."""
     for watcher, kind, rows in [
         ("window", "currentwindow", [(0, 600, "Editor"), (10, 300, "Browser"), (15, 300, "Editor")]),
@@ -732,7 +733,7 @@ def activity_day_check(base: str, workdir: Path) -> Dict[str, object]:
     # An export failure must not discard the completed browser check or prevent a restart.
     try:
         failures = check_activity_export(get_json(f"{base}/export", timeout=30))
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+    except (http.client.HTTPException, urllib.error.URLError, OSError, ValueError) as exc:
         failures = [f"could not read Activity export: {exc}"]
     report["export_failures"] = failures
     report["failures"].extend(failures)  # type: ignore[union-attr]
@@ -1903,7 +1904,10 @@ def restart_check(
                 fresh = window_activity(base, real, args.drive_windows, after_restart=True)
                 result["activity"] = fresh
                 failures.extend(fresh["failures"])  # type: ignore[arg-type]
-    except (urllib.error.URLError, OSError, ValueError) as e:
+    except SetupError as e:
+        # Keep earlier persistence and export results if the display driver fails.
+        result["setup_error"] = str(e)
+    except (http.client.HTTPException, urllib.error.URLError, OSError, ValueError) as e:
         failures.append(f"could not read the restarted server: {e}")
     finally:
         result["shutdown"] = shutdown(proc, args.shutdown_timeout, appimage=entry.name.endswith(".AppImage"))
@@ -2177,11 +2181,14 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
         restart_args = argparse.Namespace(**vars(args))
         restart_args.edition = edition
         restart_args.check_activity_day = "activity_day" in report
-        report["restart"] = restart_check(
+        restart = restart_check(
             entry, app, env, restart_log, port, snapshot, restart_args, previous=report.get("shutdown")  # type: ignore[arg-type]
         )
-        failures.extend(report["restart"]["failures"])  # type: ignore[index]
-        again = report["restart"].get("shutdown")  # type: ignore[union-attr]
+        report["restart"] = restart
+        failures.extend(restart["failures"])  # type: ignore[arg-type]
+        if "setup_error" in restart:
+            report["setup_error"] = restart["setup_error"]
+        again = restart.get("shutdown")
         if isinstance(again, dict) and again.get("surviving_children"):
             failures.append(
                 f"{len(again['surviving_children'])} child process(es) survived SIGTERM after the restart"
@@ -2242,7 +2249,7 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
         report["entrypoint_output_tail"] = output_tail(entry_log)
         if restart_log.exists():
             report["restart_output_tail"] = output_tail(restart_log)
-    report["passed"] = not failures
+    report["passed"] = not failures and "setup_error" not in report
     return report
 
 
@@ -2336,7 +2343,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
     try:
         report = run(args)
-        code = 0 if report["passed"] else 1
+        # A known assertion failure takes precedence over a later setup problem.
+        code = 0 if report["passed"] else 1 if report.get("failures") else 2
     except (SetupError, subprocess.SubprocessError, OSError, zipfile.BadZipFile, tarfile.TarError) as e:
         report = {"artifact": args.artifact, "passed": False, "setup_error": str(e)}
         code = 2

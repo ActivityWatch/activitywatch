@@ -1871,7 +1871,13 @@ class H(BaseHTTPRequestHandler):
         elif path == "/api/0/export":
             self.record("GET")
             if n == 1 and os.environ.get("FAKE_AW_EXPORT_ERROR"):
-                self.send_error(500)
+                if os.environ["FAKE_AW_EXPORT_ERROR"] == "truncated":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "100")
+                    self.end_headers()
+                    self.wfile.write(b"{")
+                else:
+                    self.send_error(500)
                 return
             body = {"buckets": {b: {"events": rows} for b, rows in events.items()}}
             if n == 2 and os.environ.get("FAKE_AW_DROP_EXPORTED_AFK"):
@@ -2153,7 +2159,7 @@ def test_activity_day_requires_fresh_standard_linux_install(tmp_path, monkeypatc
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="activity day requires a standard Linux profile")
-@pytest.mark.parametrize("fault", [None, "lose-export", "http-error", "silent-watcher"])
+@pytest.mark.parametrize("fault", [None, "lose-export", "http-error", "truncated", "silent-watcher", "focus", "focus-and-loss"])
 def test_activity_day_seeds_once_and_reads_both_launches(tmp_path, monkeypatch, fault):
     entry = tmp_path / "bundle" / "aw-qt"
     entry.parent.mkdir()
@@ -2161,10 +2167,10 @@ def test_activity_day_seeds_once_and_reads_both_launches(tmp_path, monkeypatch, 
     entry.chmod(0o755)
     port = _free_port()
     monkeypatch.setenv("FAKE_AW_PORT", str(port))
-    if fault == "lose-export":
+    if fault in ("lose-export", "focus-and-loss"):
         monkeypatch.setenv("FAKE_AW_DROP_EXPORTED_AFK", "1")
-    if fault == "http-error":
-        monkeypatch.setenv("FAKE_AW_EXPORT_ERROR", "1")
+    if fault in ("http-error", "truncated"):
+        monkeypatch.setenv("FAKE_AW_EXPORT_ERROR", fault)
     work = tmp_path / "work"
     renders = []
 
@@ -2181,11 +2187,15 @@ def test_activity_day_seeds_once_and_reads_both_launches(tmp_path, monkeypatch, 
         "--restart-module-wait", "1", "--startup-timeout", "10", "--shutdown-timeout", "5",
         "--workdir", str(work),
     ])
-    if fault == "silent-watcher":
+    if fault in ("silent-watcher", "focus", "focus-and-loss"):
         args.drive_windows = 10
-        monkeypatch.setattr(e2e, "drive_windows_x11", lambda titles, dwell, rounds=2: [
-            {"title": titles[0], "at": 0}, {"title": titles[1], "at": 10}, {"title": None, "at": 20}
-        ])
+
+        def drive(titles, dwell, rounds=2):
+            if fault != "silent-watcher" and (work / "home" / "starts").read_text() == "2":
+                raise e2e.SetupError("window never activated")
+            return [{"title": titles[0], "at": 0}, {"title": titles[1], "at": 10}, {"title": None, "at": 20}]
+
+        monkeypatch.setattr(e2e, "drive_windows_x11", drive)
 
         def poll(base, bucket, log, check):
             assert bucket == "aw-watcher-window_h"
@@ -2210,11 +2220,18 @@ def test_activity_day_seeds_once_and_reads_both_launches(tmp_path, monkeypatch, 
     ]
     first = report["activity_day"]
     second = report["restart"]["activity_day"]
-    if fault == "http-error":
+    if fault in ("http-error", "truncated"):
         assert first["browser"] == "chrome"
-        assert "HTTP Error 500" in first["export_failures"][0]
+        error = "HTTP Error 500" if fault == "http-error" else "IncompleteRead"
+        assert error in first["export_failures"][0]
         assert report["failures"] == first["export_failures"]
         assert second["failures"] == []
+    elif fault in ("focus", "focus-and-loss"):
+        assert "window never activated" in report["setup_error"]
+        assert bool(second["export_failures"]) == (fault == "focus-and-loss")
+        assert report["failures"] == second["export_failures"]
+        monkeypatch.setattr(e2e, "run", lambda args: report)
+        assert e2e.main(["app.zip"]) == (2 if fault == "focus" else 1)
     elif fault == "silent-watcher":
         assert not first["failures"] and not second["failures"]
         assert "aw-e2e-restart-" in report["restart"]["activity"]["failures"][0]
