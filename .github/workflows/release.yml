@@ -48,6 +48,37 @@ on:
       - v*
   pull_request:
     branches: [master]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - 'LICENSE*'
+      - 'CITATION.cff'
+      - 'diagram.svg'
+      - 'gptme.toml'
+      - '.gitignore'
+      - '.gitattributes'
+      - '.github/FUNDING.yml'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/PULL_REQUEST_TEMPLATE*'
+      - '.github/dependabot.yml'
+      - '.github/stale.yml'
+      - '.github/workflows/changelog-tests.yml'
+      - '.github/workflows/codeql.yml'
+      - '.github/workflows/dependabot-automerge.yml'
+      - '.github/workflows/diagram.yml'
+      - '.github/workflows/greetings.yml'
+      - '.github/workflows/packaging-arch-tests.yml'
+      - '.github/workflows/query-parity.yml'
+      - '.github/workflows/research-feed-publisher-tests.yml'
+      - '.github/workflows/test.yml'
+
+# Cancel superseded runs for the same PR immediately so rapid pushes don't
+# pile up against the org's 5-concurrent-macOS cap. Serialize master pushes
+# without cancelling an in-progress master run; keep tags, schedules and manual
+# dispatches isolated by run_id so releases never block or cancel each other.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') && github.ref) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: write
@@ -63,6 +94,7 @@ jobs:
       (github.event_name == 'schedule' && github.event.schedule != '0 3 * * *')
       || (github.event_name == 'workflow_dispatch' && inputs.submodules != 'latest')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     concurrency:
       group: dev-release
       cancel-in-progress: false
@@ -236,6 +268,7 @@ jobs:
     needs: preflight
     if: needs.preflight.outputs.should_release == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     concurrency:
       group: dev-release
       cancel-in-progress: false
@@ -291,6 +324,7 @@ jobs:
       (github.event_name == 'schedule' && github.event.schedule == '0 3 * * *')
       || inputs.submodules == 'latest'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     outputs:
       latest: ${{ steps.resolve.outputs.latest }}
       moved: ${{ steps.resolve.outputs.moved }}
@@ -377,6 +411,106 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+  changes:
+    name: Detect changed paths
+    # Classify PRs (without `ci:full`) and non-tag master pushes so docs/meta
+    # or platform-specific changes do not burn scarce macOS runner slots.
+    # Skipped on tags, nightly schedules, workflow_dispatch, and `ci:full` PRs
+    # (downstream jobs treat a skipped `changes` job as full-matrix).
+    if: >-
+      (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full'))
+      || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.filter.outputs.build }}
+      macos: ${{ steps.filter.outputs.macos }}
+      e2e: ${{ steps.filter.outputs.e2e }}
+    steps:
+      # On pull_request, dorny/paths-filter queries the GitHub API directly.
+      # On push to master, it diffs against github.event.before locally (no submodules).
+      - uses: actions/checkout@v7
+        if: github.event_name == 'push'
+        with:
+          fetch-depth: 0
+
+      - uses: dorny/paths-filter@v4
+        id: filter
+        with:
+          predicate-quantifier: 'some-with-excludes'
+          filters: |
+            build:
+              - 'Makefile'
+              - 'aw.spec'
+              - 'pyproject.toml'
+              - 'poetry.lock'
+              - '.gitmodules'
+              - '.tool-versions'
+              - '.github/workflows/release.yml'
+              - 'aw-core'
+              - 'aw-client'
+              - 'aw-qt'
+              - 'aw-server'
+              - 'aw-server-rust'
+              - 'aw-tauri'
+              - 'aw-watcher-afk'
+              - 'aw-watcher-window'
+              - 'aw-watcher-input'
+              - 'aw-notify'
+              - 'awatcher'
+              - 'scripts/package/**'
+              - '!scripts/package/*.md'
+              - '!scripts/package/publish_research_feed.py'
+              - 'scripts/ci/**'
+              - 'scripts/e2e/**'
+              - 'scripts/notarize.sh'
+              - 'scripts/check_tauri_server.py'
+              - 'scripts/patch_research_edition_*.py'
+              - 'scripts/research_edition/**'
+              - 'scripts/emit_research_category_preset.py'
+              - 'scripts/symlink-systemd.sh'
+              - 'scripts/tests/integration_tests.py'
+            macos:
+              - 'Makefile'
+              - 'aw.spec'
+              - 'pyproject.toml'
+              - 'poetry.lock'
+              - '.gitmodules'
+              - '.tool-versions'
+              - '.github/workflows/release.yml'
+              - 'aw-core'
+              - 'aw-client'
+              - 'aw-qt'
+              - 'aw-server'
+              - 'aw-server-rust'
+              - 'aw-tauri'
+              - 'aw-watcher-afk'
+              - 'aw-watcher-window'
+              - 'aw-watcher-input'
+              - 'aw-notify'
+              - 'scripts/notarize.sh'
+              - 'scripts/ci/import-macos-p12.sh'
+              - 'scripts/ci/setup_venv_osx.sh'
+              - 'scripts/package/build_app_tauri.sh'
+              - 'scripts/package/dmgbuild-settings.py'
+              - 'scripts/package/app-entitlements.plist'
+              - 'scripts/package/entitlements.plist'
+              - 'scripts/package/bundle_version.py'
+              - 'scripts/package/configure_tauri_release.py'
+              - 'scripts/package/generate_latest_json.py'
+              - 'scripts/package/get-arch.sh'
+              - 'scripts/package/getversion.sh'
+              - 'scripts/package/package-all.sh'
+              - 'scripts/package/README.txt'
+              - 'scripts/check_tauri_server.py'
+              - 'scripts/patch_research_edition_*.py'
+              - 'scripts/research_edition/**'
+              - 'scripts/emit_research_category_preset.py'
+              - 'scripts/e2e/**'
+              - 'scripts/tests/integration_tests.py'
+            e2e:
+              - 'scripts/e2e/**'
+
   research-edition-checks:
     name: Research Edition — patch and packaging smoke tests${{ needs.nightly-submodules.outputs.latest == 'true' && ' [latest submodules]' || '' }}
     # Run on every PR and push so drifted submodule pins fail at review time,
@@ -392,6 +526,7 @@ jobs:
       && (github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
       || (needs.nightly-submodules.outputs.latest == 'true' && needs.nightly-submodules.outputs.moved == 'true'))
     runs-on: ubuntu-22.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
@@ -496,17 +631,141 @@ jobs:
       - name: Test Debian package version and staging
         run: python3 -m pytest scripts/tests/test_package_deb.py -q
 
+  build-webui:
+    name: Build aw-webui (shared)${{ needs.nightly-submodules.outputs.latest == 'true' && ' [latest submodules]' || '' }}
+    # aw-webui produces platform-independent static HTML/JS/CSS. Build it once
+    # on Ubuntu (deduplicated across aw-server, aw-server-rust, and aw-tauri
+    # submodule SHAs, plus the research preset variant when needed) instead of
+    # running 2x npm ci + Vite builds inside every macOS/Windows/Linux build leg.
+    needs: [nightly-submodules, changes]
+    if: >-
+      !cancelled()
+      && contains(fromJSON('["success", "skipped"]'), needs.nightly-submodules.result)
+      && contains(fromJSON('["success", "skipped"]'), needs.changes.result)
+      && (needs.changes.result == 'skipped' || needs.changes.outputs.build == 'true')
+      && (github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+      || (needs.nightly-submodules.outputs.latest == 'true' && needs.nightly-submodules.outputs.moved == 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NEED_STANDARD: ${{ !(endsWith(github.ref_name, '-research') || (github.event_name == 'workflow_dispatch' && inputs.edition == 'research')) }}
+      NEED_RESEARCH: ${{ endsWith(github.ref_name, '-research') || (github.event_name == 'workflow_dispatch' && inputs.edition == 'research') || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: 'recursive'
+          fetch-depth: 1
+
+      - name: Use latest submodule tips (nightly / submodules=latest)
+        if: needs.nightly-submodules.outputs.latest == 'true'
+        env:
+          SUBMODULE_SHAS: ${{ needs.nightly-submodules.outputs.shas }}
+        run: |
+          set -euo pipefail
+          pass() {
+            printf '%s\n' "$SUBMODULE_SHAS" | while read -r sha path; do
+              [ -n "$path" ] || continue
+              case "$1" in
+                direct) case "$path" in */*) continue ;; esac ;;
+                nested) case "$path" in */*) ;; *) continue ;; esac ;;
+              esac
+              git -C "$path" fetch -q --depth 1 origin "$sha"
+              git -C "$path" checkout -q "$sha"
+            done
+          }
+          pass direct
+          git submodule --quiet foreach 'git submodule update --init --recursive -q'
+          pass nested
+          git submodule status --recursive
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: aw-server-rust/aw-webui/package-lock.json
+
+      - name: Build aw-webui dist(s)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p webui-dist/standard webui-dist/research
+
+          declare -A built_std=()
+          declare -A built_res=()
+
+          PRESET=""
+          if [ "$NEED_RESEARCH" = "true" ]; then
+            PRESET="$(python3 scripts/emit_research_category_preset.py)"
+          fi
+
+          for name in aw-server aw-server-rust aw-tauri; do
+            dir="${name}/aw-webui"
+            sha="$(git -C "$dir" rev-parse HEAD)"
+            echo "=== ${name} aw-webui @ ${sha} ==="
+
+            if [ "$NEED_STANDARD" = "true" ]; then
+              mkdir -p "webui-dist/standard/${name}"
+              if [ -n "${built_std[$sha]:-}" ]; then
+                cp -a "webui-dist/standard/${built_std[$sha]}/." "webui-dist/standard/${name}/"
+                echo "Reused standard build for ${name} from ${built_std[$sha]} (${sha})"
+              else
+                rm -rf "${dir}/dist"
+                (unset AW_PRESET_CATEGORY_SETS; make -C "$dir" build)
+                test -f "${dir}/dist/index.html"
+                cp -a "${dir}/dist/." "webui-dist/standard/${name}/"
+                built_std[$sha]="$name"
+              fi
+            fi
+
+            if [ "$NEED_RESEARCH" = "true" ]; then
+              mkdir -p "webui-dist/research/${name}"
+              if [ -n "${built_res[$sha]:-}" ]; then
+                cp -a "webui-dist/research/${built_res[$sha]}/." "webui-dist/research/${name}/"
+                echo "Reused research build for ${name} from ${built_res[$sha]} (${sha})"
+              else
+                rm -rf "${dir}/dist"
+                AW_PRESET_CATEGORY_SETS="$PRESET" make -C "$dir" build
+                test -f "${dir}/dist/index.html"
+                cp -a "${dir}/dist/." "webui-dist/research/${name}/"
+                built_res[$sha]="$name"
+              fi
+            fi
+          done
+
+      - name: Upload standard aw-webui dist
+        if: env.NEED_STANDARD == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: webui-dist-standard
+          path: webui-dist/standard
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload research aw-webui dist
+        if: env.NEED_RESEARCH == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: webui-dist-research
+          path: webui-dist/research
+          retention-days: 7
+          if-no-files-found: error
+
   build-qt:
     name: Build Qt artifacts (${{ matrix.os }}${{ (matrix.research || (github.event_name == 'workflow_dispatch' && inputs.edition == 'research') || endsWith(github.ref_name, '-research')) && ', research' || '' }})${{ needs.nightly-submodules.outputs.latest == 'true' && ' [latest submodules]' || '' }}
-    needs: nightly-submodules
+    needs: [nightly-submodules, changes, build-webui]
     # Normal triggers as before; additionally the nightly cron, but only when
     # a submodule actually moved off its committed pointer.
     if: >-
       !cancelled()
       && contains(fromJSON('["success", "skipped"]'), needs.nightly-submodules.result)
+      && contains(fromJSON('["success", "skipped"]'), needs.changes.result)
+      && needs.build-webui.result == 'success'
+      && (needs.changes.result == 'skipped' || needs.changes.outputs.build == 'true')
       && (github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
       || (needs.nightly-submodules.outputs.latest == 'true' && needs.nightly-submodules.outputs.moved == 'true'))
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     continue-on-error: ${{ matrix.experimental }}
     env:
       AW_EXTRAS: true
@@ -524,18 +783,17 @@ jobs:
       matrix:
         # Build Linux Qt/AppImage artifacts on the oldest supported runner to
         # keep the bundled glibc baseline compatible with older distributions.
-        # macOS runners are the org-wide CI bottleneck, so PRs skip the Intel
-        # macOS leg (macos-latest still covers macOS packaging/signing).
-        # Push to master, tags, dispatch and cron keep the full matrix. For the
-        # full matrix on a PR, add the `ci:full` label and push (labelling alone
-        # doesn't re-run: a `labeled` trigger would re-run this whole workflow on
-        # every label; and don't use workflow_dispatch for this, since preflight
-        # can then cut a dev prerelease tag).
-        os: ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')) && fromJSON('["ubuntu-22.04","windows-latest","macos-latest"]') || fromJSON('["ubuntu-22.04","windows-latest","macos-latest","macos-15-intel"]') }}
+        # macOS runners are the org-wide CI bottleneck (5 concurrent macOS cap
+        # on GitHub Free): PRs without `ci:full` skip macOS entirely unless
+        # packaging/spec/submodules/release.yml changed, and even then run only
+        # macos-latest (skipping Intel macOS). Push to master (when build files
+        # changed), tags, dispatch, cron and `ci:full` PRs keep the full matrix.
+        # For the full matrix on a PR, add the `ci:full` label and push
+        # (labelling alone doesn't re-run; don't use workflow_dispatch since
+        # preflight can then cut a dev prerelease tag).
+        os: ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')) && (needs.changes.outputs.macos == 'true' && fromJSON('["ubuntu-22.04","windows-latest","macos-latest"]') || fromJSON('["ubuntu-22.04","windows-latest"]')) || fromJSON('["ubuntu-22.04","windows-latest","macos-latest","macos-15-intel"]') }}
         python_version: [3.9]
-        node_version: [22]
         skip_rust: [false]
-        skip_webui: [false]
         experimental: [false]
         # Research Edition build leg: apply the research patch set and
         # compile/test/package the *patched* tree on every PR and branch push,
@@ -550,9 +808,7 @@ jobs:
         include:
           - os: ubuntu-22.04
             python_version: 3.9
-            node_version: 22
             skip_rust: false
-            skip_webui: false
             experimental: false
             research: ${{ (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')) }}
 
@@ -662,12 +918,6 @@ jobs:
         with:
           python-version: ${{ matrix.python_version }}
 
-      - name: Set up Node
-        if: ${{ !matrix.skip_webui }}
-        uses: actions/setup-node@v7
-        with:
-          node-version: ${{ matrix.node_version }}
-
       - name: Set up Rust
         if: ${{ !matrix.skip_rust }}
         uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
@@ -675,26 +925,43 @@ jobs:
         with:
           toolchain: stable
 
-      - name: Cache node_modules
-        uses: actions/cache@v6
-        if: ${{ !matrix.skip_webui }}
+      - name: Cache cargo build (Linux)
+        if: ${{ !matrix.skip_rust && runner.os == 'Linux' }}
+        uses: Swatinem/rust-cache@v2
         with:
-          path: aw-server-rust/aw-webui/node_modules
-          key: ${{ matrix.os }}-node_modules-${{ hashFiles('**/package-lock.json') }}
-          restore-keys: |
-            ${{ matrix.os }}-node_modules-
+          workspaces: |
+            aw-server-rust -> target
+            aw-notify -> target
+            awatcher -> target
+          shared-key: qt-${{ matrix.os }}-${{ env.AW_RESEARCH_EDITION }}
+          cache-on-failure: true
 
-      - name: Cache cargo build
-        uses: actions/cache@v6
-        env:
-          cache-name: cargo-build-target
+      - name: Cache cargo build (non-Linux)
+        if: ${{ !matrix.skip_rust && runner.os != 'Linux' }}
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            aw-server-rust/target
-            awatcher/target
-          key: ${{ matrix.os }}-${{ env.cache-name }}-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ matrix.os }}-${{ env.cache-name }}-${{ steps.toolchain.outputs.rustc_hash }}-
+          workspaces: |
+            aw-server-rust -> target
+            aw-notify -> target
+          shared-key: qt-${{ matrix.os }}-${{ env.AW_RESEARCH_EDITION }}
+          cache-on-failure: true
+
+      - name: Download prebuilt aw-webui dist
+        uses: actions/download-artifact@v8
+        with:
+          name: webui-dist-${{ env.AW_RESEARCH_EDITION == 'true' && 'research' || 'standard' }}
+          path: _webui-dist
+
+      - name: Stage prebuilt aw-webui dist
+        run: |
+          set -euo pipefail
+          rm -rf aw-server/aw_server/static aw-server-rust/aw-webui/dist
+          mkdir -p aw-server/aw_server/static aw-server-rust/aw-webui/dist
+          cp -r _webui-dist/aw-server/. aw-server/aw_server/static/
+          cp -r _webui-dist/aw-server-rust/. aw-server-rust/aw-webui/dist/
+          rm -rf _webui-dist
+          test -f aw-server/aw_server/static/index.html
+          test -f aw-server-rust/aw-webui/dist/index.html
 
       - name: Install APT dependencies
         if: runner.os == 'Linux'
@@ -743,22 +1010,12 @@ jobs:
         if: env.AW_RESEARCH_EDITION == 'true'
         run: python3 scripts/patch_research_edition_export.py
 
-      # The watcher keeps approved app names and replaces browser titles with a
-      # study category. This preset maps both representations into the study
-      # taxonomy so Top Applications and Top Categories agree.
-      - name: Emit research edition category preset for the web UI
-        if: env.AW_RESEARCH_EDITION == 'true'
-        shell: bash
-        run: |
-          preset="$(python3 scripts/emit_research_category_preset.py)"
-          echo "AW_PRESET_CATEGORY_SETS=${preset}" >> "$GITHUB_ENV"
-
       - name: Build
         run: |
           python3 -m venv venv
           source venv/bin/activate || source venv/Scripts/activate
           poetry install
-          make build SKIP_WEBUI=${{ matrix.skip_webui }} SKIP_SERVER_RUST=${{ matrix.skip_rust }}
+          make build SKIP_WEBUI=true SKIP_SERVER_RUST=${{ matrix.skip_rust }}
           pip freeze
 
       - name: Install Windows test timezone data
@@ -888,16 +1145,20 @@ jobs:
 
   build-qt-manylinux-2-28:
     name: Build Qt artifacts (manylinux_2_28 — glibc 2.28 ABI floor${{ ((github.event_name == 'workflow_dispatch' && inputs.edition == 'research') || endsWith(github.ref_name, '-research')) && ', research' || '' }})${{ needs.nightly-submodules.outputs.latest == 'true' && ' [latest submodules]' || '' }}
-    needs: nightly-submodules
+    needs: [nightly-submodules, changes, build-webui]
     # Normal triggers as before; additionally the nightly cron, but only when
     # a submodule actually moved off its committed pointer.
     if: >-
       !cancelled()
       && contains(fromJSON('["success", "skipped"]'), needs.nightly-submodules.result)
+      && contains(fromJSON('["success", "skipped"]'), needs.changes.result)
+      && needs.build-webui.result == 'success'
+      && (needs.changes.result == 'skipped' || needs.changes.outputs.build == 'true')
       && !(github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full'))
       && (github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
       || (needs.nightly-submodules.outputs.latest == 'true' && needs.nightly-submodules.outputs.moved == 'true'))
     runs-on: ubuntu-22.04
+    timeout-minutes: 60
     container:
       image: quay.io/pypa/manylinux_2_28_x86_64
     env:
@@ -920,7 +1181,6 @@ jobs:
       fail-fast: false
       matrix:
         python_version: [3.9]
-        node_version: [22]
 
     steps:
       - uses: actions/checkout@v7
@@ -1035,36 +1295,38 @@ jobs:
           fi
           echo "OK: aw-server version ${BUNDLED_VERSION} is consistent with AW release ${AW_VERSION}"
 
-      - name: Set up Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: ${{ matrix.node_version }}
-
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         id: toolchain
         with:
           toolchain: stable
 
-      - name: Cache node_modules
-        uses: actions/cache@v6
-        with:
-          path: aw-server-rust/aw-webui/node_modules
-          key: manylinux_2_28-node_modules-${{ hashFiles('**/package-lock.json') }}
-          restore-keys: |
-            manylinux_2_28-node_modules-
-
       - name: Cache cargo build
-        uses: actions/cache@v6
-        env:
-          cache-name: cargo-build-target
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            aw-server-rust/target
-            awatcher/target
-          key: manylinux_2_28-${{ env.cache-name }}-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            manylinux_2_28-${{ env.cache-name }}-${{ steps.toolchain.outputs.rustc_hash }}-
+          workspaces: |
+            aw-server-rust -> target
+            aw-notify -> target
+            awatcher -> target
+          shared-key: manylinux_2_28-${{ env.AW_RESEARCH_EDITION }}
+          cache-on-failure: true
+
+      - name: Download prebuilt aw-webui dist
+        uses: actions/download-artifact@v8
+        with:
+          name: webui-dist-${{ env.AW_RESEARCH_EDITION == 'true' && 'research' || 'standard' }}
+          path: _webui-dist
+
+      - name: Stage prebuilt aw-webui dist
+        run: |
+          set -euo pipefail
+          rm -rf aw-server/aw_server/static aw-server-rust/aw-webui/dist
+          mkdir -p aw-server/aw_server/static aw-server-rust/aw-webui/dist
+          cp -r _webui-dist/aw-server/. aw-server/aw_server/static/
+          cp -r _webui-dist/aw-server-rust/. aw-server-rust/aw-webui/dist/
+          rm -rf _webui-dist
+          test -f aw-server/aw_server/static/index.html
+          test -f aw-server-rust/aw-webui/dist/index.html
 
       - name: Install Linux dependencies
         run: |
@@ -1120,18 +1382,12 @@ jobs:
         if: env.AW_RESEARCH_EDITION == 'true'
         run: python3 scripts/patch_research_edition_export.py
 
-      - name: Emit research edition category preset for the web UI
-        if: env.AW_RESEARCH_EDITION == 'true'
-        run: |
-          preset="$(python3 scripts/emit_research_category_preset.py)"
-          echo "AW_PRESET_CATEGORY_SETS=${preset}" >> "$GITHUB_ENV"
-
       - name: Build
         run: |
           python3 -m venv venv
           source venv/bin/activate
           poetry install
-          make build
+          make build SKIP_WEBUI=true
           pip freeze
 
       - name: Run tests
@@ -1212,15 +1468,19 @@ jobs:
 
   build-tauri:
     name: Build Tauri artifacts (${{ matrix.os }}${{ (matrix.research || (github.event_name == 'workflow_dispatch' && inputs.edition == 'research') || endsWith(github.ref_name, '-research')) && ', research' || '' }})${{ needs.nightly-submodules.outputs.latest == 'true' && ' [latest submodules]' || '' }}
-    needs: nightly-submodules
+    needs: [nightly-submodules, changes, build-webui]
     # Normal triggers as before; additionally the nightly cron, but only when
     # a submodule actually moved off its committed pointer.
     if: >-
       !cancelled()
       && contains(fromJSON('["success", "skipped"]'), needs.nightly-submodules.result)
+      && contains(fromJSON('["success", "skipped"]'), needs.changes.result)
+      && needs.build-webui.result == 'success'
+      && (needs.changes.result == 'skipped' || needs.changes.outputs.build == 'true')
       && (github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
       || (needs.nightly-submodules.outputs.latest == 'true' && needs.nightly-submodules.outputs.moved == 'true'))
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     continue-on-error: ${{ matrix.experimental }}
     env:
       AW_EXTRAS: true
@@ -1237,18 +1497,18 @@ jobs:
       fail-fast: false
       max-parallel: 5
       matrix:
-        # macOS runners are the org-wide CI bottleneck, so PRs skip the Intel
-        # macOS leg (macos-latest still covers macOS packaging/signing).
-        # Push to master, tags, dispatch and cron keep the full matrix. For the
-        # full matrix on a PR, add the `ci:full` label and push (labelling alone
-        # doesn't re-run: a `labeled` trigger would re-run this whole workflow on
-        # every label; and don't use workflow_dispatch for this, since preflight
-        # can then cut a dev prerelease tag).
-        os: ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')) && fromJSON('["ubuntu-24.04","windows-latest","macos-latest"]') || fromJSON('["ubuntu-24.04","ubuntu-24.04-arm","windows-latest","macos-latest","macos-15-intel"]') }}
+        # macOS runners are the org-wide CI bottleneck (5 concurrent macOS cap
+        # on GitHub Free): PRs without `ci:full` skip macOS entirely unless
+        # packaging/spec/submodules/release.yml changed, and even then run only
+        # macos-latest (skipping Intel macOS). Push to master (when build files
+        # changed), tags, dispatch, cron and `ci:full` PRs keep the full matrix.
+        # For the full matrix on a PR, add the `ci:full` label and push
+        # (labelling alone doesn't re-run; don't use workflow_dispatch since
+        # preflight can then cut a dev prerelease tag).
+        os: ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')) && (needs.changes.outputs.macos == 'true' && fromJSON('["ubuntu-24.04","windows-latest","macos-latest"]') || fromJSON('["ubuntu-24.04","windows-latest"]')) || fromJSON('["ubuntu-24.04","ubuntu-24.04-arm","windows-latest","macos-latest","macos-15-intel"]') }}
         python_version: [3.9]
         node_version: [22]
         skip_rust: [false]
-        skip_webui: [false]
         experimental: [false]
         # Research Edition build leg: apply the research patch set and
         # compile/test/package the *patched* tree on every PR and branch push,
@@ -1265,7 +1525,7 @@ jobs:
         # ubuntu-24.04-arm and Intel macOS legs above. Same rows as before
         # otherwise, with `research` true on branch pushes and ci:full PRs.
         # windows-11-arm uses Python 3.12: 3.9 has no Windows ARM64 build.
-        include: ${{ fromJSON((github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')) && '[]' || format('[{{"os":"ubuntu-24.04","python_version":3.9,"node_version":22,"skip_rust":false,"skip_webui":false,"experimental":false,"research":{0}}},{{"os":"windows-11-arm","python_version":3.12,"node_version":22,"skip_rust":false,"skip_webui":false,"experimental":true,"research":false}}]', ((github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/'))) && 'true' || 'false')) }}
+        include: ${{ fromJSON((github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')) && '[]' || format('[{{"os":"ubuntu-24.04","python_version":3.9,"node_version":22,"skip_rust":false,"experimental":false,"research":{0}}},{{"os":"windows-11-arm","python_version":3.12,"node_version":22,"skip_rust":false,"experimental":true,"research":false}}]', ((github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/'))) && 'true' || 'false')) }}
 
     steps:
       - uses: actions/checkout@v7
@@ -1371,10 +1631,11 @@ jobs:
         run: python3 scripts/check_tauri_server.py "$VERSION_NO_V"
 
       - name: Set up Node
-        if: ${{ !matrix.skip_webui }}
         uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node_version }}
+          cache: 'npm'
+          cache-dependency-path: aw-tauri/package-lock.json
 
       - name: Set up Rust
         if: ${{ !matrix.skip_rust }}
@@ -1383,28 +1644,46 @@ jobs:
         with:
           toolchain: stable
 
-      - name: Cache node_modules
-        uses: actions/cache@v6
-        if: ${{ !matrix.skip_webui }}
+      - name: Cache cargo build (Linux)
+        if: ${{ !matrix.skip_rust && runner.os == 'Linux' }}
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            aw-server-rust/aw-webui/node_modules
-            aw-tauri/node_modules
-          key: ${{ matrix.os }}-node_modules-${{ hashFiles('**/package-lock.json') }}
-          restore-keys: |
-            ${{ matrix.os }}-node_modules-
+          workspaces: |
+            aw-server-rust -> target
+            aw-notify -> target
+            aw-tauri/src-tauri -> target
+            awatcher -> target
+          shared-key: tauri-${{ matrix.os }}-${{ env.AW_RESEARCH_EDITION }}
+          cache-on-failure: true
 
-      - name: Cache cargo build
-        uses: actions/cache@v6
-        env:
-          cache-name: cargo-build-target
+      - name: Cache cargo build (non-Linux)
+        if: ${{ !matrix.skip_rust && runner.os != 'Linux' }}
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            aw-server-rust/target
-            aw-tauri/src-tauri/target
-          key: ${{ matrix.os }}-${{ env.cache-name }}-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ matrix.os }}-${{ env.cache-name }}-${{ steps.toolchain.outputs.rustc_hash }}-
+          workspaces: |
+            aw-server-rust -> target
+            aw-notify -> target
+            aw-tauri/src-tauri -> target
+          shared-key: tauri-${{ matrix.os }}-${{ env.AW_RESEARCH_EDITION }}
+          cache-on-failure: true
+
+      - name: Download prebuilt aw-webui dist
+        uses: actions/download-artifact@v8
+        with:
+          name: webui-dist-${{ env.AW_RESEARCH_EDITION == 'true' && 'research' || 'standard' }}
+          path: _webui-dist
+
+      - name: Stage prebuilt aw-webui dist
+        run: |
+          set -euo pipefail
+          rm -rf aw-server/aw_server/static aw-tauri/aw-webui/dist
+          mkdir -p aw-server/aw_server/static aw-tauri/aw-webui/dist
+          cp -r _webui-dist/aw-server/. aw-server/aw_server/static/
+          cp -r _webui-dist/aw-tauri/. aw-tauri/aw-webui/dist/
+          touch aw-tauri/aw-webui/dist
+          rm -rf _webui-dist
+          test -f aw-server/aw_server/static/index.html
+          test -f aw-tauri/aw-webui/dist/index.html
 
       - name: Install APT dependencies
         if: runner.os == 'Linux'
@@ -1445,16 +1724,6 @@ jobs:
         if: env.AW_RESEARCH_EDITION == 'true'
         run: python3 scripts/patch_research_edition_export.py
 
-      # The watcher keeps approved app names and replaces browser titles with a
-      # study category. This preset maps both representations into the study
-      # taxonomy so Top Applications and Top Categories agree.
-      - name: Emit research edition category preset for the web UI
-        if: env.AW_RESEARCH_EDITION == 'true'
-        shell: bash
-        run: |
-          preset="$(python3 scripts/emit_research_category_preset.py)"
-          echo "AW_PRESET_CATEGORY_SETS=${preset}" >> "$GITHUB_ENV"
-
       # aw-tauri/Makefile enables bundle.createUpdaterArtifacts through a CLI
       # --config override when TAURI_SIGNING_PRIVATE_KEY is set. The JSON file
       # alone therefore does not describe whether signed bundles are produced.
@@ -1487,7 +1756,7 @@ jobs:
             python3 -m venv venv
             source venv/bin/activate || source venv/Scripts/activate
             poetry install
-            make build SKIP_WEBUI=${{ matrix.skip_webui }} SKIP_SERVER_RUST=${{ matrix.skip_rust }}
+            make build SKIP_WEBUI=true SKIP_SERVER_RUST=${{ matrix.skip_rust }}
             pip freeze
         env:
           # aw-tauri/Makefile enables createUpdaterArtifacts when this key is set.
@@ -1778,7 +2047,7 @@ jobs:
       # Full PR runs are the release dress rehearsal, including activity,
       # browser/extension provisioning and restart persistence, not just boot.
       TIER1_ENABLED: ${{ github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/') || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')) }}
-    needs: [nightly-submodules, build-qt, build-qt-manylinux-2-28, build-tauri]
+    needs: [nightly-submodules, changes, build-qt, build-qt-manylinux-2-28, build-tauri]
     if: >-
       !cancelled()
       && (needs.build-qt.result == 'success' || needs.build-tauri.result == 'success')
@@ -1791,13 +2060,14 @@ jobs:
       fail-fast: false
       matrix:
         # `artifacts` matches the standard and (when built) research upload
-        # of the same build leg; every bundle found is booted in turn. The
-        # Intel macOS, Linux ARM Tauri and manylinux legs are built only on the
-        # full matrix (not on PRs without `ci:full`), so they are booted only
-        # then. manylinux is `optional`: the nightly builds it only when a
-        # submodule moved, so off a tag a missing artifact is not a failure.
-        # windows-11-arm Tauri is experimental and not gated.
-        include: ${{ fromJSON((github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')) && '[{"os":"ubuntu-22.04","app":"qt","artifacts":"builds-ubuntu-22.04-py*"},{"os":"windows-latest","app":"qt","artifacts":"builds-windows-latest-py*"},{"os":"macos-latest","app":"qt","artifacts":"builds-macos-latest-py*"},{"os":"ubuntu-24.04","app":"tauri","artifacts":"builds-tauri-ubuntu-24.04-py*"},{"os":"windows-latest","app":"tauri","artifacts":"builds-tauri-windows-latest-py*"},{"os":"macos-latest","app":"tauri","artifacts":"builds-tauri-macos-latest-py*"}]' || '[{"os":"ubuntu-22.04","app":"qt","artifacts":"builds-ubuntu-22.04-py*"},{"os":"windows-latest","app":"qt","artifacts":"builds-windows-latest-py*"},{"os":"macos-latest","app":"qt","artifacts":"builds-macos-latest-py*"},{"os":"ubuntu-24.04","app":"tauri","artifacts":"builds-tauri-ubuntu-24.04-py*"},{"os":"windows-latest","app":"tauri","artifacts":"builds-tauri-windows-latest-py*"},{"os":"macos-latest","app":"tauri","artifacts":"builds-tauri-macos-latest-py*"},{"os":"macos-15-intel","app":"qt","artifacts":"builds-macos-15-intel-py*"},{"os":"ubuntu-22.04","app":"qt","artifacts":"builds-manylinux_2_28-qt-py*","optional":true,"leg":"manylinux_2_28"},{"os":"ubuntu-24.04-arm","app":"tauri","artifacts":"builds-tauri-ubuntu-24.04-arm-py*"},{"os":"macos-15-intel","app":"tauri","artifacts":"builds-tauri-macos-15-intel-py*"}]') }}
+        # of the same build leg; every bundle found is booted in turn.
+        # On PRs without `ci:full`, skip macOS E2E legs unless `scripts/e2e/**`
+        # changed (Linux and Windows E2E still run on every build-relevant PR,
+        # and full macOS ARM+Intel E2E runs on master, tags, nightly and
+        # `ci:full` PRs). manylinux is `optional`: the nightly builds it only
+        # when a submodule moved, so off a tag a missing artifact is not a
+        # failure. windows-11-arm Tauri is experimental and not gated.
+        include: ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')) && (needs.changes.outputs.e2e == 'true' && fromJSON('[{"os":"ubuntu-22.04","app":"qt","artifacts":"builds-ubuntu-22.04-py*"},{"os":"windows-latest","app":"qt","artifacts":"builds-windows-latest-py*"},{"os":"macos-latest","app":"qt","artifacts":"builds-macos-latest-py*"},{"os":"ubuntu-24.04","app":"tauri","artifacts":"builds-tauri-ubuntu-24.04-py*"},{"os":"windows-latest","app":"tauri","artifacts":"builds-tauri-windows-latest-py*"},{"os":"macos-latest","app":"tauri","artifacts":"builds-tauri-macos-latest-py*"}]') || fromJSON('[{"os":"ubuntu-22.04","app":"qt","artifacts":"builds-ubuntu-22.04-py*"},{"os":"windows-latest","app":"qt","artifacts":"builds-windows-latest-py*"},{"os":"ubuntu-24.04","app":"tauri","artifacts":"builds-tauri-ubuntu-24.04-py*"},{"os":"windows-latest","app":"tauri","artifacts":"builds-tauri-windows-latest-py*"}]')) || fromJSON('[{"os":"ubuntu-22.04","app":"qt","artifacts":"builds-ubuntu-22.04-py*"},{"os":"windows-latest","app":"qt","artifacts":"builds-windows-latest-py*"},{"os":"macos-latest","app":"qt","artifacts":"builds-macos-latest-py*"},{"os":"ubuntu-24.04","app":"tauri","artifacts":"builds-tauri-ubuntu-24.04-py*"},{"os":"windows-latest","app":"tauri","artifacts":"builds-tauri-windows-latest-py*"},{"os":"macos-latest","app":"tauri","artifacts":"builds-tauri-macos-latest-py*"},{"os":"macos-15-intel","app":"qt","artifacts":"builds-macos-15-intel-py*"},{"os":"ubuntu-22.04","app":"qt","artifacts":"builds-manylinux_2_28-qt-py*","optional":true,"leg":"manylinux_2_28"},{"os":"ubuntu-24.04-arm","app":"tauri","artifacts":"builds-tauri-ubuntu-24.04-arm-py*"},{"os":"macos-15-intel","app":"tauri","artifacts":"builds-tauri-macos-15-intel-py*"}]') }}
     steps:
       - uses: actions/checkout@v7
 
@@ -2036,6 +2306,7 @@ jobs:
     name: Generate release notes
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
@@ -2159,6 +2430,7 @@ jobs:
       && needs.e2e-tier0.result == 'success'
     needs: [build-qt, build-qt-manylinux-2-28, build-tauri, e2e-tier0, release-notes]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       # Pin checkout in this contents-write job so a moved v7 tag cannot
       # change the release automation. Build jobs keep actions/checkout@v7.
@@ -2171,11 +2443,11 @@ jobs:
         with:
           path: dist
 
-      # The step above also downloads the e2e-tier0 reports. They are named after
-      # the bundle they tested (activitywatch-*.dmg.json), so the release glob
-      # below would publish them as release downloads.
+      # The step above also downloads the e2e-tier0 reports and the shared
+      # webui-dist artifacts. The reports are named after the bundle they tested
+      # (activitywatch-*.dmg.json), so drop both before publishing release assets.
       - name: Drop e2e test reports
-        run: rm -rf dist/e2e-*
+        run: rm -rf dist/e2e-* dist/webui-dist-*
 
       - name: Display structure of downloaded files
         run: ls -R
