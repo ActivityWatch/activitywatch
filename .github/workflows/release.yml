@@ -846,16 +846,21 @@ jobs:
           fi
 
           source venv/bin/activate
+
+          # Staple the app before packing it, so the copy in the DMG has its own ticket.
+          if [ "$SIGN_MACOS" = true ]; then
+            make "dist/${BUNDLE}.app" APP_BUNDLE="${BUNDLE}"
+            brew install akeru-inc/tap/xcnotary
+            xcnotary precheck "dist/${BUNDLE}.app"
+            make dist/notarize-app APP_BUNDLE="${BUNDLE}"
+          fi
+
           make "dist/${BUNDLE}.dmg" APP_BUNDLE="${BUNDLE}"
 
           if [ "$SIGN_MACOS" = true ]; then
             codesign --force --verbose --timestamp -s "${APPLE_PERSONALID}" "dist/${BUNDLE}.dmg"
-
-            brew install akeru-inc/tap/xcnotary
-            xcnotary precheck "dist/${BUNDLE}.app"
             xcnotary precheck "dist/${BUNDLE}.dmg"
-
-            make dist/notarize APP_BUNDLE="${BUNDLE}"
+            make dist/notarize-dmg APP_BUNDLE="${BUNDLE}"
           fi
           EDITION=""
           if [[ "$AW_RESEARCH_EDITION" == "true" ]]; then EDITION="-research"; fi
@@ -1636,16 +1641,21 @@ jobs:
           fi
 
           source venv/bin/activate
+
+          # Staple the app before packing it, so the copy in the DMG has its own ticket.
+          if [ "$SIGN_MACOS" = true ]; then
+            make "dist/${BUNDLE}.app" APP_BUNDLE="${BUNDLE}"
+            brew install akeru-inc/tap/xcnotary
+            xcnotary precheck "dist/${BUNDLE}.app"
+            make dist/notarize-app APP_BUNDLE="${BUNDLE}"
+          fi
+
           make "dist/${BUNDLE}.dmg" APP_BUNDLE="${BUNDLE}"
 
           if [ "$SIGN_MACOS" = true ]; then
             codesign --force --verbose --timestamp -s "${APPLE_PERSONALID}" "dist/${BUNDLE}.dmg"
-
-            brew install akeru-inc/tap/xcnotary
-            xcnotary precheck "dist/${BUNDLE}.app"
             xcnotary precheck "dist/${BUNDLE}.dmg"
-
-            make dist/notarize APP_BUNDLE="${BUNDLE}"
+            make dist/notarize-dmg APP_BUNDLE="${BUNDLE}"
           fi
           EDITION=""
           if [[ "$AW_RESEARCH_EDITION" == "true" ]]; then EDITION="-research"; fi
