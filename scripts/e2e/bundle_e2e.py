@@ -60,6 +60,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 from collections import defaultdict
 from datetime import datetime
 from html.parser import HTMLParser
@@ -149,7 +150,12 @@ def _extract_zip(archive: Path, dest: Path) -> None:
         for info in zf.infolist():
             # chmod the path extract() actually wrote: it strips ".." and
             # absolute components that info.filename still carries.
-            written = zf.extract(info, dest)
+            try:
+                written = zf.extract(info, dest)
+            except RuntimeError as e:
+                # zipfile uses RuntimeError (including NotImplementedError)
+                # for encrypted members, missing codecs and unsupported methods.
+                raise SetupError(f"cannot extract {info.filename} from {archive.name}: {e}") from e
             mode = info.external_attr >> 16
             if mode and not info.is_dir():
                 os.chmod(written, stat.S_IMODE(mode))
@@ -2345,7 +2351,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         report = run(args)
         # A known assertion failure takes precedence over a later setup problem.
         code = 0 if report["passed"] else 1 if report.get("failures") else 2
-    except (SetupError, subprocess.SubprocessError, OSError, zipfile.BadZipFile, tarfile.TarError) as e:
+    except (
+        SetupError,
+        subprocess.SubprocessError,
+        OSError,
+        zipfile.BadZipFile,
+        tarfile.TarError,
+        zlib.error,  # corrupt DEFLATE member in the stdlib ZIP fallback
+    ) as e:
         report = {"artifact": args.artifact, "passed": False, "setup_error": str(e)}
         code = 2
     text = json.dumps(report, indent=2, sort_keys=True)
