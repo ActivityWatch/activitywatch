@@ -476,7 +476,7 @@ jobs:
         run: python3 -m pytest scripts/tests/test_emit_research_category_preset.py -q
 
       - name: Test updater channel isolation and release versions
-        run: python3 -m pytest scripts/tests/test_generate_latest_json.py scripts/tests/test_configure_tauri_release.py scripts/tests/test_tauri_bundle_version.py scripts/tests/test_release_assets.py -q
+        run: python3 -m pytest scripts/tests/test_generate_latest_json.py scripts/tests/test_configure_tauri_release.py scripts/tests/test_tauri_bundle_version.py scripts/tests/test_release_assets.py scripts/tests/test_build_app_tauri_list_macho.py -q
 
       - name: Test host-ABI and glibc-floor gates
         run: python3 -m pytest scripts/tests/test_host_abi_gate.py scripts/tests/test_abi_gate.py -q

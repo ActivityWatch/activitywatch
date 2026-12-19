@@ -157,7 +157,9 @@ if [ -n "$APPLE_PERSONALID" ]; then
     list_macho() {
         local out
         out=$(find "$1" -type f -print0 | while IFS= read -r -d '' f; do
-            case "$(file -b -- "$f")" in *Mach-O*) printf '%s\n' "$f" ;; esac
+            # Leading "(" on the pattern: bash 3.2 (stock macOS) finds the end of $(...) by
+            # counting parentheses and mistakes the bare ")" for the substitution's close.
+            case "$(file -b -- "$f")" in (*Mach-O*) printf '%s\n' "$f" ;; esac
         done; exit "${PIPESTATUS[0]}") || { echo "ERROR: Could not list Mach-O files in $1" >&2; return 1; }
         printf '%s' "$out"
     }
