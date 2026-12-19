@@ -70,6 +70,14 @@ def test_extension_browser_log_is_uploaded():
     assert "e2e/*/browser-output.log" in upload["with"]["path"].splitlines()
 
 
+def test_failed_log_upload_does_not_fail_the_bundle_check():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+    steps = {step.get("name"): step for step in workflow["jobs"]["e2e-tier0"]["steps"]}
+    assert steps["Upload E2E reports and logs"]["continue-on-error"] is True
+    # The boot check itself still decides the job.
+    assert "continue-on-error" not in steps["Boot each bundle"]
+
+
 def test_linux_qt_selects_zip_and_both_appimage_flavours(tmp_path):
     workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
     steps = workflow["jobs"]["e2e-tier0"]["steps"]
