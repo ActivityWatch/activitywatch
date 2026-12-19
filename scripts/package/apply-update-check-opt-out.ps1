@@ -1,0 +1,128 @@
+# Persist the installer opt-out of automatic GitHub update checks.
+# Mirrors scripts/package/apply_update_check_opt_out.py (the tested spec).
+# Windows PowerShell 5.1 compatible (powershell.exe from Inno Setup).
+param(
+    [Parameter(Mandatory = $true)]
+    [ValidateSet("qt", "tauri")]
+    [string]$Bundle,
+
+    [string]$LocalAppData = $env:LOCALAPPDATA,
+    [string]$AppData = $env:APPDATA
+)
+
+$ErrorActionPreference = "Stop"
+$Utf8NoBom = New-Object System.Text.UTF8Encoding $false
+
+function Write-Utf8NoBom([string]$Path, [string]$Text) {
+    [System.IO.File]::WriteAllText($Path, $Text, $Utf8NoBom)
+}
+
+function Read-Utf8NoBom([string]$Path) {
+    return [System.IO.File]::ReadAllText($Path, $Utf8NoBom)
+}
+
+function Apply-QtSettings([string]$Root) {
+    $path = Join-Path $Root "activitywatch\aw-server\settings.json"
+    $dir = Split-Path $path
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+
+    $obj = $null
+    if (Test-Path $path) {
+        $raw = Read-Utf8NoBom $path
+        if ($raw -and $raw.Trim().Length -gt 0) {
+            $obj = $raw | ConvertFrom-Json
+        }
+    }
+    # Mirror the Python spec: a non-object root (array/scalar) is replaced.
+    if ($null -eq $obj -or $obj -isnot [System.Management.Automation.PSCustomObject]) {
+        $obj = New-Object PSObject
+    }
+
+    $nrc = $obj.newReleaseCheckData
+    if ($null -eq $nrc) {
+        $nrc = New-Object PSObject
+        Add-Member -InputObject $nrc -NotePropertyName howOftenToCheck -NotePropertyValue 86400
+        Add-Member -InputObject $nrc -NotePropertyName timesChecked -NotePropertyValue 0
+        Add-Member -InputObject $nrc -NotePropertyName nextCheckTime -NotePropertyValue "1970-01-01T00:00:00.000Z"
+        Add-Member -InputObject $nrc -NotePropertyName isEnabled -NotePropertyValue $false
+    } else {
+        $nrc | Add-Member -NotePropertyName isEnabled -NotePropertyValue $false -Force
+        $names = @($nrc.PSObject.Properties.Name)
+        if ($names -notcontains "howOftenToCheck") {
+            $nrc | Add-Member -NotePropertyName howOftenToCheck -NotePropertyValue 86400
+        }
+        if ($names -notcontains "timesChecked") {
+            $nrc | Add-Member -NotePropertyName timesChecked -NotePropertyValue 0
+        }
+        if ($names -notcontains "nextCheckTime") {
+            $nrc | Add-Member -NotePropertyName nextCheckTime -NotePropertyValue "1970-01-01T00:00:00.000Z"
+        }
+    }
+    $obj | Add-Member -NotePropertyName newReleaseCheckData -NotePropertyValue $nrc -Force
+    Write-Utf8NoBom $path (($obj | ConvertTo-Json -Depth 8) + "`n")
+}
+
+function Apply-TauriOptOut([string]$Root) {
+    $dir = Join-Path $Root "activitywatch\aw-tauri"
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    Write-Utf8NoBom (Join-Path $dir "disable-update-check") "true`n"
+
+    $configPath = Join-Path $dir "config.toml"
+    if (-not (Test-Path $configPath)) {
+        return
+    }
+    $text = Read-Utf8NoBom $configPath
+    $header = [regex]::Match($text, "(?im)^[ \t]*\[[ \t]*updates[ \t]*\][ \t]*(?:#[^\r\n]*)?\r?$")
+    if ($header.Success) {
+        $start = $header.Index + $header.Length
+        $nxt = [regex]::Match($text.Substring($start), "(?im)^[ \t]*\[\[?[ \t]*[A-Za-z0-9_.-]+[ \t]*\]")
+        $end = if ($nxt.Success) { $start + $nxt.Index } else { $text.Length }
+        $body = $text.Substring($start, $end - $start)
+        $check = [regex]::Match($body, "(?im)^([ \t]*check\s*=\s*)(true|false)\b")
+        if ($check.Success) {
+            $abs = $start + $check.Groups[2].Index
+            $len = $check.Groups[2].Length
+            $text = $text.Substring(0, $abs) + "false" + $text.Substring($abs + $len)
+        } else {
+            $text = $text.Substring(0, $start) + "`ncheck = false" + $text.Substring($start)
+        }
+    } else {
+        # An inline table (updates = { ... }) already defines the table; appending
+        # [updates] would make the file invalid TOML. Patch it in place instead.
+        $inline = [regex]::Match($text, "(?im)^[ \t]*updates[ \t]*=[ \t]*\{")
+        if ($inline.Success) {
+            $brace = $text.IndexOf("{", $inline.Index)
+            $close = if ($brace -ge 0) { $text.IndexOf("}", $brace + 1) } else { -1 }
+            if ($brace -ge 0 -and $close -gt $brace) {
+                $inner = $text.Substring($brace + 1, $close - $brace - 1)
+                $check = [regex]::Match($inner, "\b(check\s*=\s*)(true|false)\b")
+                if ($check.Success) {
+                    $abs = $brace + 1 + $check.Groups[2].Index
+                    $text = $text.Substring(0, $abs) + "false" + $text.Substring($abs + $check.Groups[2].Length)
+                } elseif ($inner.Trim().Length -gt 0) {
+                    $text = $text.Substring(0, $brace + 1) + " check = false," + $text.Substring($brace + 1)
+                } else {
+                    $text = $text.Substring(0, $brace + 1) + " check = false " + $text.Substring($brace + 1)
+                }
+            }
+        } else {
+            if ($text.Length -gt 0 -and -not $text.EndsWith("`n")) {
+                $text += "`n"
+            }
+            $text += "`n[updates]`ncheck = false`n"
+        }
+    }
+    Write-Utf8NoBom $configPath $text
+}
+
+if ($Bundle -eq "qt") {
+    if ([string]::IsNullOrEmpty($LocalAppData)) {
+        throw "LOCALAPPDATA is empty"
+    }
+    Apply-QtSettings $LocalAppData
+} else {
+    if ([string]::IsNullOrEmpty($AppData)) {
+        throw "APPDATA is empty"
+    }
+    Apply-TauriOptOut $AppData
+}

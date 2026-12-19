@@ -8,6 +8,7 @@
 #define MyAppExeName "aw-qt.exe"
 #define RootDir "..\.."
 #define DistDir "..\..\dist"
+#define AWUpdateCheckBundle "qt"
 
 #pragma verboselevel 9
 
@@ -36,6 +37,7 @@ UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma
 SolidCompression=yes
 WizardStyle=modern
+InfoBeforeFile=privacy-before-install.txt
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -43,10 +45,12 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "StartMenuEntry" ; Description: "Start ActivityWatch when Windows starts"; GroupDescription: "Windows Startup"; MinVersion: 4,4;
+Name: "updatecheck"; Description: "Check for updates automatically"; GroupDescription: "Privacy";
 
 [Files]
 Source: "{#DistDir}\activitywatch\aw-qt.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#DistDir}\activitywatch\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "apply-update-check-opt-out.ps1"; Flags: dontcopy
 ; NOTE: Don't use "Flags: ignoreversion" on any shared system files
 
 [Icons]
@@ -57,7 +61,5 @@ Name: "{userstartup}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: St
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
-; Removes the previously installed version before installing the new one
-; NOTE: Doesn't work? And also discouraged by the docs
-;[InstallDelete]
-;Type: filesandordirs; Name: "{app}\"
+[Code]
+#include "update-check-opt-out.iss"
