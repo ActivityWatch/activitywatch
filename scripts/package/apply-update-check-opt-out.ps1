@@ -71,7 +71,7 @@ function Apply-TauriOptOut([string]$Root) {
         return
     }
     $text = Read-Utf8NoBom $configPath
-    $header = [regex]::Match($text, "(?im)^[ \t]*\[updates\][ \t]*\r?$")
+    $header = [regex]::Match($text, "(?im)^[ \t]*\[[ \t]*updates[ \t]*\][ \t]*(?:#[^\r\n]*)?\r?$")
     if ($header.Success) {
         $start = $header.Index + $header.Length
         $nxt = [regex]::Match($text.Substring($start), "(?im)^[ \t]*\[")
@@ -86,10 +86,30 @@ function Apply-TauriOptOut([string]$Root) {
             $text = $text.Substring(0, $start) + "`ncheck = false" + $text.Substring($start)
         }
     } else {
-        if ($text.Length -gt 0 -and -not $text.EndsWith("`n")) {
-            $text += "`n"
+        # An inline table (updates = { ... }) already defines the table; appending
+        # [updates] would make the file invalid TOML. Patch it in place instead.
+        $inline = [regex]::Match($text, "(?im)^[ \t]*updates[ \t]*=[ \t]*\{")
+        if ($inline.Success) {
+            $brace = $text.IndexOf("{", $inline.Index)
+            $close = if ($brace -ge 0) { $text.IndexOf("}", $brace + 1) } else { -1 }
+            if ($brace -ge 0 -and $close -gt $brace) {
+                $inner = $text.Substring($brace + 1, $close - $brace - 1)
+                $check = [regex]::Match($inner, "\b(check\s*=\s*)(true|false)\b")
+                if ($check.Success) {
+                    $abs = $brace + 1 + $check.Groups[2].Index
+                    $text = $text.Substring(0, $abs) + "false" + $text.Substring($abs + $check.Groups[2].Length)
+                } elseif ($inner.Trim().Length -gt 0) {
+                    $text = $text.Substring(0, $brace + 1) + " check = false," + $text.Substring($brace + 1)
+                } else {
+                    $text = $text.Substring(0, $brace + 1) + " check = false " + $text.Substring($brace + 1)
+                }
+            }
+        } else {
+            if ($text.Length -gt 0 -and -not $text.EndsWith("`n")) {
+                $text += "`n"
+            }
+            $text += "`n[updates]`ncheck = false`n"
         }
-        $text += "`n[updates]`ncheck = false`n"
     }
     Write-Utf8NoBom $configPath $text
 }

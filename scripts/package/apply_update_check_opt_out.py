@@ -33,8 +33,12 @@ NEW_RELEASE_CHECK = {
 DISABLE_MARKER_NAME = "disable-update-check"
 QT_SETTINGS_REL = Path("activitywatch") / "aw-server" / "settings.json"
 
-_UPDATES_HEADER = re.compile(r"(?im)^[ \t]*\[updates\][ \t]*\r?$")
+_UPDATES_HEADER = re.compile(
+    r"(?im)^[ \t]*\[[ \t]*updates[ \t]*\][ \t]*(?:#[^\r\n]*)?\r?$"
+)
+_UPDATES_INLINE = re.compile(r"(?im)^[ \t]*updates[ \t]*=[ \t]*\{")
 _CHECK_IN_SECTION = re.compile(r"(?im)^([ \t]*check\s*=\s*)(true|false)\b")
+_CHECK_INLINE = re.compile(r"\b(check[ \t]*=[ \t]*)(true|false)\b")
 _NEXT_TABLE = re.compile(r"(?im)^[ \t]*\[")
 
 
@@ -78,9 +82,29 @@ def _set_updates_check_false(toml_text: str) -> str:
             value_end = start + check.end(2)
             return toml_text[:value_start] + "false" + toml_text[value_end:]
         return toml_text[:start] + "\ncheck = false" + toml_text[start:]
+    inline = _UPDATES_INLINE.search(toml_text)
+    if inline:
+        return _set_inline_updates_check_false(toml_text, inline)
     if toml_text and not toml_text.endswith("\n"):
         toml_text += "\n"
     return toml_text + "\n[updates]\ncheck = false\n"
+
+
+def _set_inline_updates_check_false(toml_text: str, match: re.Match) -> str:
+    """Patch ``updates = { check = true }`` without defining the table twice."""
+    brace = toml_text.find("{", match.start())
+    close = toml_text.find("}", brace + 1) if brace != -1 else -1
+    if brace == -1 or close == -1:
+        return toml_text  # unparsable shape; leave the file untouched
+    inner = toml_text[brace + 1 : close]
+    check = _CHECK_INLINE.search(inner)
+    if check:
+        value_start = brace + 1 + check.start(2)
+        value_end = brace + 1 + check.end(2)
+        return toml_text[:value_start] + "false" + toml_text[value_end:]
+    if inner.strip():
+        return toml_text[: brace + 1] + " check = false," + toml_text[brace + 1 :]
+    return toml_text[: brace + 1] + " check = false " + toml_text[brace + 1 :]
 
 
 def apply_tauri_opt_out(config_dir: Path) -> None:
@@ -89,11 +113,10 @@ def apply_tauri_opt_out(config_dir: Path) -> None:
     (config_dir / DISABLE_MARKER_NAME).write_text("true\n", encoding="utf-8")
     config_path = config_dir / "config.toml"
     if config_path.is_file():
-        config_path.write_text(
-            _set_updates_check_false(config_path.read_bytes().decode("utf-8")),
-            encoding="utf-8",
-            newline="",
-        )
+        # write_bytes keeps CRLF intact and works on Python 3.9, which the
+        # repository still supports (Path.write_text(newline=...) is 3.10+).
+        text = _set_updates_check_false(config_path.read_bytes().decode("utf-8"))
+        config_path.write_bytes(text.encode("utf-8"))
 
 
 def main(argv: list[str] | None = None) -> int:

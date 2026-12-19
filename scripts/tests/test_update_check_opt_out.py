@@ -166,10 +166,79 @@ def test_tauri_crlf_config_gets_single_updates_table(tmp_path: Path):
     assert "check = false" in text
 
 
-def test_ps1_updates_header_regex_accepts_crlf():
-    assert '[ \\t]*\\r?$"' in PS1.read_text(encoding="utf-8")
+def test_ps1_updates_header_regex_accepts_crlf_and_trailing_comment():
+    text = PS1.read_text(encoding="utf-8")
+    assert "\\r?$" in text
+    assert "(?:#[^\\r\\n]*)?" in text
 
 
 def test_installer_surfaces_opt_out_failure():
     text = CODE_INCLUDE.read_text(encoding="utf-8")
     assert text.count("SuppressibleMsgBox(") == 2
+
+
+def _opt_out_config(tmp_path: Path, body: str) -> str:
+    config_dir = tmp_path / "activitywatch" / "aw-tauri"
+    config_dir.mkdir(parents=True)
+    (config_dir / "config.toml").write_text(body, encoding="utf-8")
+    opt_out.apply_tauri_opt_out(config_dir)
+    return (config_dir / "config.toml").read_text(encoding="utf-8")
+
+
+def test_tauri_header_with_trailing_comment_is_patched_not_duplicated(tmp_path: Path):
+    text = _opt_out_config(
+        tmp_path, "[updates] # update settings\ncheck = true\nauto_download = true\n"
+    )
+    assert text.count("[updates]") == 1
+    assert "check = false" in text
+    assert "check = true" not in text
+    assert "auto_download = true" in text
+
+
+def test_tauri_header_with_inner_whitespace_is_patched(tmp_path: Path):
+    text = _opt_out_config(tmp_path, "[ updates ]\ncheck = true\n")
+    assert text.count("[ updates ]") == 1
+    assert "[updates]" not in text
+    assert "check = false" in text
+    assert "check = true" not in text
+
+
+def test_tauri_inline_updates_table_is_patched_in_place(tmp_path: Path):
+    text = _opt_out_config(tmp_path, "updates = { check = true, interval = 5 }\n")
+    assert "[updates]" not in text
+    assert text.count("updates = {") == 1
+    assert "check = false" in text
+    assert "interval = 5" in text
+
+
+def test_tauri_inline_updates_table_without_check_gets_one(tmp_path: Path):
+    text = _opt_out_config(tmp_path, "updates = { interval = 5 }\n")
+    assert "[updates]" not in text
+    assert "updates = { check = false, interval = 5 }" in text
+
+
+def test_tauri_crlf_header_with_comment_preserves_line_endings(tmp_path: Path):
+    config_dir = tmp_path / "activitywatch" / "aw-tauri"
+    config_dir.mkdir(parents=True)
+    config = config_dir / "config.toml"
+    config.write_bytes(b"[updates] # update settings\r\ncheck = true\r\n")
+    opt_out.apply_tauri_opt_out(config_dir)
+    assert config.read_bytes() == (
+        b"[updates] # update settings\r\ncheck = false\r\n"
+    )
+
+
+def test_module_does_not_use_python_310_only_write_text_kwarg():
+    """ActivityWatch still supports Python 3.9 (pyproject: python = "^3.9")."""
+    import ast
+
+    tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if not isinstance(func, ast.Attribute) or func.attr != "write_text":
+            continue
+        assert not any(kw.arg == "newline" for kw in node.keywords), (
+            "Path.write_text(newline=...) requires Python 3.10"
+        )
