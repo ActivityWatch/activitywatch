@@ -350,6 +350,33 @@ def test_windows_installer_is_a_separate_product(tmp_path: Path, target: str):
     assert "UninstallDisplayName={#MyAppName}\n" in text
 
 
+@pytest.mark.parametrize("edition", ["standard", "research"])
+def test_tauri_start_menu_shortcut_registers_the_toast_identity(
+    tmp_path: Path, edition: str
+):
+    """Windows drops toasts whose AppUserModelID no Start Menu shortcut carries.
+
+    tauri-plugin-notification sends them under the Tauri ``identifier``, so the
+    shortcut has to register that same string in both editions.
+    """
+    patches = patcher.TARGETS["tauri"]
+    identifier_patch = next(
+        p for p in patches if p.path.endswith("tauri.conf.json") and '"identifier"' in p.old
+    )
+    if edition == "standard":
+        iss = (_repo_root() / WINDOWS_REAL_FILES["tauri"]).read_text(encoding="utf-8")
+        conf = identifier_patch.old
+    else:
+        iss = _patch_real_file(tmp_path, WINDOWS_REAL_FILES["tauri"], patches)
+        conf = identifier_patch.new
+    identifier = re.search(r'"identifier": "([^"]+)"', conf).group(1)
+
+    shortcut = next(
+        line for line in iss.splitlines() if line.startswith('Name: "{autoprograms}')
+    )
+    assert f'AppUserModelID: "{identifier}"' in shortcut
+
+
 def test_windows_research_upgrade_removes_only_the_obsolete_server(tmp_path: Path):
     rel = WINDOWS_REAL_FILES["qt"]
     standard = (_repo_root() / rel).read_text(encoding="utf-8")
