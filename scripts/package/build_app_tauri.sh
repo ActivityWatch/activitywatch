@@ -150,6 +150,18 @@ if [ -n "$APPLE_PERSONALID" ]; then
     ENTITLEMENTS="scripts/package/entitlements.plist"
     APP_ENTITLEMENTS="scripts/package/app-entitlements.plist"
 
+    # Print the Mach-O files under $1, one path per line, or fail if the listing
+    # fails. Walks NUL-separated paths and reads `file -b` per file: `xargs file |
+    # cut -d: -f1` stopped at a quote in a file name and mangled the per-architecture
+    # lines `file` prints for universal binaries (#1641).
+    list_macho() {
+        local out
+        out=$(find "$1" -type f -print0 | while IFS= read -r -d '' f; do
+            case "$(file -b -- "$f")" in *Mach-O*) printf '%s\n' "$f" ;; esac
+        done; exit "${PIPESTATUS[0]}") || { echo "ERROR: Could not list Mach-O files in $1" >&2; return 1; }
+        printf '%s' "$out"
+    }
+
     sign_binary() {
         echo "  Signing: $1"
         codesign --force --options runtime --timestamp \
@@ -159,14 +171,14 @@ if [ -n "$APPLE_PERSONALID" ]; then
     }
 
     # Step 1: Sign all Mach-O binary files (dylibs, .so files, standalone executables).
-    # Use `xargs file` to batch all type queries in O(1) subprocess calls instead of
-    # one `file` invocation per binary (PyInstaller bundles can contain hundreds of files).
     # Sort by path length descending so deeper binaries are signed before shallower containers.
     # IMPORTANT: Skip the main binary of .framework bundles (e.g. Python.framework/Python).
     # codesign treats those as ambiguous ("could be app or framework") when signed as
     # standalone files. They are correctly signed in Step 2 as part of the framework bundle.
     echo "  Signing Mach-O binary files..."
+    app_macho=$(list_macho "dist/${APP_NAME}.app") || exit 1
     while IFS= read -r f; do
+        [ -n "$f" ] || continue
         # Skip main binaries of bundle directories (.framework, .bundle, .plugin) —
         # they'll be signed as part of the bundle in Step 2. Signing them standalone
         # causes "bundle format is ambiguous" errors from codesign.
@@ -177,11 +189,7 @@ if [ -n "$APPLE_PERSONALID" ]; then
             continue
         fi
         sign_binary "$f"
-    done < <(find "dist/${APP_NAME}.app" -type f \
-        | xargs file \
-        | grep "Mach-O" \
-        | cut -d: -f1 \
-        | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-)
+    done < <(printf '%s\n' "$app_macho" | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-)
 
     # Step 2: Sign bundle directories (.framework, .bundle, .plugin) after their contents.
     # Deepest bundles first (sort by path length descending) to maintain inside-out order.
@@ -214,9 +222,11 @@ if [ -n "$APPLE_PERSONALID" ]; then
                 # group via temp copy, and sync the signed result to all group members.
                 # This is correct even if the framework contains genuinely different
                 # binaries — only true duplicates share a signed payload.
+                fw_macho=$(list_macho "$fw") || exit 1
                 tmp_group_dir=$(mktemp -d)
                 found_macho=false
                 while IFS= read -r fw_bin; do
+                    [ -n "$fw_bin" ] || continue
                     found_macho=true
                     existing_id=$(codesign -d "$fw_bin" 2>&1 \
                         | sed -n 's/^Identifier=//p' || true)
@@ -251,7 +261,7 @@ if [ -n "$APPLE_PERSONALID" ]; then
                         cp "$tmp_binary" "$canonical_path_file"
                         rm -f "$tmp_binary"
                     fi
-                done < <(find "$fw" -type f | xargs file | grep "Mach-O" | cut -d: -f1 | sort)
+                done < <(printf '%s\n' "$fw_macho" | sort)
                 rm -rf "$tmp_group_dir"
                 if ! $found_macho; then
                     echo "ERROR: No Mach-O binaries found inside $fw" >&2
