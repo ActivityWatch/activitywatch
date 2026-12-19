@@ -2,7 +2,9 @@
 
 import importlib.util
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 
 import pytest
@@ -13,11 +15,30 @@ publisher = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(publisher)
 
 
-def fixture(beta=5):
-    tag = f"v0.14.0b{beta}-research"
+def fixture(beta=5, channel="research", tag=None):
+    if tag is None:
+        tag = (
+            f"v0.14.0b{beta}-research"
+            if channel == "research"
+            else f"v0.14.0b{beta}"
+        )
+    raw = tag[1:]
+    if raw.endswith("-research"):
+        raw = raw[: -len("-research")]
+    # Independent release spelling: do not use the validator's helpers as oracle.
+    version = re.sub(
+        r"(a|b|rc)([0-9]+)$",
+        lambda m: "-" + {"a": "alpha", "b": "beta", "rc": "rc"}[m[1]] + "." + m[2],
+        raw,
+    )
+    prefix = (
+        f"activitywatch-tauri-research-{raw}-"
+        if channel == "research"
+        else f"activitywatch-tauri-{raw}-"
+    )
     base = f"https://github.com/ActivityWatch/activitywatch/releases/download/{tag}/"
     manifest = {
-        "version": f"0.14.0-beta.{beta}",
+        "version": version,
         "notes": tag,
         "pub_date": "2026-09-09T00:00:00Z",
         "platforms": {},
@@ -30,7 +51,7 @@ def fixture(beta=5):
         "assets": [],
     }
     for target, extensions in publisher.TARGETS.items():
-        name = f"activitywatch-tauri-research-0.14.0b{beta}-{target}.{extensions[0]}"
+        name = prefix + target + "." + extensions[0]
         manifest["platforms"][target] = {
             "url": base + name,
             "signature": "test-signature",
@@ -47,8 +68,10 @@ def fixture(beta=5):
     return manifest, release, tag
 
 
-def validate(manifest, release, tag):
-    publisher.validate_manifest(manifest, release, tag, lambda _: b"test-signature\n")
+def validate(manifest, release, tag, channel="research"):
+    publisher.validate_manifest(
+        manifest, release, tag, lambda _: b"test-signature\n", channel=channel
+    )
 
 
 def test_valid_research_release():
@@ -169,10 +192,10 @@ def remote(tmp_path, monkeypatch):
     return str(remote)
 
 
-def candidate(tmp_path, remote, name, parent="absent", beta=5):
+def candidate(tmp_path, remote, name, parent="absent", beta=5, channel="research"):
     repo = tmp_path / name
-    manifest = fixture(beta)[0]
-    commit = publisher.prepare(repo, remote, parent, manifest)
+    manifest = fixture(beta, channel=channel)[0]
+    commit = publisher.prepare(repo, remote, parent, manifest, channel=channel)
     return repo, commit
 
 
@@ -420,3 +443,263 @@ def test_failed_public_signature_read_leaves_no_candidate(
         )
     assert error.value.code == 1
     assert not work.exists()
+
+
+def drop_targets(manifest, release, targets):
+    for target in targets:
+        url = manifest["platforms"].pop(target)["url"]
+        name = url.rsplit("/", 1)[-1]
+        release["assets"] = [
+            a for a in release["assets"] if a["name"] not in (name, name + ".sig")
+        ]
+
+
+def test_valid_standard_beta_release():
+    validate(*fixture(channel="beta"), channel="beta")
+
+
+def test_beta_accepts_stable_tag():
+    validate(*fixture(channel="beta", tag="v0.14.3"), channel="beta")
+
+
+def test_beta_allows_incomplete_matrix_like_shipped_releases():
+    manifest, release, tag = fixture(channel="beta")
+    drop_targets(manifest, release, ["windows-x86_64"])
+    validate(manifest, release, tag, channel="beta")
+    manifest, release, tag = fixture(channel="beta")
+    drop_targets(
+        manifest,
+        release,
+        [
+            "linux-x86_64-deb",
+            "linux-x86_64-rpm",
+            "linux-aarch64-deb",
+            "linux-aarch64-rpm",
+        ],
+    )
+    validate(manifest, release, tag, channel="beta")
+
+
+def test_beta_rejects_empty_or_unknown_platforms():
+    manifest, release, tag = fixture(channel="beta")
+    drop_targets(manifest, release, list(manifest["platforms"]))
+    with pytest.raises(ValueError, match="non-empty subset"):
+        validate(manifest, release, tag, channel="beta")
+    manifest, release, tag = fixture(channel="beta")
+    manifest["platforms"]["unsupported-platform"] = {
+        "url": "https://example.com/x",
+        "signature": "test-signature",
+    }
+    with pytest.raises(ValueError, match="non-empty subset"):
+        validate(manifest, release, tag, channel="beta")
+
+
+def test_beta_rejects_research_tag_and_research_assets():
+    with pytest.raises(ValueError, match="standard"):
+        validate(*fixture(channel="research"), channel="beta")
+    manifest, release, tag = fixture(channel="beta")
+    entry = manifest["platforms"]["darwin-aarch64"]
+    entry["url"] = entry["url"].replace(
+        "activitywatch-tauri-", "activitywatch-tauri-research-"
+    )
+    release["assets"][0]["browser_download_url"] = entry["url"]
+    with pytest.raises(ValueError, match="Wrong edition"):
+        validate(manifest, release, tag, channel="beta")
+
+
+def test_research_accepts_the_platforms_releases_ship():
+    manifest, release, tag = fixture()
+    drop_targets(manifest, release, ["windows-x86_64"])
+    # Literal platforms of the published v0.14.4b4-research latest-research.json.
+    assert set(manifest["platforms"]) == {
+        "darwin-aarch64",
+        "darwin-x86_64",
+        "linux-aarch64",
+        "linux-aarch64-deb",
+        "linux-aarch64-rpm",
+        "linux-x86_64",
+        "linux-x86_64-deb",
+        "linux-x86_64-rpm",
+    }
+    validate(manifest, release, tag)
+
+
+@pytest.mark.parametrize(
+    "target", sorted(set(publisher.TARGETS) - {"windows-x86_64"})
+)
+def test_research_still_requires_every_shipped_target(target):
+    manifest, release, tag = fixture()
+    drop_targets(manifest, release, ["windows-x86_64", target])
+    with pytest.raises(ValueError, match="complete required target matrix"):
+        validate(manifest, release, tag)
+
+
+def test_beta_prepare_writes_beta_branch_and_filename(tmp_path, remote):
+    repo, commit = candidate(tmp_path, remote, "beta", channel="beta")
+    assert (repo / "latest-beta.json").is_file()
+    assert not (repo / publisher.MANIFEST).exists()
+    publisher.publish(repo, remote, "absent", commit, channel="beta")
+    assert publisher.remote_parent(repo, remote, channel="beta") == commit
+    assert publisher.remote_parent(repo, remote) == "absent"
+
+
+def test_beta_late_release_cannot_replace_newer(tmp_path, remote):
+    repo, first = candidate(tmp_path, remote, "b6", beta=6, channel="beta")
+    publisher.publish(repo, remote, "absent", first, channel="beta")
+    _, late = candidate(tmp_path, remote, "late-b5", first, 5, channel="beta")
+    assert late is None
+    new_repo, second = candidate(tmp_path, remote, "b10", first, 10, channel="beta")
+    publisher.publish(new_repo, remote, first, second, channel="beta")
+    assert publisher.remote_parent(repo, remote, channel="beta") == second
+
+
+def test_cli_beta_channel_publishes_beta_ref(
+    tmp_path, remote, monkeypatch, capsys
+):
+    manifest, release, tag = fixture(channel="beta")
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(manifest))
+    real_git = publisher.git
+
+    def local_git(repo, *args, **kwargs):
+        return real_git(
+            repo,
+            *(
+                remote
+                if arg == "https://github.com/ActivityWatch/activitywatch.git"
+                else arg
+                for arg in args
+            ),
+            **kwargs,
+        )
+
+    def public(url):
+        if url.startswith("https://api.github.com/"):
+            return json.dumps(release).encode()
+        return b"test-signature\n"
+
+    monkeypatch.setattr(publisher, "public_bytes", public)
+    monkeypatch.setattr(publisher, "git", local_git)
+    work = tmp_path / "candidate"
+    publisher.main(
+        [
+            "--channel",
+            "beta",
+            "--manifest",
+            str(path),
+            "--tag",
+            tag,
+            "--expected-parent",
+            "absent",
+            "--work-dir",
+            str(work),
+            "--publish",
+        ]
+    )
+    assert "refs/heads/beta-updates" in capsys.readouterr().out
+    assert publisher.remote_parent(work, remote, channel="beta") != "absent"
+    assert (work / "latest-beta.json").is_file()
+
+
+
+@pytest.mark.parametrize("tag", ["v0.14.4", "v0.14.0b5"])
+def test_workflow_cli_older_beta_release_is_successful_noop(
+    tmp_path, remote, monkeypatch, capsys, tag
+):
+    current = fixture(channel="beta", tag="v0.15.0b1")[0]
+    seed = tmp_path / "seed"
+    parent = publisher.prepare(seed, remote, "absent", current, channel="beta")
+    publisher.publish(seed, remote, "absent", parent, channel="beta")
+    manifest, release, _ = fixture(channel="beta", tag=tag)
+    path = tmp_path / "latest.json"
+    path.write_text(json.dumps(manifest))
+    monkeypatch.setattr(
+        publisher, "public_bytes",
+        lambda url: json.dumps(release).encode()
+        if url.startswith("https://api.github.com/") else b"test-signature\n",
+    )
+    real_git = publisher.git
+    monkeypatch.setattr(
+        publisher, "git",
+        lambda repo, *args, **kwargs: real_git(
+            repo, *(remote if arg == "https://github.com/ActivityWatch/activitywatch.git"
+                    else arg for arg in args), **kwargs
+        ),
+    )
+    # Exact flags used by beta-feed-publisher.yml (automatic and manual paths).
+    publisher.main([
+        "--channel", "beta", "--tag", tag, "--manifest", str(path),
+        "--expected-parent", parent, "--work-dir", str(tmp_path / "beta-feed"),
+        "--publish",
+    ])
+    assert "NO-OP" in capsys.readouterr().out
+    assert publisher.remote_parent(seed, remote, channel="beta") == parent
+
+
+@pytest.mark.parametrize("channel,tag,version,prefix", [
+    ("beta", "v0.14.3", "0.14.3", "activitywatch-tauri-0.14.3-"),
+    ("beta", "v0.14.0b8", "0.14.0-beta.8", "activitywatch-tauri-0.14.0b8-"),
+    ("beta", "v0.15.0a1", "0.15.0-alpha.1", "activitywatch-tauri-0.15.0a1-"),
+    ("beta", "v0.15.0rc2", "0.15.0-rc.2", "activitywatch-tauri-0.15.0rc2-"),
+    ("research", "v0.14.0b5-research", "0.14.0-beta.5", "activitywatch-tauri-research-0.14.0b5-"),
+])
+def test_literal_release_spellings(channel, tag, version, prefix):
+    manifest, release, _ = fixture(channel=channel, tag=tag)
+    assert manifest["version"] == version
+    assert manifest["platforms"]["darwin-aarch64"]["url"] == (
+        f"https://github.com/ActivityWatch/activitywatch/releases/download/{tag}/"
+        f"{prefix}darwin-aarch64.app.tar.gz"
+    )
+    validate(manifest, release, tag, channel=channel)
+
+
+@pytest.mark.parametrize("helper", ["normalized_version", "bundle_prefix"])
+def test_fixture_does_not_follow_publisher_helper_regression(monkeypatch, helper):
+    monkeypatch.setattr(publisher, helper, lambda *args: "9.9.9")
+    with pytest.raises(ValueError, match="normalized|Wrong edition"):
+        validate(*fixture(channel="beta"), channel="beta")
+
+
+@pytest.mark.parametrize("race", [False, True])
+def test_workflow_preserves_distinct_tags_and_retries_only_parent_races(
+    tmp_path, race
+):
+    import yaml
+
+    workflow = yaml.safe_load(
+        (SCRIPT.parents[2] / ".github/workflows/beta-feed-publisher.yml").read_text()
+    )
+    group = workflow["concurrency"]["group"]
+    assert "github.event.release.tag_name || inputs.tag" in group
+    step = next(s for s in workflow["jobs"]["publish"]["steps"]
+                if s.get("name") == "Publish beta feed")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "calls"
+    # Execute the actual workflow run block, including CLI flags and retry paths.
+    scripts = {
+        "gh": "#!/bin/sh\nexit 0\n",
+        "git": '#!/bin/sh\nif [ "$1" = ls-remote ]; then\n'
+               f'if [ -f "{calls}" ] && [ "{int(race)}" = 1 ]; then echo newparent; '
+               'else echo oldparent; fi\nfi\n',
+        "python3": '#!/bin/sh\n'
+                   f'echo "$*" >> "{calls}"\n'
+                   f'if [ "$(wc -l < "{calls}")" = 1 ]; then exit 1; fi\n',
+    }
+    for name, body in scripts.items():
+        path = bin_dir / name
+        path.write_text(body)
+        path.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", step["run"]], capture_output=True, text=True,
+        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}",
+             "TAG": "v0.15.0b1", "GITHUB_REPOSITORY": "ActivityWatch/activitywatch",
+             "RUNNER_TEMP": str(tmp_path)},
+    )
+    assert result.returncode == (0 if race else 1), result.stderr
+    invocations = calls.read_text().splitlines()
+    assert len(invocations) == (2 if race else 1)
+    assert "--channel beta --tag v0.15.0b1" in invocations[0]
+    if race:
+        assert "--expected-parent newparent" in invocations[1]
+        assert "beta-feed-2" in invocations[1]
