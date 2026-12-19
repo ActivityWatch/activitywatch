@@ -2020,6 +2020,9 @@ jobs:
 
       - name: Upload E2E reports and logs
         if: always()
+        # Diagnostics only. The release job needs this job to succeed, so an
+        # artifact-service error here must not block bundles that passed.
+        continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: e2e-tier0-${{ matrix.leg || matrix.os }}-${{ matrix.app }}
@@ -2031,6 +2034,10 @@ jobs:
             e2e/*/home/**/*.log
             e2e/crash-reports/*
           if-no-files-found: warn
+          # The harness points XDG_CACHE_HOME/XDG_DATA_HOME into home/.cache and
+          # home/.local/share, so Linux watcher logs live under hidden directories,
+          # which upload-artifact skips by default.
+          include-hidden-files: true
 
   release-notes:
     name: Generate release notes
