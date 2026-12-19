@@ -32,8 +32,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ActivityWatch/activitywatch/actions?query=branch%3Amaster">
-    <img title="Build Status GitHub" src="https://github.com/ActivityWatch/activitywatch/actions/workflows/release.yml/badge.svg?branch=master" />
+  <a href="https://github.com/ActivityWatch/activitywatch/actions/workflows/release.yml?query=branch%3Amaster+event%3Aschedule">
+    <img title="Nightly Release Status GitHub" alt="Nightly release status" src="https://github.com/ActivityWatch/activitywatch/actions/workflows/release.yml/badge.svg?branch=master&amp;event=schedule" />
   </a>
   <a href="https://ci.appveyor.com/project/ErikBjare/activitywatch">
     <img title="Build Status Appveyor" src="https://ci.appveyor.com/api/projects/status/vm7g9sdfi2vgix6n?svg=true" />
