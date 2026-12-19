@@ -124,8 +124,13 @@ def test_iss_wires_privacy_page_and_opt_out(iss_path: Path):
     assert "apply-update-check-opt-out.ps1" in text
     assert '#include "update-check-opt-out.iss"' in text
     assert "checkedonce" not in text
-    # Tasks default to unchecked in Inno Setup; the privacy page says enabled.
-    assert re.search(r'Name: "updatecheck"[^\n]*Flags: checked', text)
+    # Inno Setup tasks are checked by default (that's why desktopicon carries
+    # `Flags: unchecked`). There is no `checked` flag -- passing it makes ISCC
+    # fail with `Parameter "Flags" includes an unknown flag` -- so the opt-out
+    # task must carry no Flags at all and stay enabled by default.
+    updatecheck_line = re.search(r'Name: "updatecheck"[^\n]*', text).group(0)
+    assert "Flags:" not in updatecheck_line
+    assert "unchecked" not in updatecheck_line
     if iss_path.name == "aw-tauri.iss":
         assert '#define AWUpdateCheckBundle "tauri"' in text
     else:
