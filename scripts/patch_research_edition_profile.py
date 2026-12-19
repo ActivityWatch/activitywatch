@@ -525,6 +525,12 @@ WINDOWS_PATCHES_TAURI: List[Patch] = [
         "OutputBaseFilename=activitywatch-research-tauri-setup\n",
         "Inno Tauri setup .exe filename",
     ),
+    Patch(
+        "scripts/package/aw-tauri.iss",
+        'AppUserModelID: "net.activitywatch.tauri"\n',
+        f'AppUserModelID: "{TAURI_IDENTIFIER}"\n',
+        "Inno Tauri AppUserModelID (must match the Tauri identifier for toasts)",
+    ),
 ]
 
 
