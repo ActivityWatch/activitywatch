@@ -809,25 +809,18 @@ def web_ui_check(
     return report
 
 
-# Tauri compiles aw-server-rust from the git revision in aw-tauri's Cargo.lock,
-# so the export sanitizer patched into the aw-server-rust submodule never
-# reaches it, and aw-tauri/awatcher keep using the standard dirs. Tauri was
-# scoped out of the Research Edition participant path (#1408), so these checks
-# are reported as known gaps on Tauri, not failures: otherwise every -research
-# tag would be blocked on an artifact nobody is fixing. The boot, profile and
-# research-dir checks still fail as usual.
-TAURI_RESEARCH_GAP = "known Tauri research gap (no export sanitizer, #1408 scoped Tauri out)"
+# aw-tauri/awatcher still create some standard dirs. Tauri was scoped out of the
+# Research Edition participant path (#1408), so on Tauri that one is a known gap,
+# not a failure. Every other research check fails on Tauri as it does on Qt.
+TAURI_RESEARCH_GAP = "known Tauri research gap (#1408 scoped Tauri out)"
 
 
 def research_checks(
-    base: str, root: Path, home: Path, buckets: Dict[str, List[str]], app: str = "qt"
+    base: str, root: Path, home: Path, buckets: Dict[str, List[str]]
 ) -> Dict[str, object]:
     """The research setup, not just a running server (ErikBjare/bob#1997)."""
     failures: List[str] = []
-    known_gaps: List[str] = []
     details: Dict[str, object] = {}
-    # Privacy checks Tauri is known to fail; see TAURI_RESEARCH_GAP.
-    privacy = known_gaps if app == "tauri" else failures
 
     info = get_json(f"{base}/info")
     if info.get("profile") != "research":
@@ -836,18 +829,26 @@ def research_checks(
     # The sanitizer must strip the real hostname from exports, and the
     # per-bucket CSV export (which bypasses it) must be refused.
     hostname = socket.gethostname()
-    with urllib.request.urlopen(f"{base}/export", timeout=30) as resp:
-        export = resp.read()
+    try:
+        with urllib.request.urlopen(f"{base}/export", timeout=30) as resp:
+            export = resp.read()
+    except urllib.error.HTTPError as e:
+        if e.code != 409:
+            raise
+        # The sanitizer refuses a database with raw titles: no leak, but the
+        # participant can't export either.
+        export = e.read()
+        failures.append(f"/api/0/export was refused (409): {export.decode(errors='replace')[:300]}")
     details["export_bytes"] = len(export)
     if hostname and hostname.encode() in export:
-        privacy.append(f"/api/0/export contains the real hostname {hostname!r}")
+        failures.append(f"/api/0/export contains the real hostname {hostname!r}")
     bucket = next((ids[0] for ids in buckets.values() if ids), None)
     if bucket:
         status, content_type = http_status(f"{base}/buckets/{bucket}/export/csv")
         details["csv_export_status"] = status
         details["csv_export_content_type"] = content_type
         if serves_export(status, content_type):
-            privacy.append(
+            failures.append(
                 f"per-bucket CSV export of {bucket} returned {status} ({content_type or 'no content type'}), expected refusal"
             )
 
@@ -873,7 +874,6 @@ def research_checks(
             failures.append("bundled web UI has no research-study category preset")
 
     details["failures"] = failures
-    details["known_gaps"] = known_gaps
     return details
 
 
@@ -1117,9 +1117,6 @@ def window_activity(
 
     events, failures = poll_checked_events(base, window_ids[0], driver_log, check)
     titles = sorted({str((e.get("data") or {}).get("title")) for e in events})
-    # Raw titles are one more privacy property Tauri research does not have yet
-    # (see TAURI_RESEARCH_GAP). Missing or overlapping events still fail.
-    known_gaps = [f for f in failures if app == "tauri" and f.startswith(RAW_TITLE_LEAK)]
     return {
         "driver_log": driver_log,
         "event_count": len(events),
@@ -1131,8 +1128,7 @@ def window_activity(
              "title": (e.get("data") or {}).get("title"), "app": (e.get("data") or {}).get("app")}
             for e in events
         ],
-        "failures": [f for f in failures if f not in known_gaps],
-        "known_gaps": known_gaps,
+        "failures": failures,
     }
 
 
@@ -2112,10 +2108,8 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
             report["down_polls"] = down_polls
             report["buckets"] = buckets
             if args.drive_windows and not down_polls and proc.poll() is None:
-                report["activity"] = window_activity(base, buckets, args.drive_windows, edition, app)
+                report["activity"] = window_activity(base, buckets, args.drive_windows, edition)
                 failures.extend(report["activity"]["failures"])  # type: ignore[index]
-                for gap in report["activity"].get("known_gaps", []):  # type: ignore[union-attr]
-                    report.setdefault("warnings", []).append(f"{TAURI_RESEARCH_GAP}: {gap}")  # type: ignore[union-attr]
             if args.check_web_ui and not down_polls and proc.poll() is None:
                 ids = [b for found in buckets.values() for b in found]
                 report["web_ui"] = web_ui_check(f"http://127.0.0.1:{port}", ids, workdir)
@@ -2130,15 +2124,11 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
                 failures.extend(report["web_extension"]["failures"])  # type: ignore[index]
             if edition == "research" and not down_polls and proc.poll() is None:
                 try:
-                    research = research_checks(base, root, home, buckets, app)
+                    research = research_checks(base, root, home, buckets)
                 except (urllib.error.URLError, OSError, ValueError) as e:
                     research = {"failures": [f"research checks could not query the server: {e}"]}
                 report["research"] = research
                 failures.extend(research["failures"])  # type: ignore[arg-type]
-                gaps: List[str] = list(research.get("known_gaps") or [])  # type: ignore[call-overload]
-                if gaps:
-                    warnings: List[str] = report.setdefault("warnings", [])  # type: ignore[assignment]
-                    warnings.extend(f"{TAURI_RESEARCH_GAP}: {gap}" for gap in gaps)
             if args.restart_check and not down_polls and proc.poll() is None:
                 try:
                     # Refresh after all drivers: the browser creates its bucket

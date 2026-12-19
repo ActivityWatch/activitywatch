@@ -1252,9 +1252,8 @@ def test_windows_driver_needs_powershell(monkeypatch):
         e2e.drive_windows_windows(["alpha"], 10, rounds=1)
 
 
-@pytest.mark.parametrize("app", ["qt", "tauri"])
-def test_tauri_research_privacy_checks_are_known_gaps(app, tmp_path, monkeypatch):
-    """A leaky export fails Qt research but is a named known gap on Tauri."""
+def test_research_export_leaks_fail(tmp_path, monkeypatch):
+    """b4-research Tauri shipped the real hostname and served CSV, as warnings."""
     import io
 
     home = tmp_path / "home"
@@ -1268,32 +1267,54 @@ def test_tauri_research_privacy_checks_are_known_gaps(app, tmp_path, monkeypatch
     monkeypatch.setattr(e2e, "bundle_contains", lambda root, needle: True)
     buckets = {"aw-watcher-afk_": ["aw-watcher-afk_leaky-host"]}
 
-    result = e2e.research_checks("http://127.0.0.1:5667/api/0", tmp_path, home, buckets, app)
+    result = e2e.research_checks("http://127.0.0.1:5667/api/0", tmp_path, home, buckets)
 
-    privacy = [*result["failures"], *result["known_gaps"]]
-    assert any("real hostname" in f for f in privacy)
-    assert any("CSV export" in f for f in privacy)
-    if app == "tauri":
-        assert result["failures"] == []
-        assert len(result["known_gaps"]) == len(privacy)
-    else:
-        assert result["known_gaps"] == []
+    assert any("real hostname" in f for f in result["failures"])
+    assert any("CSV export" in f for f in result["failures"])
 
 
-def test_tauri_research_still_fails_on_wrong_profile(tmp_path, monkeypatch):
+def test_refused_research_export_fails(tmp_path, monkeypatch):
+    """Linux Tauri stored raw titles until aw-awatcher got the filter: no export at all."""
+    import io
+
+    def refuse(url, timeout=30):
+        raise e2e.urllib.error.HTTPError(url, 409, "Conflict", {}, io.BytesIO(b"contains unfiltered event data"))
+
+    monkeypatch.setattr(e2e, "get_json", lambda url, timeout=3.0: {"profile": "research"})
+    monkeypatch.setattr(e2e.urllib.request, "urlopen", refuse)
+    monkeypatch.setattr(e2e, "bundle_contains", lambda root, needle: True)
+
+    result = e2e.research_checks("http://127.0.0.1:5667/api/0", tmp_path, tmp_path, {})
+
+    refused = [f for f in result["failures"] if "refused (409)" in f]
+    assert len(refused) == 1 and "unfiltered event data" in refused[0]
+
+
+def test_other_export_errors_are_not_treated_as_a_refusal(tmp_path, monkeypatch):
+    import io
+
+    def broken(url, timeout=30):
+        raise e2e.urllib.error.HTTPError(url, 500, "Internal Server Error", {}, io.BytesIO(b""))
+
+    monkeypatch.setattr(e2e, "get_json", lambda url, timeout=3.0: {"profile": "research"})
+    monkeypatch.setattr(e2e.urllib.request, "urlopen", broken)
+    with pytest.raises(e2e.urllib.error.HTTPError):
+        e2e.research_checks("http://127.0.0.1:5667/api/0", tmp_path, tmp_path, {})
+
+
+def test_research_fails_on_wrong_profile(tmp_path, monkeypatch):
     import io
 
     monkeypatch.setattr(e2e, "get_json", lambda url, timeout=3.0: {"profile": "default"})
     monkeypatch.setattr(e2e.urllib.request, "urlopen", lambda url, timeout=30: io.BytesIO(b"{}"))
     monkeypatch.setattr(e2e, "bundle_contains", lambda root, needle: True)
 
-    result = e2e.research_checks("http://127.0.0.1:5667/api/0", tmp_path, tmp_path, {}, "tauri")
+    result = e2e.research_checks("http://127.0.0.1:5667/api/0", tmp_path, tmp_path, {})
 
     assert any("profile" in f for f in result["failures"])
 
 
-@pytest.mark.parametrize("app", ["qt", "tauri"])
-def test_raw_titles_are_a_known_gap_only_on_tauri_research(app, monkeypatch):
+def test_raw_titles_fail_research_window_activity(monkeypatch):
     log = [{"title": "a", "at": T0}, {"title": None, "at": T0 + 10}]
     leak = [_ev(T0, 10, "a")]
     for driver in ("drive_windows_x11", "drive_windows_macos", "drive_windows_windows"):
@@ -1301,23 +1322,20 @@ def test_raw_titles_are_a_known_gap_only_on_tauri_research(app, monkeypatch):
     monkeypatch.setattr(e2e, "poll_checked_events", lambda base, bucket, driven, check: (leak, check(leak, driven)))
     buckets = {"aw-watcher-window_": ["bucket"]}
 
-    result = e2e.window_activity("base", buckets, 10, "research", app)
+    result = e2e.window_activity("base", buckets, 10, "research")
 
-    expected = [f"{e2e.RAW_TITLE_LEAK}: a"]
-    assert result["known_gaps"] == (expected if app == "tauri" else [])
-    assert result["failures"] == ([] if app == "tauri" else expected)
+    assert result["failures"] == [f"{e2e.RAW_TITLE_LEAK}: a"]
 
 
-def test_tauri_research_missing_window_coverage_still_fails(monkeypatch):
+def test_research_missing_window_coverage_still_fails(monkeypatch):
     log = [{"title": "a", "at": T0}, {"title": None, "at": T0 + 10}]
     for driver in ("drive_windows_x11", "drive_windows_macos", "drive_windows_windows"):
         monkeypatch.setattr(e2e, driver, lambda titles, dwell: log)
     monkeypatch.setattr(e2e, "poll_checked_events", lambda base, bucket, driven, check: ([], check([], driven)))
 
-    result = e2e.window_activity("base", {"aw-watcher-window_": ["bucket"]}, 10, "research", "tauri")
+    result = e2e.window_activity("base", {"aw-watcher-window_": ["bucket"]}, 10, "research")
 
     assert len(result["failures"]) == 1 and "incomplete" in result["failures"][0]
-    assert result["known_gaps"] == []
 
 
 RENDERED_BUCKETS = (
