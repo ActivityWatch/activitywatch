@@ -105,3 +105,38 @@ def test_aw_spec_uses_the_helpers():
     assert "git describe" not in spec
     assert "release_version()" in spec
     assert 'cf_bundle_version(current_release)' in spec
+
+
+@pytest.mark.parametrize(
+    "version,expected",
+    [
+        ("0.14.0", "0.14.0"),
+        ("0.14.0b5", "0.14.0"),
+        ("0.14.0b5.dev-abc1234", "0.14.0"),
+        ("0.14.4-research", "0.14.4"),
+    ],
+)
+def test_bundle_version_cli_outputs_numeric_cf_bundle_version(version, expected):
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "package" / "bundle_version.py"), version],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == expected
+
+
+def test_bundle_version_cli_rejects_garbage():
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "package" / "bundle_version.py"), "fatal: No names found"],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode != 0
+
+
+def test_build_app_tauri_uses_numeric_cf_bundle_version():
+    script = (ROOT / "scripts" / "package" / "build_app_tauri.sh").read_text()
+    assert 'bundle_version.py" "$VERSION"' in script
+    assert "<key>CFBundleVersion</key>\n    <string>${BUNDLE_VERSION}</string>" in script
+    assert "<key>CFBundleVersion</key>\n    <string>${VERSION}</string>" not in script

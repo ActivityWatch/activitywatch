@@ -8,6 +8,7 @@ APP_NAME="ActivityWatch"
 BUNDLE_ID="net.activitywatch.ActivityWatch"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VERSION="$("$SCRIPT_DIR/getversion.sh" --strip-v)"
+BUNDLE_VERSION="$(python3 "$SCRIPT_DIR/bundle_version.py" "$VERSION")"
 ICON_PATH="aw-tauri/src-tauri/icons/icon.icns"
 
 if [[ "$(uname)" != "Darwin" ]]; then
@@ -119,7 +120,7 @@ cat > "dist/${APP_NAME}.app/Contents/Info.plist" << EOF
     <key>CFBundleShortVersionString</key>
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>${VERSION}</string>
+    <string>${BUNDLE_VERSION}</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>ActivityWatch needs access to monitor application usage</string>
     <key>NSHighResolutionCapable</key>
