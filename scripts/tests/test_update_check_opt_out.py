@@ -237,6 +237,20 @@ def test_tauri_non_header_bracket_line_does_not_end_the_section(tmp_path: Path):
     assert "check = true" not in text
 
 
+def test_tauri_array_of_tables_ends_the_updates_section(tmp_path: Path):
+    text = _opt_out_config(
+        tmp_path, "[updates]\n\n[[updates.servers]]\ncheck = true\n"
+    )
+    assert text.startswith("[updates]\ncheck = false\n")
+    assert "[[updates.servers]]\ncheck = true" in text
+    assert text.count("check = false") == 1
+
+
+def test_ps1_normalizes_non_object_settings_root():
+    text = PS1.read_text(encoding="utf-8")
+    assert "PSCustomObject" in text
+
+
 def test_module_does_not_use_python_310_only_write_text_kwarg():
     """ActivityWatch still supports Python 3.9 (pyproject: python = "^3.9")."""
     import ast

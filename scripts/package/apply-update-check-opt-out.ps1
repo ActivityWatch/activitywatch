@@ -33,7 +33,8 @@ function Apply-QtSettings([string]$Root) {
             $obj = $raw | ConvertFrom-Json
         }
     }
-    if ($null -eq $obj) {
+    # Mirror the Python spec: a non-object root (array/scalar) is replaced.
+    if ($null -eq $obj -or $obj -isnot [System.Management.Automation.PSCustomObject]) {
         $obj = New-Object PSObject
     }
 
@@ -74,7 +75,7 @@ function Apply-TauriOptOut([string]$Root) {
     $header = [regex]::Match($text, "(?im)^[ \t]*\[[ \t]*updates[ \t]*\][ \t]*(?:#[^\r\n]*)?\r?$")
     if ($header.Success) {
         $start = $header.Index + $header.Length
-        $nxt = [regex]::Match($text.Substring($start), "(?im)^[ \t]*\[[ \t]*[A-Za-z0-9_.-]+[ \t]*\]")
+        $nxt = [regex]::Match($text.Substring($start), "(?im)^[ \t]*\[\[?[ \t]*[A-Za-z0-9_.-]+[ \t]*\]")
         $end = if ($nxt.Success) { $start + $nxt.Index } else { $text.Length }
         $body = $text.Substring($start, $end - $start)
         $check = [regex]::Match($body, "(?im)^([ \t]*check\s*=\s*)(true|false)\b")
