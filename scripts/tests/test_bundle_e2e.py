@@ -2062,3 +2062,69 @@ def test_web_ui_check_fails_when_the_retry_fails_too(monkeypatch, tmp_path):
     assert len(calls) == 2
     assert result["failures"] == ["browser did not finish rendering the web UI in 1s"]
     assert [a["stderr_tail"] for a in result["attempts"]] == ["stuck", "stuck"]
+
+
+ACTIVITY_DAY = """
+<div>Host: <span>journey-e2e</span></div>
+<b>Time active:</b><span>18m 0s</span>
+<svg><text>Editor</text><text>15m 0s</text><text>Browser</text><text>3m 0s</text></svg>
+<div>Editor task 15m 0s Browser task 3m 0s</div>
+"""
+
+
+def test_activity_day_checks_the_requested_host_and_local_day(monkeypatch, tmp_path):
+    args = e2e.parse_args(["app.zip", "--check-activity-day"])
+    assert args.restart_check
+    assert not e2e.parse_args(["app.zip"]).check_activity_day
+
+    def fake_run(cmd, **kwargs):
+        assert cmd[-1] == "http://127.0.0.1:5600/#/activity/journey-e2e/day/2025-01-15"
+        return subprocess.CompletedProcess(cmd, 0, stdout=ACTIVITY_DAY, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    result = e2e.web_ui_check("http://127.0.0.1:5600", [], tmp_path, browser="chrome", activity_day=True)
+    assert result["failures"] == []
+
+
+@pytest.mark.parametrize("old,new", [
+    ("18m", "20m"), ("3m", "5m"), ("15m", "5m"), ("journey-e2e", "another-host"),
+    ("<text>Editor</text>", "<title>Editor 15m 0s</title>"),
+])
+def test_activity_day_rejects_wrong_chart_even_with_correct_title_chart(old, new):
+    assert e2e.check_activity_dom(ACTIVITY_DAY.replace(old, new, 1))
+
+
+@pytest.mark.parametrize("fault", ["duplicate", "missing", "duration", "status"])
+def test_activity_day_checks_raw_export_including_afk(fault):
+    buckets = {b: {"events": list(reversed(events))} for b, _, events in e2e.activity_fixture()}
+    export = {"buckets": buckets}
+    assert e2e.check_activity_export(export) == []
+    afk = buckets["aw-watcher-afk_journey-e2e"]["events"]
+    assert afk[1]["duration"] == 120
+    if fault == "duplicate":
+        afk.append(afk[1])
+    elif fault == "missing":
+        afk.pop(1)
+    elif fault == "duration":
+        afk[1]["duration"] -= 1
+    else:
+        afk[1]["data"]["status"] = "not-afk"
+    assert e2e.check_activity_export(export)
+
+
+def test_activity_day_rejects_colliding_host_before_writing(monkeypatch):
+    monkeypatch.setattr(e2e, "get_json", lambda url: {"existing": {"hostname": "journey-e2e"}})
+    monkeypatch.setattr(e2e.urllib.request, "urlopen", lambda *a, **kw: pytest.fail("unexpected write"))
+    with pytest.raises(e2e.SetupError, match="existing"):
+        e2e.seed_activity_day("http://localhost")
+
+
+@pytest.mark.parametrize("platform,edition", [("win32", "standard"), ("linux", "research"), ("linux", "standard")])
+def test_activity_day_requires_fresh_standard_linux_install(tmp_path, monkeypatch, platform, edition):
+    if platform == "linux" and edition == "standard":
+        (tmp_path / "home").mkdir()
+    monkeypatch.setattr(e2e, "port_in_use", lambda port: False)
+    monkeypatch.setattr(sys, "platform", platform)
+    args = e2e.parse_args([str(tmp_path), "--edition", edition, "--check-activity-day", "--workdir", str(tmp_path)])
+    with pytest.raises(e2e.SetupError, match="fresh workdir"):
+        e2e.run(args)

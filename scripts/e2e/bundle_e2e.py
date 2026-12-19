@@ -14,6 +14,9 @@ aw-tauri, never the server directly), and asserts for a while that:
   AppImage, the signal goes to the app the AppImage runtime started);
 - with --restart-check, a second launch of the same install serves every
   watcher event the first run had committed (no data lost on shutdown);
+- with --check-activity-day, the bundled dashboard counts 18 active minutes
+  from 20 raw minutes, including two away, before and after restart. Run on
+  a disposable Linux desktop with a fresh workdir and a Chromium browser;
 - research builds neither import nor change an existing standard install
   (Linux and macOS);
 - research builds run the research profile, sanitise exports, refuse the
@@ -670,10 +673,73 @@ def check_web_ui_dom(dom: str, bucket_ids: Sequence[str]) -> List[str]:
     return failures
 
 
+DAY_HOST = "journey-e2e"
+DAY_DATE = "2025-01-15"
+
+
+def activity_fixture():
+    """Twenty local minutes. Two AFK minutes fall inside the five-minute Browser session."""
+    for watcher, kind, rows in [
+        ("window", "currentwindow", [(0, 600, "Editor"), (10, 300, "Browser"), (15, 300, "Editor")]),
+        ("afk", "afkstatus", [(0, 660, "not-afk"), (11, 120, "afk"), (13, 420, "not-afk")]),
+    ]:
+        client = f"aw-watcher-{watcher}"
+        events = []
+        for minute, duration, value in rows:
+            # Browser day boundaries are local. Include the offset on the wire.
+            start = datetime.fromisoformat(DAY_DATE).replace(hour=14, minute=minute).astimezone()
+            data = {"app": value, "title": f"{value} task"} if watcher == "window" else {"status": value}
+            events.append({"timestamp": start.isoformat(), "duration": duration, "data": data})
+        yield f"{client}_{DAY_HOST}", {"client": client, "type": kind, "hostname": DAY_HOST}, events
+
+
+def seed_activity_day(base: str) -> None:
+    present = get_json(f"{base}/buckets/")
+    if any(b.endswith(f"_{DAY_HOST}") or meta.get("hostname") == DAY_HOST for b, meta in present.items()):
+        raise SetupError(f"refusing to overwrite an existing {DAY_HOST} device")
+    for bucket, metadata, events in activity_fixture():
+        for suffix, payload in [("", metadata), ("/events", events)]:
+            req = urllib.request.Request(
+                f"{base}/buckets/{bucket}{suffix}", json.dumps(payload).encode(), {"Content-Type": "application/json"}
+            )
+            with urllib.request.urlopen(req, timeout=10):
+                pass
+
+
+def check_activity_dom(dom: str) -> List[str]:
+    # Distinct window titles keep a correct title chart from masking a broken app chart.
+    text = " ".join(visible_text(dom).split())
+    expected = [f"Host: {DAY_HOST}", "Time active: 18m 0s", "Editor 15m 0s", "Browser 3m 0s"]
+    return [f"Activity day missing {label!r}" for label in expected if f" {label} " not in f" {text} "]
+
+
+def check_activity_export(export: dict) -> List[str]:
+    failures = []
+    for bucket, _, events in activity_fixture():
+        try:
+            raw = export["buckets"][bucket]["events"]
+            matches = sorted(map(event_key, raw)) == sorted(map(event_key, events))
+        except (KeyError, TypeError, ValueError):
+            matches = False
+        if not matches:
+            failures.append(f"raw export differs from the seeded events for {bucket}")
+    return failures
+
+
+def activity_day_check(base: str, workdir: Path) -> Dict[str, object]:
+    """Read both surfaces without reseeding, including on the second launch."""
+    report = web_ui_check(base.removesuffix("/api/0"), [], workdir, activity_day=True)
+    failures = check_activity_export(get_json(f"{base}/export", timeout=30))
+    report["failures"].extend(failures)  # type: ignore[union-attr]
+    return report
+
+
 def render_web_ui(
-    browser: str, server_url: str, bucket_ids: Sequence[str], profile: Path, budget_ms: int, timeout: float
+    browser: str, server_url: str, bucket_ids: Sequence[str], profile: Path, budget_ms: int, timeout: float,
+    *, activity_day: bool = False,
 ) -> Tuple[List[str], str, str]:
-    """One headless render of the Buckets page: (failures, the browser's stderr tail, the page's visible text)."""
+    """One headless render: (failures, the browser's stderr tail, the page's visible text)."""
+    route = f"activity/{DAY_HOST}/day/{DAY_DATE}" if activity_day else "buckets"
     profile.mkdir(parents=True, exist_ok=True)
     cmd = [
         browser,
@@ -683,7 +749,7 @@ def render_web_ui(
         f"--user-data-dir={profile}",
         f"--virtual-time-budget={budget_ms}",
         "--dump-dom",
-        f"{server_url}/#/buckets",
+        f"{server_url}/#/{route}",
     ]
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -695,7 +761,8 @@ def render_web_ui(
     err = (result.stderr or "").strip()[-1000:]
     if result.returncode != 0 or not result.stdout.strip():
         return [f"browser exited {result.returncode} without a page: {err[-300:]}"], err, ""
-    return check_web_ui_dom(result.stdout, bucket_ids), err, visible_text(result.stdout)[:500]
+    failures = check_activity_dom(result.stdout) if activity_day else check_web_ui_dom(result.stdout, bucket_ids)
+    return failures, err, visible_text(result.stdout)[:1000 if activity_day else 500]
 
 
 def web_ui_check(
@@ -706,6 +773,7 @@ def web_ui_check(
     budget_ms: int = 15000,
     timeout: float = 90,
     attempts: int = 2,
+    *, activity_day: bool = False,
 ) -> Dict[str, object]:
     """Open the bundled web UI in a real headless browser and read the page it renders.
 
@@ -715,13 +783,15 @@ def web_ui_check(
     """
     browser = browser or find_browser()
     if not browser:
-        raise SetupError("--check-web-ui needs a Chromium-family browser on PATH (or $AW_E2E_BROWSER)")
+        raise SetupError("checking the web UI needs a Chromium-family browser on PATH (or $AW_E2E_BROWSER)")
     report: Dict[str, object] = {"browser": browser}
     earlier: List[Dict[str, object]] = []
     failures: List[str] = []
     for attempt in range(1, max(1, attempts) + 1):
         profile = workdir / ("browser-profile" if attempt == 1 else f"browser-profile-{attempt}")
-        failures, err, page_text = render_web_ui(browser, server_url, bucket_ids, profile, budget_ms, timeout)
+        failures, err, page_text = render_web_ui(
+            browser, server_url, bucket_ids, profile, budget_ms, timeout, activity_day=activity_day
+        )
         if not failures:
             break
         earlier.append({"attempt": attempt, "failures": failures, "stderr_tail": err, "page_text": page_text})
@@ -1812,6 +1882,10 @@ def restart_check(
             failures.append("research server imported the standard install's history after a restart")
         failures.extend(check_persisted(before, persisted_events(base, [b for b in before if b in present])))
         failures.extend(wait_for_watchers(home, watchers, args.restart_module_wait))
+        if getattr(args, "check_activity_day", False):
+            day = activity_day_check(base, log_path.parent / "day-restart")
+            result["activity_day"] = day
+            failures.extend(day["failures"])  # type: ignore[arg-type]
     except (urllib.error.URLError, OSError, ValueError) as e:
         failures.append(f"could not read the restarted server: {e}")
     finally:
@@ -1954,6 +2028,10 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
     if port_in_use(port):
         raise SetupError(f"port {port} is already in use; a result would test the wrong server")
 
+    if args.check_activity_day:
+        if sys.platform != "linux" or edition != "standard" or (workdir / "home").exists():
+            raise SetupError("--check-activity-day needs a fresh workdir and a standard Linux bundle")
+
     root = unpack(artifact, workdir / "unpacked")
     entry = find_entrypoint(root, app)
     home = workdir / "home"
@@ -2044,10 +2122,17 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
                 try:
                     # Refresh after all drivers: the browser creates its bucket
                     # after the initial AFK/window observation loop.
-                    snapshot = persisted_events(base, sorted(get_json(f"{base}/buckets/")))
+                    before_seed = persisted_events(base, sorted(get_json(f"{base}/buckets/")))
+                    # Only real watcher events can satisfy the nonempty restart snapshot.
+                    if args.check_activity_day and not failures:
+                        seed_activity_day(base)
+                        day = activity_day_check(base, workdir / "day-first")
+                        report["activity_day"] = day
+                        failures.extend(day["failures"])  # type: ignore[arg-type]
                     settle_writes(base, args.restart_settle)
+                    snapshot = before_seed
                 except (urllib.error.URLError, OSError, ValueError) as e:
-                    failures.append(f"restart check could not read the events before shutdown: {e}")
+                    failures.append(f"restart check failed before shutdown: {e}")
             if proc.poll() is not None and (
                 args.drive_windows
                 or args.check_web_ui
@@ -2071,6 +2156,7 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
         # Pass the resolved edition (which may have come from the artifact name).
         restart_args = argparse.Namespace(**vars(args))
         restart_args.edition = edition
+        restart_args.check_activity_day = "activity_day" in report
         report["restart"] = restart_check(
             entry, app, env, restart_log, port, snapshot, restart_args, previous=report.get("shutdown")  # type: ignore[arg-type]
         )
@@ -2190,6 +2276,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "open local pages and require each in the aw-watcher-web bucket",
     )
     p.add_argument(
+        "--check-activity-day",
+        action="store_true",
+        help="seed 20 minutes in a fresh standard Linux profile and check the bundled Activity chart "
+        "and raw export before and after restart (implies --restart-check, needs Chromium)",
+    )
+    p.add_argument(
         "--restart-check",
         action="store_true",
         help="snapshot every watcher event, wait --restart-settle seconds, shut down, launch the same "
@@ -2212,6 +2304,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--workdir", help="where to unpack and keep logs (default: a temp dir)")
     p.add_argument("--report", help="write the JSON report here")
     args = p.parse_args(argv)
+    if args.check_activity_day:
+        args.restart_check = True
     if args.bucket_prefix is None:
         args.bucket_prefix = list(DEFAULT_BUCKET_PREFIXES)
     return args
