@@ -118,7 +118,7 @@ cat > "dist/${APP_NAME}.app/Contents/Info.plist" << EOF
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>${VERSION}</string>
+    <string>${BUNDLE_VERSION}</string>
     <key>CFBundleVersion</key>
     <string>${BUNDLE_VERSION}</string>
     <key>NSAppleEventsUsageDescription</key>

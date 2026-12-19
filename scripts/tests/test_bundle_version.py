@@ -140,3 +140,11 @@ def test_build_app_tauri_uses_numeric_cf_bundle_version():
     assert 'bundle_version.py" "$VERSION"' in script
     assert "<key>CFBundleVersion</key>\n    <string>${BUNDLE_VERSION}</string>" in script
     assert "<key>CFBundleVersion</key>\n    <string>${VERSION}</string>" not in script
+
+
+def test_build_app_tauri_short_version_is_numeric_too():
+    # aw.spec derives CFBundleShortVersionString from the numeric version, so
+    # the Tauri bundle must not leave the raw tag (e.g. 0.14.0b5) in that key.
+    script = (ROOT / "scripts" / "package" / "build_app_tauri.sh").read_text()
+    assert "<key>CFBundleShortVersionString</key>\n    <string>${BUNDLE_VERSION}</string>" in script
+    assert "<key>CFBundleShortVersionString</key>\n    <string>${VERSION}</string>" not in script
