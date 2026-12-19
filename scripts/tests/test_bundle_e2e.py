@@ -1870,6 +1870,9 @@ class H(BaseHTTPRequestHandler):
             body = {"version": "v0.0.0", "testing": False}
         elif path == "/api/0/export":
             self.record("GET")
+            if n == 1 and os.environ.get("FAKE_AW_EXPORT_ERROR"):
+                self.send_error(500)
+                return
             body = {"buckets": {b: {"events": rows} for b, rows in events.items()}}
             if n == 2 and os.environ.get("FAKE_AW_DROP_EXPORTED_AFK"):
                 body["buckets"].pop("aw-watcher-afk_journey-e2e", None)
@@ -2150,16 +2153,18 @@ def test_activity_day_requires_fresh_standard_linux_install(tmp_path, monkeypatc
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="activity day requires a standard Linux profile")
-@pytest.mark.parametrize("lose_export", [False, True])
-def test_activity_day_seeds_once_and_reads_both_launches(tmp_path, monkeypatch, lose_export):
+@pytest.mark.parametrize("fault", [None, "lose-export", "http-error", "silent-watcher"])
+def test_activity_day_seeds_once_and_reads_both_launches(tmp_path, monkeypatch, fault):
     entry = tmp_path / "bundle" / "aw-qt"
     entry.parent.mkdir()
     entry.write_text(f"#!{sys.executable}\n{FAKE_SERVER}")
     entry.chmod(0o755)
     port = _free_port()
     monkeypatch.setenv("FAKE_AW_PORT", str(port))
-    if lose_export:
+    if fault == "lose-export":
         monkeypatch.setenv("FAKE_AW_DROP_EXPORTED_AFK", "1")
+    if fault == "http-error":
+        monkeypatch.setenv("FAKE_AW_EXPORT_ERROR", "1")
     work = tmp_path / "work"
     renders = []
 
@@ -2176,6 +2181,21 @@ def test_activity_day_seeds_once_and_reads_both_launches(tmp_path, monkeypatch, 
         "--restart-module-wait", "1", "--startup-timeout", "10", "--shutdown-timeout", "5",
         "--workdir", str(work),
     ])
+    if fault == "silent-watcher":
+        args.drive_windows = 10
+        monkeypatch.setattr(e2e, "drive_windows_x11", lambda titles, dwell, rounds=2: [
+            {"title": titles[0], "at": 0}, {"title": titles[1], "at": 10}, {"title": None, "at": 20}
+        ])
+
+        def poll(base, bucket, log, check):
+            assert bucket == "aw-watcher-window_h"
+            if (work / "home" / "starts").read_text() == "1":
+                return [], []
+            assert log[1]["title"].startswith("aw-e2e-restart-")
+            return [], check([], log)
+
+        monkeypatch.setattr(e2e, "poll_checked_events", poll)
+
     report = e2e.run(args)
     assert [launch for launch, _ in renders] == ["1", "2"], report
     assert renders[0][1] != renders[1][1]
@@ -2188,8 +2208,20 @@ def test_activity_day_seeds_once_and_reads_both_launches(tmp_path, monkeypatch, 
         "1 GET /api/0/export",
         "2 GET /api/0/export",
     ]
-    assert report["activity_day"]["failures"] == []
-    expected = ["raw export differs from the seeded events for aw-watcher-afk_journey-e2e"] if lose_export else []
-    assert report["restart"]["activity_day"]["failures"] == expected
-    assert report["failures"] == expected
-    assert report["passed"] == (not lose_export)
+    first = report["activity_day"]
+    second = report["restart"]["activity_day"]
+    if fault == "http-error":
+        assert first["browser"] == "chrome"
+        assert "HTTP Error 500" in first["export_failures"][0]
+        assert report["failures"] == first["export_failures"]
+        assert second["failures"] == []
+    elif fault == "silent-watcher":
+        assert not first["failures"] and not second["failures"]
+        assert "aw-e2e-restart-" in report["restart"]["activity"]["failures"][0]
+        assert report["failures"] == report["restart"]["activity"]["failures"]
+    else:
+        expected = ["raw export differs from the seeded events for aw-watcher-afk_journey-e2e"] if fault else []
+        assert first["failures"] == []
+        assert second["failures"] == expected
+        assert report["failures"] == expected
+    assert report["passed"] == (fault is None)

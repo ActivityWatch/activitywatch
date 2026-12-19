@@ -729,7 +729,12 @@ def check_activity_export(export: dict) -> List[str]:
 def activity_day_check(base: str, workdir: Path) -> Dict[str, object]:
     """Read both surfaces without reseeding, including on the second launch."""
     report = web_ui_check(base.removesuffix("/api/0"), [], workdir, activity_day=True)
-    failures = check_activity_export(get_json(f"{base}/export", timeout=30))
+    # An export failure must not discard the completed browser check or prevent a restart.
+    try:
+        failures = check_activity_export(get_json(f"{base}/export", timeout=30))
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        failures = [f"could not read Activity export: {exc}"]
+    report["export_failures"] = failures
     report["failures"].extend(failures)  # type: ignore[union-attr]
     return report
 
@@ -1089,14 +1094,20 @@ def check_window_events(
 
 
 def window_activity(
-    base: str, buckets: Dict[str, List[str]], dwell: float, edition: str = "standard", app: str = "qt"
+    base: str, buckets: Dict[str, List[str]], dwell: float, edition: str = "standard", app: str = "qt",
+    *, after_restart: bool = False,
 ) -> Dict[str, object]:
     """Tier 1: drive window focus changes and check the window bucket saw them."""
     window_ids = buckets.get("aw-watcher-window_") or []
     if not window_ids:
         return {"failures": ["no window bucket to check simulated activity against"]}
     driver = {"darwin": drive_windows_macos, "win32": drive_windows_windows}.get(sys.platform, drive_windows_x11)
-    driver_log = driver((WARMUP_TITLE, *ACTIVITY_TITLES), dwell)
+    if after_restart:
+        # A Tauri watcher can exit 0 immediately after creating its buckets
+        # (ActivityWatch/aw-tauri#370). Old events still pass the persistence check.
+        driver_log = driver((WARMUP_TITLE, f"aw-e2e-restart-{time.time_ns()}"), dwell, rounds=1)
+    else:
+        driver_log = driver((WARMUP_TITLE, *ACTIVITY_TITLES), dwell)
     if driver_log and driver_log[0].get("title") == WARMUP_TITLE:
         driver_log = [{**driver_log[0], "title": None, "warmup": True}, *driver_log[1:]]
 
@@ -1886,6 +1897,12 @@ def restart_check(
             day = activity_day_check(base, log_path.parent / "day-restart")
             result["activity_day"] = day
             failures.extend(day["failures"])  # type: ignore[arg-type]
+            if args.drive_windows:
+                # The pre-seed snapshot excludes the synthetic window bucket.
+                real = matching_buckets(list(before), ["aw-watcher-window_"])
+                fresh = window_activity(base, real, args.drive_windows, after_restart=True)
+                result["activity"] = fresh
+                failures.extend(fresh["failures"])  # type: ignore[arg-type]
     except (urllib.error.URLError, OSError, ValueError) as e:
         failures.append(f"could not read the restarted server: {e}")
     finally:
@@ -2122,15 +2139,18 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
                 try:
                     # Refresh after all drivers: the browser creates its bucket
                     # after the initial AFK/window observation loop.
-                    before_seed = persisted_events(base, sorted(get_json(f"{base}/buckets/")))
+                    snapshot = persisted_events(base, sorted(get_json(f"{base}/buckets/")))
                     # Only real watcher events can satisfy the nonempty restart snapshot.
                     if args.check_activity_day and not failures:
-                        seed_activity_day(base)
-                        day = activity_day_check(base, workdir / "day-first")
-                        report["activity_day"] = day
-                        failures.extend(day["failures"])  # type: ignore[arg-type]
+                        try:
+                            seed_activity_day(base)
+                        except (urllib.error.URLError, OSError, ValueError) as exc:
+                            failures.append(f"could not seed Activity day: {exc}")
+                        else:
+                            day = activity_day_check(base, workdir / "day-first")
+                            report["activity_day"] = day
+                            failures.extend(day["failures"])  # type: ignore[arg-type]
                     settle_writes(base, args.restart_settle)
-                    snapshot = before_seed
                 except (urllib.error.URLError, OSError, ValueError) as e:
                     failures.append(f"restart check failed before shutdown: {e}")
             if proc.poll() is not None and (
@@ -2279,7 +2299,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--check-activity-day",
         action="store_true",
         help="seed 20 minutes in a fresh standard Linux profile and check the bundled Activity chart "
-        "and raw export before and after restart (implies --restart-check, needs Chromium)",
+        "and raw export before and after restart (implies --restart-check, needs Chromium). "
+        "With --drive-windows also require a new window event after restart.",
     )
     p.add_argument(
         "--restart-check",
