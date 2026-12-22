@@ -27,8 +27,7 @@
 	url = https://github.com/activitywatch/aw-tauri
 [submodule "awatcher"]
 	path = awatcher
-	url = https://github.com/ErikBjare/awatcher
-	branch = fix/retry-unavailable-watcher
+	url = https://github.com/2e3s/awatcher
 [submodule "aw-notify"]
 	path = aw-notify
 	url = https://github.com/ActivityWatch/aw-notify-rs.git

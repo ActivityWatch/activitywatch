@@ -178,11 +178,8 @@ endif
 # ------
 #
 # Pulls the latest version, updates all the submodules, then runs `make build`.
-# `git submodule sync` first: a checkout that initialized a submodule under its
-# old URL keeps that URL in .git/config, so updating would use the wrong remote.
 update:
 	git pull
-	git submodule sync --recursive
 	git submodule update --init --recursive
 	make build
 
@@ -190,7 +187,6 @@ update:
 # is authoritative for the server revision, so align the top-level server
 # submodule with it after updating everything else.
 update-submodules:
-	git submodule sync --recursive
 	git submodule update --init --remote
 	git submodule foreach 'git submodule update --init --recursive'
 	$(MAKE) sync-tauri-server
