@@ -2003,6 +2003,38 @@ jobs:
           done < e2e-artifacts.txt
           exit "$status"
 
+      - name: Inject faults (nightly)
+        # The same bundle with an empty desktop, late modules and frozen
+        # processes: it must record again once the fault clears. A new random
+        # seed each night (in the report; replay it with --seed), and no
+        # retries. Schedule only, so it never holds up a PR or a release.
+        if: ${{ !cancelled() && github.event_name == 'schedule' && runner.os == 'Linux' }}
+        env:
+          APP: ${{ matrix.app }}
+        run: |
+          set -euo pipefail
+          # Standard edition only, one format per app: the timing of the
+          # modules does not depend on the archive they came in.
+          if [[ "$APP" == tauri ]]; then
+            pattern='activitywatch-tauri-v*-linux-*.AppImage'
+          else
+            pattern='activitywatch-v*-linux-*.zip'
+          fi
+          find dist -path '*/updater/*' -prune -o -type f -name "$pattern" -print | sort > fault-artifacts.txt
+          if [[ ! -s fault-artifacts.txt ]]; then
+            echo "::notice::no $APP artifact matching $pattern under dist/; this leg was not built on this run"
+            exit 0
+          fi
+          status=0
+          while IFS= read -r a; do
+            name="faults-$(basename "$a")"
+            echo "::group::$name"
+            python3 scripts/e2e/bundle_faults.py "$a" --app "$APP" \
+              --workdir "e2e/$name" --report "e2e/$name.json" < /dev/null || status=1
+            echo "::endgroup::"
+          done < fault-artifacts.txt
+          exit "$status"
+
       - name: Show macOS crash reports
         if: failure() && runner.os == 'macOS'
         run: |
@@ -2026,9 +2058,11 @@ jobs:
           path: |
             e2e/*.json
             e2e/*/entrypoint-output.log
+            e2e/faults-*/*/entrypoint-output.log
             e2e/*/entrypoint-restart-output.log
             e2e/*/browser-output.log
             e2e/*/home/**/*.log
+            e2e/faults-*/*/home/**/*.log
             e2e/crash-reports/*
           if-no-files-found: warn
 
