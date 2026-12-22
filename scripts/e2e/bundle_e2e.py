@@ -267,6 +267,9 @@ def unpack(artifact: Path, dest: Path) -> Path:
     if artifact.is_dir():
         return artifact
     dest.mkdir(parents=True, exist_ok=True)
+    if any(dest.iterdir()):
+        # Extraction only adds or overwrites, so a module dropped from this build would still launch.
+        raise SetupError(f"{dest} is not empty; use a fresh --workdir")
     if name.endswith(".zip"):
         _extract_zip(artifact, dest)
         return dest

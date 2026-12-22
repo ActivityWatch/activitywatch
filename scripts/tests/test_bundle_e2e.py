@@ -555,6 +555,41 @@ def test_reused_research_workdir_writes_fresh_setup_report(tmp_path, monkeypatch
     assert e2e.snapshot_standard_dirs(home) == before
 
 
+def test_reused_workdir_cannot_launch_a_module_dropped_from_the_bundle(tmp_path, monkeypatch):
+    import json
+
+    archive = tmp_path / "activitywatch-v0.14.3-linux-x86_64.zip"
+    workdir = tmp_path / "work"
+    module = workdir / "unpacked" / "activitywatch" / "aw-server" / "aw-server"
+    report_path = tmp_path / "report.json"
+
+    def build(*names):
+        with zipfile.ZipFile(archive, "w") as zf:
+            for name in names:
+                info = zipfile.ZipInfo(name)
+                info.external_attr = (stat.S_IFREG | 0o755) << 16
+                zf.writestr(info, "#!/bin/sh\n")
+
+    module_at_launch = []
+
+    def fake_launch(*args, **kwargs):
+        module_at_launch.append(module.is_file())
+        raise e2e.SetupError("stop at launch")
+
+    monkeypatch.setattr(e2e, "port_in_use", lambda port: False)
+    monkeypatch.setattr(e2e.shutil, "which", lambda command: None)  # stdlib extraction, as on Windows
+    monkeypatch.setattr(e2e, "launch", fake_launch)
+    argv = [str(archive), "--workdir", str(workdir), "--report", str(report_path)]
+    build("activitywatch/aw-qt", "activitywatch/aw-server/aw-server")
+    e2e.main(argv)
+    build("activitywatch/aw-qt")
+
+    assert e2e.main(argv) == 2
+    assert module_at_launch == [True]  # the second run never reached launch
+    assert "fresh --workdir" in json.loads(report_path.read_text())["setup_error"]
+    assert module.is_file()  # the first run's files are left in place
+
+
 def test_standard_install_writes_are_reported(tmp_path):
     e2e.seed_standard_install(tmp_path, platform="darwin")
     server = tmp_path / "Library" / "Application Support" / "activitywatch" / "aw-server"
