@@ -271,7 +271,10 @@ def check_recovery(base: str, title: str, within: float) -> Dict[str, object]:
                     if took[kind] is None and any(
                         recorded(recent_events(base, b, focused), focused, want) for b in found[prefix]
                     ):
-                        took[kind] = round(time.time() - cleared, 1)
+                        # A poll that began in time can still end too late.
+                        elapsed = time.time() - cleared
+                        if elapsed <= within:
+                            took[kind] = round(elapsed, 1)
             except READ_ERRORS:
                 continue  # still recovering; the deadline decides
     return {

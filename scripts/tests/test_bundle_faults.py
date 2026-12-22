@@ -82,11 +82,13 @@ def test_frozen_stops_a_process_and_continues_it_even_on_error():
             time.sleep(0.01)
         return state() in wanted
 
+    def fail_while_frozen():
+        with faults.frozen([proc.pid]):
+            assert wait_for("T")
+            raise RuntimeError
+
     try:
-        with pytest.raises(RuntimeError):
-            with faults.frozen([proc.pid]):
-                assert wait_for("T")
-                raise RuntimeError
+        pytest.raises(RuntimeError, fail_while_frozen)
         assert wait_for("SR")
     finally:
         proc.kill()
@@ -138,9 +140,17 @@ def test_both_watchers_must_record_again(monkeypatch):
         return [event(since, 5, "title")] if "window" in bucket else []
 
     fake_desktop(monkeypatch, ["aw-watcher-window_h", "aw-watcher-afk_h"], events)
-    result = faults.check_recovery("http://x", "title", 0.1)
+    result = faults.check_recovery("http://x", "title", 0.4)
     assert result["recovered_after_s"]["window"] is not None
     assert result["failures"] == ["no new afk events within 0s"]
+
+
+def test_events_seen_after_the_deadline_are_too_late(monkeypatch):
+    fake_desktop(monkeypatch, ["aw-watcher-window_h", "aw-watcher-afk_h"], lambda b, since: [event(since, 5, "title")])
+    monkeypatch.setattr(faults.e2e, "_burst_x11", lambda seconds: time.sleep(0.2))
+    result = faults.check_recovery("http://x", "title", 0.1)
+    assert result["recovered_after_s"] == {"window": None, "afk": None}
+    assert len(result["failures"]) == 2
 
 
 def test_recovery_survives_a_server_that_is_still_coming_back(monkeypatch):
