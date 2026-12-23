@@ -111,6 +111,14 @@ It is up to you as user to collect as much as you want, or as little as you want
 
 Screenshots of v0.14.0 with demo data (generated with `make screenshots`). Find more, including dark mode, Android, and how it has evolved over the versions, on [the website](https://activitywatch.net/screenshots/).
 
+## Installation & Usage
+
+Get it for Windows, macOS, Linux and Android on the [downloads page](https://activitywatch.net/downloads/).
+
+For instructions on how to get started, please see the [guide in the documentation](https://docs.activitywatch.net/en/latest/getting-started.html).
+
+Interested in building from source? [There's a guide for that too](https://docs.activitywatch.net/en/latest/installing-from-source.html).
+
 ## How to cite ActivityWatch
 
 If you use ActivityWatch in your research, please cite it. This helps us track
@@ -136,14 +144,6 @@ Ready-to-paste BibTeX for your methods section:
 If you publish a paper that uses ActivityWatch, we would love to hear about it —
 please let us know on [the forum](https://forum.activitywatch.net/).
 
-
-## Installation & Usage
-
-Downloads are available on the [releases page](https://github.com/ActivityWatch/activitywatch/releases).
-
-For instructions on how to get started, please see the [guide in the documentation](https://docs.activitywatch.net/en/latest/getting-started.html).
-
-Interested in building from source? [There's a guide for that too](https://docs.activitywatch.net/en/latest/installing-from-source.html).
 
 ## Is this yet another time tracker?
 
@@ -172,13 +172,13 @@ We have a plan to address all of these and we're well on our way. See the table 
 
 |               | User owns data     | GUI                | Sync                       | Open Source        |
 | ------------- |:------------------:|:------------------:|:--------------------------:|:------------------:|
-| ActivityWatch | :white_check_mark: | :white_check_mark: | [WIP][sync], decentralized | :white_check_mark: |
+| ActivityWatch | :white_check_mark: | :white_check_mark: | [Decentralized][sync]      | :white_check_mark: |
 | [Selfspy]       | :white_check_mark: | :x:                | :x:                        | :white_check_mark: |
 | [ulogme]        | :white_check_mark: | :white_check_mark: | :x:                        | :white_check_mark: |
 | [RescueTime]    | :x:                | :white_check_mark: | Centralized                | :x:                |
 | [WakaTime]      | :x:                | :white_check_mark: | Centralized                | Clients            |
 
-[sync]: https://github.com/ActivityWatch/activitywatch/issues/35
+[sync]: https://docs.activitywatch.net/en/latest/syncing.html
 [Selfspy]: https://github.com/selfspy/selfspy
 [ulogme]: https://github.com/karpathy/ulogme
 [RescueTime]: https://www.rescuetime.com/
@@ -192,7 +192,7 @@ We have a plan to address all of these and we're well on our way. See the table 
 | ActivityWatch | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |:x:                  |
 | Selfspy       | :white_check_mark: | :white_check_mark: | :white_check_mark: | :x:                |:x:                  |
 | ulogme        | :x:                | :white_check_mark: | :white_check_mark: | :x:                |:x:                  |
-| RescueTime    | :white_check_mark: | :white_check_mark: | :white_check_mark: | :white_check_mark: |Limited functionality|
+| RescueTime    | :white_check_mark: | :white_check_mark: | :x:                | :white_check_mark: |Limited functionality|
 
 ##### Tracking
 
