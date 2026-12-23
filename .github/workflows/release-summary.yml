@@ -22,7 +22,7 @@ jobs:
     timeout-minutes: 5
     steps:
       # On a release event the default is the tag, which can be older than the summary.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
       - name: Add missing summaries
@@ -30,6 +30,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           shopt -s nullglob
+          failed=0
           tags=$(gh release list --limit 200 --json tagName --jq '.[].tagName')
           for file in release-notes/v*.md; do
             tag=$(basename "$file" .md)
@@ -44,7 +45,8 @@ jobs:
             fi
             if ! grep -q '^# Installation' old.md; then
               echo "::error::$tag: no '# Installation' heading to put the summary above"
-              exit 1
+              failed=1
+              continue
             fi
             awk -v summary="$file" '
               /^# Installation/ && !done { while ((getline line < summary) > 0) print line; print ""; done = 1 }
@@ -53,3 +55,4 @@ jobs:
             gh release edit "$tag" --notes-file new.md
             echo "$tag: summary added"
           done
+          exit "$failed"
