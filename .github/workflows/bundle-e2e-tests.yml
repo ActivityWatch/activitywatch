@@ -5,6 +5,7 @@ on:
       - 'scripts/e2e/**'
       - 'scripts/package/package-appimage.sh'
       - 'scripts/tests/test_bundle_e2e.py'
+      - 'scripts/tests/test_bundle_faults.py'
       - 'scripts/tests/test_release_assets.py'
       - '.github/workflows/release.yml'
       - '.github/workflows/bundle-e2e-tests.yml'
@@ -14,6 +15,7 @@ on:
       - 'scripts/e2e/**'
       - 'scripts/package/package-appimage.sh'
       - 'scripts/tests/test_bundle_e2e.py'
+      - 'scripts/tests/test_bundle_faults.py'
       - 'scripts/tests/test_release_assets.py'
       - '.github/workflows/release.yml'
       - '.github/workflows/bundle-e2e-tests.yml'
@@ -32,7 +34,7 @@ jobs:
         with:
           python-version: '3.12'  # match the release E2E job; 3.9 resolves to 3.9.13 (no tarfile filters) on macOS/Windows
       - run: pip install pytest pyyaml
-      - run: python3 -m pytest scripts/tests/test_bundle_e2e.py -q
+      - run: python3 -m pytest scripts/tests/test_bundle_e2e.py scripts/tests/test_bundle_faults.py -q
       - name: Test release workflow scripts
         if: runner.os == 'Linux'
         run: python3 -m pytest scripts/tests/test_release_assets.py -q
