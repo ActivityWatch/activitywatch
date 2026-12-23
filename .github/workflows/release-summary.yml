@@ -38,7 +38,11 @@ jobs:
               echo "$tag: no release yet"
               continue
             fi
-            gh release view "$tag" --json body --jq .body > old.md
+            if ! gh release view "$tag" --json body --jq .body > old.md; then
+              echo "::error::$tag: could not read the release page"
+              failed=1
+              continue
+            fi
             if grep -q '^## Summary' old.md; then
               echo "$tag: has a summary already"
               continue
@@ -52,7 +56,11 @@ jobs:
               /^# Installation/ && !done { while ((getline line < summary) > 0) print line; print ""; done = 1 }
               { print }
             ' old.md > new.md
-            gh release edit "$tag" --notes-file new.md
+            if ! gh release edit "$tag" --notes-file new.md; then
+              echo "::error::$tag: could not update the release page"
+              failed=1
+              continue
+            fi
             echo "$tag: summary added"
           done
           exit "$failed"
