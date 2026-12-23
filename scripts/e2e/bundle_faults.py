@@ -54,6 +54,8 @@ import bundle_e2e as e2e  # noqa: E402
 FAULTS = ("empty-desktop", "slow-start", "freeze")
 SERVERS = ("aw-server", "aw-server-rust")
 WATCHERS = ("aw-watcher-afk", "aw-watcher-window", "aw-awatcher")
+# The watchers each app starts in an X11 session.
+SESSION_WATCHERS = {"qt": ("aw-watcher-afk", "aw-watcher-window"), "tauri": ("aw-awatcher",)}
 MAX_EMPTY = 40.0
 MAX_DELAY = 20.0
 MAX_FREEZE = 30.0
@@ -77,7 +79,7 @@ def make_plan(seed: int, fault: str, app: str) -> Dict[str, object]:
         names = WATCHERS if app == "tauri" else (*SERVERS, *WATCHERS)
         return {"delays": {name: round(rng.uniform(0, MAX_DELAY), 1) for name in names}}
     if fault == "freeze":
-        targets = ["aw-tauri", "aw-awatcher"] if app == "tauri" else ["server", *WATCHERS[:2]]
+        targets = ["aw-tauri" if app == "tauri" else "server", *SESSION_WATCHERS[app]]
         rng.shuffle(targets)
         return {"freezes": [{"target": t, "seconds": round(rng.uniform(1, MAX_FREEZE), 1)} for t in targets]}
     raise ValueError(f"unknown fault {fault!r}")
@@ -143,16 +145,33 @@ def frozen(pids: Sequence[int]) -> Iterator[None]:
                 os.kill(pid, signal.SIGCONT)
 
 
-def delay_module(exe: Path, seconds: float) -> None:
+def delay_module(exe: Path, seconds: float) -> Path:
     """Replace `exe` with a script that sleeps, then becomes the real program.
 
-    The real one gets a dotfile name so that module discovery (aw-*) does not
-    list it as a second module.
+    Returns a file that exists once the real program has started: the delay
+    counts from when the app spawns the module, which is later than launch. The
+    real one gets a dotfile name so that module discovery (aw-*) does not list
+    it as a second module.
     """
     real = exe.with_name(f".{exe.name}.real")
+    started = exe.with_name(f".{exe.name}.started")
     exe.rename(real)
-    exe.write_text(f'#!/bin/sh\nsleep {seconds:g}\nexec {shlex.quote(str(real))} "$@"\n', encoding="utf-8")
+    exe.write_text(
+        f"#!/bin/sh\nsleep {seconds:g}\n: > {shlex.quote(str(started))}\n"
+        f'exec {shlex.quote(str(real))} "$@"\n',
+        encoding="utf-8",
+    )
     exe.chmod(0o755)
+    return started
+
+
+def wait_for_files(paths: Sequence[Path], timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while not all(p.exists() for p in paths):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+    return True
 
 
 def module_executables(root: Path, names: Sequence[str]) -> Dict[str, Path]:
@@ -339,8 +358,7 @@ def run_fault(
         modules = module_executables(root, list(delays))
         if delays and not modules:
             raise e2e.SetupError(f"no modules to delay under {root}")
-        for name, exe in modules.items():
-            delay_module(exe, delays[name])
+        started = {name: delay_module(exe, delays[name]) for name, exe in modules.items()}
         result["delayed"] = sorted(modules)
     else:
         entry = e2e.find_entrypoint(e2e.unpack(artifact, workdir / "unpacked"), app)
@@ -375,7 +393,10 @@ def run_fault(
                     time.sleep(0.5)
                 result["focused_during_fault"] = sorted(t for t in seen if t is not None)
             elif fault == "slow-start":
-                time.sleep(max(0.0, max(delays.values()) - (time.monotonic() - start)))
+                # The fault clears when the last watcher really starts. One that
+                # the app never starts then fails the recovery check below.
+                watchers = [started[w] for w in SESSION_WATCHERS[app] if w in started]
+                result["watchers_started"] = wait_for_files(watchers, timeout)
             else:
                 # Freeze a bundle that works, or the fault proves nothing.
                 healthy = check_recovery(base, f"{title}-before", args.recover_within)
@@ -403,6 +424,9 @@ def run_fault(
                 failures.extend(check_steady(base))
             if proc.poll() is not None:
                 failures.append(f"entry point exited with {proc.returncode}")
+        except (e2e.SetupError, subprocess.SubprocessError) as e:
+            # The display let us down. Keep what earlier freezes already found.
+            result["setup_error"] = str(e)
         except READ_ERRORS as e:
             failures.append(f"could not read the server: {e}")
         finally:

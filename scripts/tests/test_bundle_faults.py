@@ -7,6 +7,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -60,11 +61,13 @@ def test_a_delayed_module_starts_late_with_its_own_arguments(tmp_path):
     exe.write_text('#!/bin/sh\nprintf "%s|" "$@"\n')
     exe.chmod(0o755)
     assert faults.module_executables(tmp_path, ["aw-watcher-afk"]) == {"aw-watcher-afk": exe}
-    faults.delay_module(exe, 0.5)
+    started = faults.delay_module(exe, 0.5)
+    assert not faults.wait_for_files([started], 0.1)
     start = time.monotonic()
     out = subprocess.run([str(exe), "--port", "a b"], capture_output=True, text=True, check=True).stdout
     assert out == "--port|a b|"
     assert time.monotonic() - start >= 0.5
+    assert faults.wait_for_files([started], 0)
     # Discovery globs aw-*; the real program must not look like a second module.
     assert [p.name for p in exe.parent.glob("aw-*")] == ["aw-watcher-afk"]
 
@@ -186,6 +189,37 @@ def test_exit_code_and_report(monkeypatch, tmp_path, failures, code):
     data = json.loads(report.read_text())
     assert data["seed"] == 5 and data["passed"] is (code == 0)
     assert [r["fault"] for r in data["results"]] == list(faults.FAULTS)
+
+
+def test_a_display_error_keeps_failures_from_earlier_freezes(monkeypatch, tmp_path):
+    artifact = tmp_path / "activitywatch-v1-linux-x86_64.zip"
+    artifact.touch()
+    for name in ("check_display", "reset_desktop"):
+        monkeypatch.setattr(faults, name, lambda: None)
+    monkeypatch.setattr(faults, "focused_window", lambda title: contextlib.nullcontext())
+    monkeypatch.setattr(faults, "frozen", lambda pids: contextlib.nullcontext())
+    monkeypatch.setattr(faults, "pids_of", lambda root, target: [1])
+    monkeypatch.setattr(faults, "descendants", lambda root: {})
+    monkeypatch.setattr(faults, "make_plan", lambda *a: {"freezes": [{"target": t, "seconds": 0} for t in ("server", "x")]})
+    for name, value in {
+        "port_in_use": False, "unpack": tmp_path, "find_entrypoint": tmp_path / "aw-qt", "wait_for_server": {},
+        "shutdown": {}, "launch": SimpleNamespace(pid=1, poll=lambda: None),
+    }.items():
+        monkeypatch.setattr(faults.e2e, name, lambda *a, value=value, **k: value)
+    checks = iter([[], ["no new afk events within 30s"]])
+
+    def check_recovery(base, title, within):
+        for failures in checks:
+            return {"recovered_after_s": {}, "failures": failures}
+        raise faults.e2e.SetupError("window never mapped")
+
+    monkeypatch.setattr(faults, "check_recovery", check_recovery)
+    report = tmp_path / "report.json"
+    args = [str(artifact), "--fault", "freeze", "--workdir", str(tmp_path / "w"), "--report", str(report)]
+    assert faults.main(args) == 1
+    result = json.loads(report.read_text())["results"][0]
+    assert result["failures"] == ["after freezing server for 0s: no new afk events within 30s"]
+    assert result["setup_error"] == "window never mapped"
 
 
 @pytest.mark.parametrize("found,code", [([], 2), (["no new afk events"], 1)])
