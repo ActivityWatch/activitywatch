@@ -38,12 +38,19 @@ jobs:
               echo "$tag: no release yet"
               continue
             fi
+            # The heading is how a later run sees that the page is done.
+            if ! head -n 1 "$file" | grep -q '^## Summary'; then
+              echo "::error::$tag: $file must start with '## Summary'"
+              failed=1
+              continue
+            fi
             if ! gh release view "$tag" --json body --jq .body > old.md; then
               echo "::error::$tag: could not read the release page"
               failed=1
               continue
             fi
-            if grep -q '^## Summary' old.md; then
+            # The marker stays when somebody rewords the heading on the page.
+            if grep -qE '^(## Summary|<!-- release-summary -->)' old.md; then
               echo "$tag: has a summary already"
               continue
             fi
@@ -53,7 +60,7 @@ jobs:
               continue
             fi
             awk -v summary="$file" '
-              /^# Installation/ && !done { while ((getline line < summary) > 0) print line; print ""; done = 1 }
+              /^# Installation/ && !done { print "<!-- release-summary -->"; while ((getline line < summary) > 0) print line; print ""; done = 1 }
               { print }
             ' old.md > new.md
             if ! gh release edit "$tag" --notes-file new.md; then
