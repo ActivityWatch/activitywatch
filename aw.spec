@@ -261,6 +261,12 @@ if platform.system() == "Darwin":
             "the macOS bundle will not include it"
         )
     
+    # Qt decides the oldest macOS the app runs on. With that in Info.plist, an older Mac
+    # says so instead of starting an app that crashes at once.
+    from PyQt6.QtCore import PYQT_VERSION
+
+    minimum_macos = "14.0" if PYQT_VERSION >= 0x060C00 else "13.0"
+
     app = BUNDLE(
         *bundle_args,
         name="ActivityWatch.app",
@@ -273,6 +279,7 @@ if platform.system() == "Darwin":
             "NSPrincipalClass": "NSApplication",
             "CFBundleExecutable": "MacOS/aw-qt",
             "CFBundleIconFile": "logo.icns",
+            "LSMinimumSystemVersion": minimum_macos,
             "NSAppleEventsUsageDescription": "Please grant access to use Apple Events",
             # This could be set to a more specific version string (including the commit id, for example)
             "CFBundleVersion": cf_bundle_version(current_release),

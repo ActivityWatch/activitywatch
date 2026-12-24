@@ -547,7 +547,20 @@ jobs:
         # research edition in every row, and standard tags must not upload
         # research artifacts to the standard release.
         research: [false]
+        # macOS 27 crashes on a click on the menu bar icon with every Qt before 6.12
+        # (activitywatch#1324). PyQt6 6.12 needs Python 3.10 or newer, and aw-qt stays
+        # on Qt 6.10 below that. macOS 27 only runs on Apple Silicon, so the Intel leg
+        # keeps Python 3.9 and with it macOS 13.
+        exclude:
+          - os: macos-latest
         include:
+          - os: macos-latest
+            python_version: '3.12'
+            node_version: 22
+            skip_rust: false
+            skip_webui: false
+            experimental: false
+            research: false
           - os: ubuntu-22.04
             python_version: 3.9
             node_version: 22
