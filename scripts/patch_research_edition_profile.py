@@ -102,9 +102,9 @@ WINDOWS_WIX_UPGRADE_CODE_TAURI = "ABF0AB0C-5BA0-4C2C-BF3E-797B2E1913DA"
 LINUX_PACKAGE = "activitywatch-research"
 LINUX_OPT_DIR = f"/opt/{LINUX_PACKAGE}"
 LINUX_DESKTOP_FILENAME = f"{LINUX_PACKAGE}.desktop"
-# Desktop-entry `Icon=` id. Only the AppImage actually installs an icon under
-# this name (`linuxdeploy --icon-filename`); the deb ships none today. Patch
-# both together so they cannot drift apart.
+# Desktop-entry `Icon=` id. The AppImage (`linuxdeploy --icon-filename`) and the
+# deb (hicolor theme) both install an icon under this name. Patch the entry and
+# both installers together so they cannot drift apart.
 LINUX_ICON_ID = LINUX_PACKAGE
 # macOS LaunchAgent label written by aw-qt's own first-run autostart (distinct
 # from the .app bundle id, which the installer/LaunchServices own).
@@ -584,6 +584,14 @@ LINUX_PATCHES_QT: List[Patch] = [
         f"sudo cp $PKGDIR{LINUX_OPT_DIR}/aw-qt.desktop "
         f"$PKGDIR/usr/share/applications/{LINUX_DESKTOP_FILENAME}\n",
         "Exec path plus distinct autostart/menu desktop-entry filename",
+    ),
+    Patch(
+        "scripts/package/package-deb.sh",
+        "sudo install -Dm644 $PKGDIR/opt/activitywatch/media/logo/logo.png \\\n"
+        "    $PKGDIR/usr/share/icons/hicolor/512x512/apps/activitywatch.png\n",
+        f"sudo install -Dm644 $PKGDIR{LINUX_OPT_DIR}/media/logo/logo.png \\\n"
+        f"    $PKGDIR/usr/share/icons/hicolor/512x512/apps/{LINUX_ICON_ID}.png\n",
+        "deb icon under its own id (two packages cannot own the same file)",
     ),
     Patch(
         "aw-qt/resources/aw-qt.desktop",
