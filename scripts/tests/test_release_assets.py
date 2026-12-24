@@ -177,7 +177,9 @@ def test_linux_qt_bundle_legs_require_a_tray():
     display = next(
         s["run"] for s in steps if s.get("name") == "Install a virtual display"
     )
-    assert "openbox stalonetray" in display
+    assert display.index("install -y stalonetray") < display.index(
+        "DISPLAY=:99 stalonetray"
+    )
     assert display.index("DISPLAY=:99 openbox") < display.index(
         "DISPLAY=:99 stalonetray"
     )

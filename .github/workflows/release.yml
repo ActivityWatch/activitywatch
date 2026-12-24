@@ -1815,7 +1815,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb libxcb-cursor0 libxkbcommon-x11-0 libegl1 openbox stalonetray xdotool x11-utils
+          sudo apt-get install -y xvfb libxcb-cursor0 libxkbcommon-x11-0 libegl1 openbox xdotool x11-utils
           # The Tauri AppImage leaves the display-server libs to the host, as
           # every desktop install has them; the runner image does not.
           if [[ "${{ matrix.app }}" == tauri ]]; then
@@ -1829,6 +1829,7 @@ jobs:
           DISPLAY=:99 openbox > /tmp/openbox.log 2>&1 &
           # aw-qt needs an XEmbed tray host, not just a window manager. Without
           # one it opens a modal Systray error instead of initializing the tray.
+          sudo apt-get install -y stalonetray
           DISPLAY=:99 stalonetray > /tmp/stalonetray.log 2>&1 &
           tray_pid=$!
           sleep 2
