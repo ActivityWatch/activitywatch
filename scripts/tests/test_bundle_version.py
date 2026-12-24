@@ -2,6 +2,7 @@
 
 import ast
 import os
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -11,7 +12,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "package"))
 
-from bundle_version import cf_bundle_version, release_version  # noqa: E402
+from bundle_version import cf_bundle_version, oldest_macos, release_version  # noqa: E402
 
 
 def _git(repo, *args):
@@ -82,6 +83,35 @@ def test_cf_bundle_version_is_numeric(version, expected):
     assert cf_bundle_version(version) == expected
 
 
+def _macho(*commands):
+    body = b"".join(struct.pack("<2I", number, 8 + len(rest)) + rest for number, rest in commands)
+    return struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 6, len(commands), len(body), 0, 0) + body
+
+
+BUILT_FOR_14_4 = _macho((0x19, bytes(64)), (0x32, struct.pack("<4I", 1, 0x000E0400, 0x001A0000, 0)))
+
+
+@pytest.mark.parametrize(
+    "content,expected",
+    [
+        (BUILT_FOR_14_4, "14.4"),
+        (_macho((0x24, struct.pack("<2I", 0x000A0E00, 0x000D0000))), "10.14"),
+        (struct.pack(">7I", 0xCAFEBABE, 1, 0x0100000C, 0, 28, len(BUILT_FOR_14_4), 0) + BUILT_FOR_14_4, "14.4"),
+    ],
+    ids=["today", "older tools", "several architectures"],
+)
+def test_oldest_macos_reads_the_header(tmp_path, content, expected):
+    (tmp_path / "QtCore").write_bytes(content)
+    assert oldest_macos(tmp_path / "QtCore") == expected
+
+
+@pytest.mark.parametrize("content", [b"#!/bin/sh" + bytes(40), _macho((0x19, bytes(64)))])
+def test_oldest_macos_does_not_guess(tmp_path, content):
+    (tmp_path / "QtCore").write_bytes(content)
+    with pytest.raises(ValueError):
+        oldest_macos(tmp_path / "QtCore")
+
+
 def test_cf_bundle_version_rejects_garbage():
     with pytest.raises(ValueError):
         cf_bundle_version("fatal: No names found")
@@ -94,7 +124,7 @@ def test_aw_spec_short_and_build_versions_are_numeric(version):
                   and isinstance(node.func, ast.Name) and node.func.id == "BUNDLE")
     values = {kw.arg: eval(compile(ast.Expression(kw.value), "aw.spec", "eval"),
                            {"current_release": version, "cf_bundle_version": cf_bundle_version,
-                            "icon": "logo.icns"})
+                            "icon": "logo.icns", "minimum_macos": "14.4"})
               for kw in bundle.keywords if kw.arg in ("version", "info_plist")}
     assert values["version"] == cf_bundle_version(version)
     assert values["info_plist"]["CFBundleVersion"] == values["version"]

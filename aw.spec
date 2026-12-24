@@ -11,7 +11,7 @@ from pathlib import Path
 # PyInstaller supplies SPECPATH; runpy supplies __file__ in spec tests.
 spec_dir = Path(SPECPATH) if "SPECPATH" in globals() else Path(__file__).resolve().parent
 sys.path.insert(0, str(spec_dir / "scripts" / "package"))
-from bundle_version import cf_bundle_version, release_version
+from bundle_version import cf_bundle_version, oldest_macos, release_version
 
 import aw_core
 import flask_restx
@@ -261,11 +261,11 @@ if platform.system() == "Darwin":
             "the macOS bundle will not include it"
         )
     
-    # Qt decides the oldest macOS the app runs on. With that in Info.plist, an older Mac
-    # says so instead of starting an app that crashes at once.
-    from PyQt6.QtCore import PYQT_VERSION
+    # Qt decides the oldest macOS the app runs on.
+    import PyQt6
 
-    minimum_macos = "14.0" if PYQT_VERSION >= 0x060C00 else "13.0"
+    qt = Path(PyQt6.__file__).parent / "Qt6" / "lib" / "QtCore.framework"
+    minimum_macos = oldest_macos(qt / "Versions" / "A" / "QtCore")
 
     app = BUNDLE(
         *bundle_args,
