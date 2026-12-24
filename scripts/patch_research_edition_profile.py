@@ -127,12 +127,21 @@ class Patch:
     new: str
     why: str
     counts: tuple[int, ...] = (1,)
+    #: Source that already does what this patch would. When ``old`` is gone and
+    #: this appears exactly once, the patch is skipped instead of failing, so the
+    #: patcher holds on both sides of an upstream change. Any other drift fails.
+    upstream_form: str = ""
 
 
 # --- profile fallbacks ------------------------------------------------------
 
 _PY_FALLBACK = "        return TESTING_PROFILE if testing else DEFAULT_PROFILE\n"
 _PY_FALLBACK_NEW = "        return TESTING_PROFILE if testing else BUILD_PROFILE\n"
+# ActivityWatch/aw-server#267: resolve_profile(None) reads AW_PROFILE, so it
+# reaches the build profile through profile_from_env's patched fallbacks.
+_PY_FALLBACK_VIA_ENV = (
+    "        return TESTING_PROFILE if testing else profile_from_env()\n"
+)
 
 
 def _python_profile_patches(path: str) -> List[Patch]:
@@ -158,6 +167,7 @@ def _python_profile_patches(path: str) -> List[Patch]:
             "    if profile is None:\n" + _PY_FALLBACK,
             "    if profile is None:\n" + _PY_FALLBACK_NEW,
             "resolve_profile(None) falls back to the build profile",
+            upstream_form="    if profile is None:\n" + _PY_FALLBACK_VIA_ENV,
         ),
         Patch(
             path,
@@ -760,6 +770,13 @@ def apply_patches(
                     "patch a tree twice"
                 )
             occurrences = text.count(patch.old)
+            if (
+                occurrences == 0
+                and patch.upstream_form
+                and text.count(patch.upstream_form) == 1
+            ):
+                applied.append(f"{rel_path}: {patch.why} (already upstream)")
+                continue
             if occurrences not in patch.counts:
                 expected = (
                     "exactly one match"
