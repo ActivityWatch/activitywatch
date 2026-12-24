@@ -2212,11 +2212,6 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
         failures.extend(restart["failures"])  # type: ignore[arg-type]
         if "setup_error" in restart:
             report["setup_error"] = restart["setup_error"]
-        again = restart.get("shutdown")
-        if isinstance(again, dict) and again.get("surviving_children"):
-            failures.append(
-                f"{len(again['surviving_children'])} child process(es) survived SIGTERM after the restart"
-            )
 
     # Compared after shutdown (and the restart) so that writes on exit, and a
     # second start's legacy import, count too.

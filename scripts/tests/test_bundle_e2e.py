@@ -2039,6 +2039,36 @@ def test_restart_check_reads_back_the_first_runs_events(tmp_path, monkeypatch, l
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="script entry point")
+def test_restart_with_surviving_children_reports_one_failure(tmp_path, monkeypatch):
+    entry = tmp_path / "bundle" / "activitywatch" / "aw-qt"
+    entry.parent.mkdir(parents=True)
+    entry.write_text(f"#!{sys.executable}\n{FAKE_SERVER}")
+    entry.chmod(0o755)
+    port = _free_port()
+    monkeypatch.setenv("FAKE_AW_PORT", str(port))
+    real_shutdown = e2e.shutdown
+    calls = []
+
+    def shutdown_with_orphan_after_restart(*a, **kw):
+        result = real_shutdown(*a, **kw)
+        calls.append(result)
+        if len(calls) == 2:  # the restart leg
+            result["surviving_children"] = {999999: "aw-watcher-afk"}
+        return result
+
+    monkeypatch.setattr(e2e, "shutdown", shutdown_with_orphan_after_restart)
+    args = e2e.parse_args(
+        [str(tmp_path / "bundle"), "--app", "qt", "--port", str(port), "--duration", "1", "--interval", "0.5",
+         "--restart-check", "--restart-settle", "0", "--startup-timeout", "10", "--shutdown-timeout", "5",
+         "--workdir", str(tmp_path / "work")]
+    )
+    report = e2e.run(args)
+    assert len(calls) == 2, report
+    survived = [f for f in report["failures"] if "survived SIGTERM" in f]
+    assert survived == ["1 child process(es) survived SIGTERM to the entry point after the restart"], report["failures"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="script entry point")
 def test_malformed_tier1_json_keeps_report_and_shutdown(tmp_path, monkeypatch):
     import json
 
