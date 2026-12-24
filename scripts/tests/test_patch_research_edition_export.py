@@ -121,6 +121,42 @@ def test_json_export_is_sanitized_before_headers_with_409(tmp_path: Path):
     assert "spawn_export_stream" not in responder
 
 
+def test_date_range_reaches_the_sanitized_export(tmp_path: Path):
+    # aw-server-rust#857: the JSON exports take start and end. If the patch
+    # dropped them, "export these three days" would export everything.
+    util_src = UTIL_SRC
+    for (_, old, _, _), (_, new, _, _) in zip(
+        patcher.UTIL_EDITS, patcher.UTIL_EDITS_WITH_DATES
+    ):
+        util_src = util_src.replace(old, new)
+    assert util_src.count("start: Option<DateTime<Utc>>") == 3  # struct, new, CSV
+    root = _write_tree(tmp_path, util_src, MOD_SRC)
+
+    patcher.patch_tree(root)
+
+    util = _util(root)
+    for marker in (patcher.MARKER, patcher.STRUCT_MARKER, patcher.CSV_MARKER):
+        assert util.count(marker) == 1, marker
+    helper = _fn_body(util, "fn research_sanitized_export(")
+    assert "datastore.export_to_file(bucket_id, start, end, staging)?" in helper
+    new = _fn_body(util, "impl BucketsExportRocket {")
+    assert "research_sanitized_export(datastore, bucket_id, start, end)?" in new
+    assert "spawn_export_stream(self.datastore" not in util
+
+    patcher.patch_tree(root)  # idempotent
+    assert _util(root) == util
+
+
+def test_patch_fails_closed_when_only_half_the_export_takes_dates(tmp_path: Path):
+    dated = patcher.UTIL_EDITS_WITH_DATES
+    for i in (0, 1):
+        util = UTIL_SRC.replace(patcher.UTIL_EDITS[i][1], dated[i][1])
+        root = _write_tree(tmp_path / str(i), util, MOD_SRC)
+        with pytest.raises(ValueError, match="insertion point, found 0"):
+            patcher.patch_tree(root)
+        assert _util(root) == util
+
+
 def test_csv_export_returns_403(tmp_path: Path):
     root = _write_tree(tmp_path, UTIL_SRC, MOD_SRC)
     patcher.patch_tree(root)
@@ -218,7 +254,7 @@ def test_live_tree_is_patchable_or_already_patched():
     util = root / ENDPOINTS / "util.rs"
     if not util.is_file():
         pytest.skip("aw-server-rust not checked out")
-    checks = [(util, patcher.UTIL_EDITS)] + [
+    checks = [(util, patcher.util_edits(util.read_text(encoding="utf-8")))] + [
         (root / "aw-server-rust" / relative, edits)
         for relative, edits in patcher.TEST_EDITS
     ]
