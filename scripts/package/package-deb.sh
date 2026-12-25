@@ -52,6 +52,9 @@ mkdir -p $PKGDIR/usr/share/applications
 # complicated that it's easier to just dump move and sed.
 cp ./scripts/package/deb/control $PKGDIR/DEBIAN/control
 sed -i "s/SCRIPT_VERSION_HERE/${DEB_VERSION}/" $PKGDIR/DEBIAN/control
+# The bundled libraries come from the build host, so they need its glibc or newer.
+GLIBC_VERSION="$(getconf GNU_LIBC_VERSION | cut -d' ' -f2)"
+sed -i "s/GLIBC_VERSION_HERE/${GLIBC_VERSION}/" $PKGDIR/DEBIAN/control
 
 # Verify the file content
 cat $PKGDIR/DEBIAN/control
