@@ -69,6 +69,8 @@ sudo chown -R root:root $PKGDIR
 sudo sed -i 's!Exec=aw-qt!Exec=/opt/activitywatch/aw-qt!' $PKGDIR/opt/activitywatch/aw-qt.desktop
 sudo cp $PKGDIR/opt/activitywatch/aw-qt.desktop $PKGDIR/etc/xdg/autostart/
 sudo cp $PKGDIR/opt/activitywatch/aw-qt.desktop $PKGDIR/usr/share/applications/
+# Without this list, dpkg overwrites the user's changes in /etc on every upgrade.
+(cd "$PKGDIR" && find etc -type f -printf '/%p\n') | sudo tee "$PKGDIR/DEBIAN/conffiles"
 
 dpkg-deb --build $PKGDIR
 sudo mv activitywatch_${VERSION_NUM}.deb dist/activitywatch${EDITION}-${VERSION}-linux-x86_64.deb

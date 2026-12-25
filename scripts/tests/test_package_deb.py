@@ -135,6 +135,14 @@ def test_upgrade_from_legacy_beta(tmp_path: Path, tag: str) -> None:
     assert cmp.returncode == 0, f"legacy 0.14.4b1 should upgrade to {version}"
 
 
+def test_autostart_entry_is_a_conffile(tmp_path: Path) -> None:
+    root = make_tree(tmp_path, "v0.14.0")
+    result = run_package_deb(tmp_path, root)
+    assert result.returncode == 0, result.stderr
+    conffiles = root / "activitywatch_0.14.0" / "DEBIAN" / "conffiles"
+    assert conffiles.read_text() == "/etc/xdg/autostart/aw-qt.desktop\n"
+
+
 @pytest.mark.parametrize(
     "tag",
     ["v0.14.0 *", "v0.14.0/../../victim", "v0.14.0\nother", "v0.14.0;other", "v"],
