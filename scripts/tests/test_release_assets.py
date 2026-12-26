@@ -1,5 +1,6 @@
 """The release job must publish bundles only, not the e2e reports it downloads."""
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -68,6 +69,14 @@ def test_extension_browser_log_is_uploaded():
     steps = workflow["jobs"]["e2e-tier0"]["steps"]
     upload = next(step for step in steps if step.get("name") == "Upload E2E reports and logs")
     assert "e2e/*/browser-output.log" in upload["with"]["path"].splitlines()
+
+
+def test_failed_log_upload_does_not_fail_the_bundle_check():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+    steps = {step.get("name"): step for step in workflow["jobs"]["e2e-tier0"]["steps"]}
+    assert steps["Upload E2E reports and logs"]["continue-on-error"] is True
+    # The boot check itself still decides the job.
+    assert "continue-on-error" not in steps["Boot each bundle"]
 
 
 def test_linux_qt_selects_zip_and_both_appimage_flavours(tmp_path):
@@ -168,3 +177,52 @@ def test_apprun_edits_trigger_the_harness_tests():
     triggers = workflow.get("on", workflow.get(True))  # PyYAML's YAML 1.1 'on'
     for event in ("pull_request", "push"):
         assert "scripts/package/package-appimage.sh" in triggers[event]["paths"]
+
+
+def test_linux_qt_bundle_legs_require_a_tray():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+    steps = workflow["jobs"]["e2e-tier0"]["steps"]
+    display = next(
+        s["run"] for s in steps if s.get("name") == "Install a virtual display"
+    )
+    assert display.index("install -y stalonetray") < display.index(
+        "DISPLAY=:99 stalonetray"
+    )
+    assert display.index("DISPLAY=:99 openbox") < display.index(
+        "DISPLAY=:99 stalonetray"
+    )
+    assert 'kill -0 "$tray_pid"' in display
+    boot = next(s["run"] for s in steps if s.get("name") == "Boot each bundle")
+    # Execute the caller's actual Bash array setup for PR and Tier 1 legs.
+    # Tray validation is separate from Tier 1: even Tier 0 installer legs
+    # must initialize the tray, and it must not enable extension driving.
+    assert '${tray[@]+"${tray[@]}"}' in boot
+    setup = boot[boot.index("tray=()") : boot.index("# On a tag every bundled server")]
+    for event, ref in [
+        ("pull_request", "refs/pull/1/merge"),
+        ("schedule", "refs/heads/master"),
+        ("push", "refs/tags/v0.14.4"),
+    ]:
+        for os_name, app in [
+            ("Linux", "qt"),
+            ("Linux", "tauri"),
+            ("Windows", "qt"),
+            ("macOS", "qt"),
+        ]:
+            env = dict(
+                os.environ,
+                GITHUB_EVENT_NAME=event,
+                GITHUB_REF=ref,
+                RUNNER_OS=os_name,
+                APP=app,
+            )
+            result = subprocess.run(
+                ["bash", "-c", setup + '\nprintf "%s\\n" "${tray[@]}"'],
+                env=env,
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            assert ("--require-qt-tray" in result.stdout.splitlines()) == (
+                os_name == "Linux" and app == "qt"
+            )

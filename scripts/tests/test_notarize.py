@@ -2,6 +2,7 @@
 
 import importlib.util
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -22,7 +23,7 @@ def _run(
     tmp_path, *, tools=True, submit_output="status: Accepted",
     dmg_output="status: Accepted", stapler_rc=0, with_app=True, with_dmg=True,
     bundle="ActivityWatch", use_make=False, legacy_only=False,
-    script=SCRIPT, export_bundle=True,
+    script=SCRIPT, export_bundle=True, target=None,
 ):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -79,9 +80,9 @@ exit 0
         (work / "scripts/notarize.sh").symlink_to(SCRIPT)
         # Pass APP_BUNDLE as a make variable, not an already-exported environment variable.
         env.pop("APP_BUNDLE")
-        command = ["make", "-f", str(ROOT / "Makefile"), "dist/notarize", f"APP_BUNDLE={bundle}"]
+        command = ["make", "-f", str(ROOT / "Makefile"), f"dist/notarize{f'-{target}' if target else ''}", f"APP_BUNDLE={bundle}"]
     else:
-        command = ["bash", str(script)]
+        command = ["bash", str(script), *([target] if target else [])]
     return subprocess.run(command, cwd=work, env=env, capture_output=True, text=True, timeout=3)
 
 
@@ -158,8 +159,63 @@ def test_patched_research_script_default_and_override(tmp_path, target, export_b
     ]
 
 
+@pytest.mark.parametrize("use_make", [False, True])
+@pytest.mark.parametrize("target,submitted", [("app", "app.zip"), ("dmg", "dmg")])
+def test_one_artifact_is_notarized_without_the_other(tmp_path, use_make, target, submitted):
+    """The app is notarized before the DMG that will contain it exists."""
+    res = _run(
+        tmp_path, target=target, use_make=use_make,
+        with_app=target == "app", with_dmg=target == "dmg",
+    )
+    assert res.returncode == 0, res.stderr
+    assert (tmp_path / "submissions").read_text().splitlines() == [f"dist/ActivityWatch.{submitted}"]
+
+
+@pytest.mark.parametrize("target", ["app", "dmg"])
+def test_missing_requested_artifact_fails_build(tmp_path, target):
+    res = _run(tmp_path, target=target, with_app=target != "app", with_dmg=target != "dmg")
+    assert res.returncode != 0, res.stdout
+    assert f"dist/ActivityWatch.{target}" in res.stderr
+
+
+def test_unknown_target_fails_build(tmp_path):
+    res = _run(tmp_path, target="zip")
+    assert res.returncode != 0
+    assert not (tmp_path / "submissions").exists()
+
+
+def test_release_workflow_staples_app_before_packing_dmg():
+    workflow = (ROOT / ".github/workflows/release.yml").read_text()
+    steps = re.findall(r'make "?dist/(notarize-app|notarize-dmg|\$\{BUNDLE\}\.(?:app|dmg))', workflow)
+    assert steps == ["${BUNDLE}.app", "notarize-app", "${BUNDLE}.dmg", "notarize-dmg"] * 2
+
+
+@pytest.mark.parametrize("tauri", ["true", "false"])
+def test_building_dmg_keeps_the_stapled_app(tmp_path, tauri):
+    """The app is a prerequisite of the DMG; rebuilding it would drop the ticket."""
+    icon = tmp_path / "aw-qt/media/logo/logo.icns"
+    icon.parent.mkdir(parents=True)
+    (icon.parent / "logo.png").write_text("png")
+    icon.write_text("icns")
+    app = tmp_path / "dist/ActivityWatch.app"
+    command = [
+        "make", "-n", "-f", str(ROOT / "Makefile"), "dist/ActivityWatch.dmg", f"TAURI_BUILD={tauri}",
+    ]
+
+    def plan():
+        res = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=10)
+        assert res.returncode == 0, res.stderr
+        return res.stdout
+
+    builder = "build_app_tauri.sh" if tauri == "true" else "pyinstaller --clean"
+    assert builder in plan()  # without an app, the DMG target builds it
+    app.mkdir(parents=True)
+    assert builder not in plan()
+    assert "dmgbuild -s" in plan()
+
+
 def test_release_workflow_passes_bundle_to_notarization():
     workflow = (ROOT / ".github/workflows/release.yml").read_text()
     calls = [line.strip() for line in workflow.splitlines() if "make dist/notarize" in line]
-    assert len(calls) == 2
+    assert len(calls) == 4
     assert all('APP_BUNDLE="${BUNDLE}"' in line for line in calls)

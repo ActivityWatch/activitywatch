@@ -52,6 +52,9 @@ mkdir -p $PKGDIR/usr/share/applications
 # complicated that it's easier to just dump move and sed.
 cp ./scripts/package/deb/control $PKGDIR/DEBIAN/control
 sed -i "s/SCRIPT_VERSION_HERE/${DEB_VERSION}/" $PKGDIR/DEBIAN/control
+# The bundled libraries come from the build host, so they need its glibc or newer.
+GLIBC_VERSION="$(getconf GNU_LIBC_VERSION | cut -d' ' -f2)"
+sed -i "s/GLIBC_VERSION_HERE/${GLIBC_VERSION}/" $PKGDIR/DEBIAN/control
 
 # Verify the file content
 cat $PKGDIR/DEBIAN/control
@@ -69,6 +72,12 @@ sudo chown -R root:root $PKGDIR
 sudo sed -i 's!Exec=aw-qt!Exec=/opt/activitywatch/aw-qt!' $PKGDIR/opt/activitywatch/aw-qt.desktop
 sudo cp $PKGDIR/opt/activitywatch/aw-qt.desktop $PKGDIR/etc/xdg/autostart/
 sudo cp $PKGDIR/opt/activitywatch/aw-qt.desktop $PKGDIR/usr/share/applications/
+# Without this list, dpkg overwrites the user's changes in /etc on every upgrade.
+(cd "$PKGDIR" && find etc -type f -printf '/%p\n') | sudo tee "$PKGDIR/DEBIAN/conffiles"
+
+# aw-qt.desktop says Icon=activitywatch: install that icon where menus look for it.
+sudo install -Dm644 $PKGDIR/opt/activitywatch/media/logo/logo.png \
+    $PKGDIR/usr/share/icons/hicolor/512x512/apps/activitywatch.png
 
 dpkg-deb --build $PKGDIR
 sudo mv activitywatch_${VERSION_NUM}.deb dist/activitywatch${EDITION}-${VERSION}-linux-x86_64.deb

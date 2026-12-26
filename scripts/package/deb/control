@@ -1,7 +1,7 @@
 Package: activitywatch
 Architecture: amd64
 Maintainer: Erik Bjäreholt <erik@bjareho.lt>
-Depends: libglib2.0-0, libwayland-client0, libwayland-cursor0, libwayland-egl1
+Depends: libc6 (>= GLIBC_VERSION_HERE), libegl1, libfontconfig1, libfreetype6, libgcc-s1, libgl1, libglib2.0-0, libharfbuzz0b, libssl3, libwayland-client0, libwayland-cursor0, libwayland-egl1, libxcb1
 Priority: optional
 Version: SCRIPT_VERSION_HERE
 Description: Open source time tracker

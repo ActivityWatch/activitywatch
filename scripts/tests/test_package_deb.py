@@ -25,6 +25,7 @@ STUBS = {
     ),
     "apt-get": "#!/bin/bash\nexit 0\n",
     "jdupes": "#!/bin/bash\nexit 0\n",
+    "getconf": '#!/bin/bash\n[[ "$1" == GNU_LIBC_VERSION ]] && echo "glibc 2.35"\n',
     # Record the staged control file and tree, then emit the .deb dpkg-deb
     # would produce (named after the staging directory).
     "dpkg-deb": (
@@ -52,6 +53,8 @@ def make_tree(tmp_path: Path, version: str) -> Path:
     dist.mkdir(parents=True)
     (dist / "aw-qt.desktop").write_text("[Desktop Entry]\nExec=aw-qt\n")
     (dist / "aw-qt").write_text("")
+    (dist / "media" / "logo").mkdir(parents=True)
+    (dist / "media" / "logo" / "logo.png").write_text("")
     bindir = tmp_path / "bin"
     bindir.mkdir()
     for name, content in STUBS.items():
@@ -102,6 +105,15 @@ def test_control_version(tmp_path: Path, tag: str, expected: str) -> None:
     assert (root / "dist" / f"activitywatch-{name}-linux-x86_64.deb").exists()
 
 
+def test_depends_on_the_build_host_glibc(tmp_path: Path) -> None:
+    root = make_tree(tmp_path, "v0.14.0")
+    result = run_package_deb(tmp_path, root)
+    assert result.returncode == 0, result.stderr
+    control = (root / "activitywatch_0.14.0.control").read_text()
+    assert "Depends: libc6 (>= 2.35), " in control
+    assert "_HERE" not in control
+
+
 @pytest.mark.skipif(shutil.which("dpkg") is None, reason="needs dpkg")
 @pytest.mark.parametrize(
     ("older", "newer"),
@@ -135,6 +147,14 @@ def test_upgrade_from_legacy_beta(tmp_path: Path, tag: str) -> None:
     assert cmp.returncode == 0, f"legacy 0.14.4b1 should upgrade to {version}"
 
 
+def test_autostart_entry_is_a_conffile(tmp_path: Path) -> None:
+    root = make_tree(tmp_path, "v0.14.0")
+    result = run_package_deb(tmp_path, root)
+    assert result.returncode == 0, result.stderr
+    conffiles = root / "activitywatch_0.14.0" / "DEBIAN" / "conffiles"
+    assert conffiles.read_text() == "/etc/xdg/autostart/aw-qt.desktop\n"
+
+
 @pytest.mark.parametrize(
     "tag",
     ["v0.14.0 *", "v0.14.0/../../victim", "v0.14.0\nother", "v0.14.0;other", "v"],
@@ -164,3 +184,11 @@ def test_rebuild_drops_stale_files(tmp_path: Path) -> None:
     files = (root / "activitywatch_0.14.0.files").read_text()
     assert "removed-module" not in files
     assert "./opt/activitywatch/aw-qt" in files
+
+
+def test_icon_is_installed_where_menus_look(tmp_path: Path) -> None:
+    root = make_tree(tmp_path, "v0.14.0")
+    result = run_package_deb(tmp_path, root)
+    assert result.returncode == 0, result.stderr
+    files = (root / "activitywatch_0.14.0.files").read_text().splitlines()
+    assert "./usr/share/icons/hicolor/512x512/apps/activitywatch.png" in files

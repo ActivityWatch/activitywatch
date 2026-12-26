@@ -1,9 +1,18 @@
 #!/bin/bash
+# Usage: notarize.sh [app|dmg]   (default: both)
+# Notarize and staple the app before packing the DMG, or the copy inside the DMG has
+# no ticket of its own (#1643).
 # Exit non-zero whenever notarization or stapling fails, so CI goes red (#1575 item 3).
+
+target=${1:-all}
+case "$target" in
+    all|app|dmg) ;;
+    *) echo "ERROR: unknown target '$target' (expected app or dmg)" >&2; exit 2 ;;
+esac
 
 applemail=$APPLE_EMAIL # Email address used for Apple ID
 password=$APPLE_PASSWORD # See apps-specific password https://support.apple.com/en-us/HT204397
-teamid=$APPLE_TEAMID # Team idenitifer (if single developer, then set to developer identifier)
+teamid=$APPLE_TEAMID # Team identifier (if single developer, then set to developer identifier)
 # Name of the keychain profile to use. Must not contain spaces: APPLE_PERSONALID
 # holds the full codesign identity ("Developer ID Application: ..."), so use the
 # team ID instead.
@@ -14,11 +23,11 @@ app="dist/${APP_BUNDLE}.app"
 dmg="dist/${APP_BUNDLE}.dmg"
 
 # A requested notarization must never silently skip the expected artifacts.
-if [ ! -d "$app" ]; then
+if [ "$target" != dmg ] && [ ! -d "$app" ]; then
     echo "ERROR: $app not found (expected .app bundle directory)" >&2
     exit 1
 fi
-if [ ! -f "$dmg" ]; then
+if [ "$target" != app ] && [ ! -f "$dmg" ]; then
     echo "ERROR: $dmg not found (expected disk image)" >&2
     exit 1
 fi
@@ -66,21 +75,17 @@ if ! xcrun notarytool >/dev/null 2>&1; then
 fi
 notarization_method=run_notarytool
 
-if test -d "$app"; then
+if [ "$target" != dmg ]; then
     echo "Notarizing: $app"
     zip=$app.zip
     # Turn the app into a zip file that notarization will accept
     ditto -c -k --keepParent "$app" "$zip"
     $notarization_method "$zip" || { echo "Notarization failed for $zip" >&2; exit 1; }
     run_stapler "$app" || { echo "Stapling failed for $app" >&2; exit 1; }
-else
-    echo "Skipping: $app (expected .app bundle directory)"
 fi
 
-if test -f "$dmg"; then
+if [ "$target" != app ]; then
     echo "Notarizing: $dmg"
     $notarization_method "$dmg" || { echo "Notarization failed for $dmg" >&2; exit 1; }
     run_stapler "$dmg" || { echo "Stapling failed for $dmg" >&2; exit 1; }
-else
-    echo "Skipping: $dmg"
 fi

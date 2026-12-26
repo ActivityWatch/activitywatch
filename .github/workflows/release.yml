@@ -49,6 +49,13 @@ on:
   pull_request:
     branches: [master]
 
+# A new push to a pull request cancels the runs of the version before. On master
+# a running build finishes and only the newest waiting one is kept. Tags,
+# schedules and manual runs never cancel each other or wait for each other.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref == 'refs/heads/master' && 'master') || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: write
   actions: read
@@ -464,6 +471,11 @@ jobs:
           cp aw-qt/aw_qt/config.py "$RUNNER_TEMP/aw_qt_config.py"
           python3 scripts/patch_research_edition_awqt.py "$RUNNER_TEMP/aw_qt_config.py"
 
+      # Both patchers also run against the pinned submodules, so a bump that
+      # moves an anchor fails here instead of in a research release.
+      - name: Test research export and awatcher patchers
+        run: python3 -m pytest scripts/tests/test_patch_research_edition_export.py scripts/tests/test_patch_research_edition_awatcher.py -q
+
       # Research bundles ship only aw-server-rust (the sanitized server): a
       # bundled Python aw-server would be startable from aw-qt's tray menu.
       - name: Test research bundles leave out the Python aw-server
@@ -495,6 +507,9 @@ jobs:
 
       - name: Test Debian package version and staging
         run: python3 -m pytest scripts/tests/test_package_deb.py -q
+
+      - name: Test AppImage packaging script
+        run: python3 -m pytest scripts/tests/test_package_appimage.py -q
 
   build-qt:
     name: Build Qt artifacts (${{ matrix.os }}${{ (matrix.research || (github.event_name == 'workflow_dispatch' && inputs.edition == 'research') || endsWith(github.ref_name, '-research')) && ', research' || '' }})${{ needs.nightly-submodules.outputs.latest == 'true' && ' [latest submodules]' || '' }}
@@ -670,7 +685,7 @@ jobs:
 
       - name: Set up Rust
         if: ${{ !matrix.skip_rust }}
-        uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         id: toolchain
         with:
           toolchain: stable
@@ -718,7 +733,10 @@ jobs:
             libxi-dev \
             libxrandr-dev \
             libxrender-dev \
-            libxkbcommon-dev
+            libxkbcommon-dev \
+            libxcb-cursor0
+          # PyInstaller only bundles what the build host has. Qt 6.5+ can't start
+          # without libxcb-cursor, and Mint and Ubuntu don't install it by default.
 
       - name: Install dependencies
         run: |
@@ -734,6 +752,8 @@ jobs:
           # Participants' machines must resume tracking after reboots without
           # setup steps: enable start-at-login on first launch (aw-qt#131).
           python3 scripts/patch_research_edition_awqt.py aw-qt/aw_qt/config.py
+          # aw-awatcher replaces aw-watcher-window on Wayland: same title filter.
+          python3 scripts/patch_research_edition_awatcher.py
 
       # Watchers store buckets as `{client}_{hostname}`. That hostname is a
       # participant identifier on named machines, and /api/0/export copies it
@@ -804,7 +824,7 @@ jobs:
         if: env.AW_RESEARCH_EDITION == 'true' && matrix.skip_rust != true
         run: |
           source venv/bin/activate || source venv/Scripts/activate
-          make --directory=aw-server-rust aw-server SKIP_WEBUI=true
+          make --directory=aw-server-rust aw-server aw-sync SKIP_WEBUI=true
 
       - name: Package
         run: |
@@ -846,16 +866,21 @@ jobs:
           fi
 
           source venv/bin/activate
+
+          # Staple the app before packing it, so the copy in the DMG has its own ticket.
+          if [ "$SIGN_MACOS" = true ]; then
+            make "dist/${BUNDLE}.app" APP_BUNDLE="${BUNDLE}"
+            brew install akeru-inc/tap/xcnotary
+            xcnotary precheck "dist/${BUNDLE}.app"
+            make dist/notarize-app APP_BUNDLE="${BUNDLE}"
+          fi
+
           make "dist/${BUNDLE}.dmg" APP_BUNDLE="${BUNDLE}"
 
           if [ "$SIGN_MACOS" = true ]; then
             codesign --force --verbose --timestamp -s "${APPLE_PERSONALID}" "dist/${BUNDLE}.dmg"
-
-            brew install akeru-inc/tap/xcnotary
-            xcnotary precheck "dist/${BUNDLE}.app"
             xcnotary precheck "dist/${BUNDLE}.dmg"
-
-            make dist/notarize APP_BUNDLE="${BUNDLE}"
+            make dist/notarize-dmg APP_BUNDLE="${BUNDLE}"
           fi
           EDITION=""
           if [[ "$AW_RESEARCH_EDITION" == "true" ]]; then EDITION="-research"; fi
@@ -1041,7 +1066,7 @@ jobs:
           node-version: ${{ matrix.node_version }}
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         id: toolchain
         with:
           toolchain: stable
@@ -1085,6 +1110,7 @@ jobs:
             libXrender-devel \
             libxcb-devel \
             libxkbcommon-devel \
+            xcb-util-cursor \
             openssl-devel \
             kernel-headers \
             gcc \
@@ -1115,6 +1141,8 @@ jobs:
           # Participants' machines must resume tracking after reboots without
           # setup steps: enable start-at-login on first launch (aw-qt#131).
           python3 scripts/patch_research_edition_awqt.py aw-qt/aw_qt/config.py
+          # aw-awatcher replaces aw-watcher-window on Wayland: same title filter.
+          python3 scripts/patch_research_edition_awatcher.py
 
       - name: Patch research edition export hostname sanitizer
         if: env.AW_RESEARCH_EDITION == 'true'
@@ -1168,7 +1196,7 @@ jobs:
         if: env.AW_RESEARCH_EDITION == 'true'
         run: |
           source venv/bin/activate
-          make --directory=aw-server-rust aw-server SKIP_WEBUI=true
+          make --directory=aw-server-rust aw-server aw-sync SKIP_WEBUI=true
 
       - name: Package
         run: |
@@ -1352,7 +1380,7 @@ jobs:
       # toolchain that is already present is a no-op.
       - name: Set up Rust for the nightly relock
         if: needs.nightly-submodules.outputs.latest == 'true'
-        uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
 
@@ -1378,7 +1406,7 @@ jobs:
 
       - name: Set up Rust
         if: ${{ !matrix.skip_rust }}
-        uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         id: toolchain
         with:
           toolchain: stable
@@ -1435,7 +1463,10 @@ jobs:
 
       - name: Patch research edition defaults
         if: env.AW_RESEARCH_EDITION == 'true'
-        run: python3 scripts/patch_research_edition_config.py aw-watcher-window/aw_watcher_window/config.py
+        run: |
+          python3 scripts/patch_research_edition_config.py aw-watcher-window/aw_watcher_window/config.py
+          # aw-tauri records with aw-awatcher on Linux: same title filter.
+          python3 scripts/patch_research_edition_awatcher.py
 
       # Watchers store buckets as `{client}_{hostname}`. That hostname is a
       # participant identifier on named machines, and /api/0/export copies it
@@ -1443,7 +1474,9 @@ jobs:
       # must not change; this patch is Research-only and fail-closed.
       - name: Patch research edition export hostname sanitizer
         if: env.AW_RESEARCH_EDITION == 'true'
-        run: python3 scripts/patch_research_edition_export.py
+        # --tauri also points aw-tauri's Cargo.toml at the patched submodule;
+        # otherwise it compiles the unpatched server from its Cargo.lock.
+        run: python3 scripts/patch_research_edition_export.py --tauri
 
       # The watcher keeps approved app names and replaces browser titles with a
       # study category. This preset maps both representations into the study
@@ -1559,6 +1592,16 @@ jobs:
           command: |
             set -e
             source venv/bin/activate || source venv/Scripts/activate
+            if [ "${{ matrix.skip_rust }}" != true ]; then
+              # `make build` staged the unpatched aw-sync on Linux.
+              make --directory=aw-server-rust aw-sync SKIP_WEBUI=true
+              if [ -d aw-tauri/src-tauri/modules ]; then
+                # Same choice as both Makefiles: RELEASE=false (PR builds) is a debug build.
+                targetdir=release
+                if [ "${RELEASE:-}" = false ]; then targetdir=debug; fi
+                cp "aw-server-rust/target/$targetdir/aw-sync" aw-tauri/src-tauri/modules/aw-sync
+              fi
+            fi
             make --directory=aw-tauri build
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets[env.AW_RESEARCH_EDITION == 'true' && 'TAURI_SIGNING_PRIVATE_KEY_RESEARCH' || 'TAURI_SIGNING_PRIVATE_KEY'] }}
@@ -1636,16 +1679,21 @@ jobs:
           fi
 
           source venv/bin/activate
+
+          # Staple the app before packing it, so the copy in the DMG has its own ticket.
+          if [ "$SIGN_MACOS" = true ]; then
+            make "dist/${BUNDLE}.app" APP_BUNDLE="${BUNDLE}"
+            brew install akeru-inc/tap/xcnotary
+            xcnotary precheck "dist/${BUNDLE}.app"
+            make dist/notarize-app APP_BUNDLE="${BUNDLE}"
+          fi
+
           make "dist/${BUNDLE}.dmg" APP_BUNDLE="${BUNDLE}"
 
           if [ "$SIGN_MACOS" = true ]; then
             codesign --force --verbose --timestamp -s "${APPLE_PERSONALID}" "dist/${BUNDLE}.dmg"
-
-            brew install akeru-inc/tap/xcnotary
-            xcnotary precheck "dist/${BUNDLE}.app"
             xcnotary precheck "dist/${BUNDLE}.dmg"
-
-            make dist/notarize APP_BUNDLE="${BUNDLE}"
+            make dist/notarize-dmg APP_BUNDLE="${BUNDLE}"
           fi
           EDITION=""
           if [[ "$AW_RESEARCH_EDITION" == "true" ]]; then EDITION="-research"; fi
@@ -1815,7 +1863,8 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb libxcb-cursor0 libxkbcommon-x11-0 libegl1 openbox xdotool x11-utils
+          # No libxcb-cursor0 here: users don't have it either, the bundle must bring it.
+          sudo apt-get install -y xvfb libxkbcommon-x11-0 libegl1 openbox xdotool x11-utils
           # The Tauri AppImage leaves the display-server libs to the host, as
           # every desktop install has them; the runner image does not.
           if [[ "${{ matrix.app }}" == tauri ]]; then
@@ -1827,6 +1876,13 @@ jobs:
           Xvfb :99 -screen 0 1280x800x24 +extension MIT-SCREEN-SAVER > /tmp/xvfb.log 2>&1 &
           sleep 2
           DISPLAY=:99 openbox > /tmp/openbox.log 2>&1 &
+          # aw-qt needs an XEmbed tray host, not just a window manager. Without
+          # one it opens a modal Systray error instead of initializing the tray.
+          sudo apt-get install -y stalonetray
+          DISPLAY=:99 stalonetray > /tmp/stalonetray.log 2>&1 &
+          tray_pid=$!
+          sleep 2
+          kill -0 "$tray_pid" || { cat /tmp/stalonetray.log; exit 1; }
           echo "DISPLAY=:99" >> "$GITHUB_ENV"
 
       - name: Install the Linux ARM browser
@@ -1953,6 +2009,10 @@ jobs:
           # Every Tier 1 leg then restarts the app and requires every watcher
           # event recorded before shutdown back (data lost or a database broken
           # on exit; Windows force-kills, so this also covers a hard stop).
+          tray=()
+          if [[ "$RUNNER_OS" == Linux && "$APP" == qt ]]; then
+            tray=(--require-qt-tray)
+          fi
           tier1=()
           if [[ "$TIER1_ENABLED" == true ]]; then
             if [[ "$RUNNER_OS" == macOS && "$APP" == tauri ]]; then
@@ -1992,7 +2052,7 @@ jobs:
             if [[ ${#t1[@]} -gt 0 && -n "${AW_E2E_WEB_EXTENSION:-}" && "$name" != *research* ]]; then
               t1+=(--drive-web-extension "$AW_E2E_WEB_EXTENSION")
             fi
-            python3 scripts/e2e/bundle_e2e.py "$a" --app "$APP" ${t1[@]+"${t1[@]}"} ${version[@]+"${version[@]}"} \
+            python3 scripts/e2e/bundle_e2e.py "$a" --app "$APP" ${tray[@]+"${tray[@]}"} ${t1[@]+"${t1[@]}"} ${version[@]+"${version[@]}"} \
               --workdir "e2e/$name" --report "e2e/$name.json" < /dev/null || status=1
             if [[ "$name" == *.deb ]]; then
               # Standard and research debs share a package name; apt would treat
@@ -2001,6 +2061,38 @@ jobs:
             fi
             echo "::endgroup::"
           done < e2e-artifacts.txt
+          exit "$status"
+
+      - name: Inject faults (nightly)
+        # The same bundle with an empty desktop, late modules and frozen
+        # processes: it must record again once the fault clears. A new random
+        # seed each night (in the report; replay it with --seed), and no
+        # retries. Schedule only, so it never holds up a PR or a release.
+        if: ${{ !cancelled() && github.event_name == 'schedule' && runner.os == 'Linux' }}
+        env:
+          APP: ${{ matrix.app }}
+        run: |
+          set -euo pipefail
+          # Standard edition only, one format per app: the timing of the
+          # modules does not depend on the archive they came in.
+          if [[ "$APP" == tauri ]]; then
+            pattern='activitywatch-tauri-v*-linux-*.AppImage'
+          else
+            pattern='activitywatch-v*-linux-*.zip'
+          fi
+          find dist -path '*/updater/*' -prune -o -type f -name "$pattern" -print | sort > fault-artifacts.txt
+          if [[ ! -s fault-artifacts.txt ]]; then
+            echo "::notice::no $APP artifact matching $pattern under dist/; this leg was not built on this run"
+            exit 0
+          fi
+          status=0
+          while IFS= read -r a; do
+            name="faults-$(basename "$a")"
+            echo "::group::$name"
+            python3 scripts/e2e/bundle_faults.py "$a" --app "$APP" \
+              --workdir "e2e/$name" --report "e2e/$name.json" < /dev/null || status=1
+            echo "::endgroup::"
+          done < fault-artifacts.txt
           exit "$status"
 
       - name: Show macOS crash reports
@@ -2020,17 +2112,106 @@ jobs:
 
       - name: Upload E2E reports and logs
         if: always()
+        # Diagnostics only. The release job needs this job to succeed, so an
+        # artifact-service error here must not block bundles that passed.
+        continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: e2e-tier0-${{ matrix.leg || matrix.os }}-${{ matrix.app }}
           path: |
             e2e/*.json
             e2e/*/entrypoint-output.log
+            e2e/faults-*/*/entrypoint-output.log
             e2e/*/entrypoint-restart-output.log
             e2e/*/browser-output.log
             e2e/*/home/**/*.log
+            e2e/faults-*/*/home/**/*.log
             e2e/crash-reports/*
           if-no-files-found: warn
+          # The harness points XDG_CACHE_HOME/XDG_DATA_HOME into home/.cache and
+          # home/.local/share, so Linux watcher logs live under hidden directories,
+          # which upload-artifact skips by default.
+          include-hidden-files: true
+
+  e2e-distribution-switch:
+    # Same home folder, first the classic app, then the Tauri app and back
+    # (scripts/e2e/bundle_e2e.py --switch-to): the history has to survive
+    # both switches, one server may listen, and at most one autostart entry
+    # may exist. Nightly and with `ci:full` only; `release` does not wait for
+    # it, so a first red run costs a look, not a release.
+    name: Bundle E2E distribution switch (Linux, qt <-> tauri)${{ needs.nightly-submodules.outputs.latest == 'true' && ' [latest submodules]' || '' }}
+    needs: [nightly-submodules, build-qt, build-tauri]
+    if: >-
+      !cancelled()
+      && needs.build-qt.result == 'success'
+      && needs.build-tauri.result == 'success'
+      && (github.event_name == 'schedule'
+        || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download the Linux Qt zip and the Linux Tauri AppImage
+        uses: actions/download-artifact@v8
+        with:
+          pattern: builds-*ubuntu-2[24].04-py*
+          path: dist
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install a virtual display
+        run: |
+          sudo apt-get update
+          # No libxcb-cursor0: users don't have it either, the bundle must bring it.
+          sudo apt-get install -y xvfb libxkbcommon-x11-0 libegl1 openbox xdotool x11-utils stalonetray \
+            libwayland-server0 libwayland-client0 libwayland-cursor0 libwayland-egl1 libgbm1
+          Xvfb :99 -screen 0 1280x800x24 +extension MIT-SCREEN-SAVER > /tmp/xvfb.log 2>&1 &
+          sleep 2
+          DISPLAY=:99 openbox > /tmp/openbox.log 2>&1 &
+          DISPLAY=:99 stalonetray > /tmp/stalonetray.log 2>&1 &
+          tray_pid=$!
+          sleep 2
+          kill -0 "$tray_pid" || { cat /tmp/stalonetray.log; exit 1; }
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+
+      - name: Switch between the two apps in one home folder
+        run: |
+          set -euo pipefail
+          qt=$(find dist -path '*/updater/*' -prune -o -type f -name 'activitywatch-v*-linux-*.zip' -print | sort | head -1)
+          tauri=$(find dist -path '*/updater/*' -prune -o -type f -name 'activitywatch-tauri-v*-linux-*.AppImage' -print | sort | head -1)
+          if [[ -z "$qt" || -z "$tauri" ]]; then
+            echo "::error::need both the Qt zip ($qt) and the Tauri AppImage ($tauri)"
+            find dist -type f | sort
+            exit 1
+          fi
+          mkdir -p e2e
+          # Both directions, as users do them. Window and AFK driving gives
+          # the first run history that has to be there after each switch.
+          status=0
+          python3 scripts/e2e/bundle_e2e.py "$qt" --app qt --require-qt-tray \
+            --drive-windows 10 --drive-afk 20 --switch-to "$tauri" --switch-app tauri \
+            --workdir e2e/qt-to-tauri --report e2e/qt-to-tauri.json < /dev/null || status=1
+          python3 scripts/e2e/bundle_e2e.py "$tauri" --app tauri \
+            --drive-windows 10 --drive-afk 20 --switch-to "$qt" --switch-app qt \
+            --workdir e2e/tauri-to-qt --report e2e/tauri-to-qt.json < /dev/null || status=1
+          exit "$status"
+
+      - name: Upload e2e reports and logs
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-distribution-switch
+          path: |
+            e2e/*.json
+            e2e/*/entrypoint-output.log
+            e2e/*/entrypoint-*output.log
+            e2e/*/home/**/*.log
+          if-no-files-found: warn
+          include-hidden-files: true
 
   release-notes:
     name: Generate release notes
@@ -2070,19 +2251,10 @@ jobs:
         if: endsWith(github.ref_name, '-research')
         run: |
           # check-version-format-action cannot parse research-suffixed tags,
-          # so derive the range end from the tag name directly. Research
-          # releases are never stable.
-          LAST_RELEASE=$(STABLE_ONLY=false ./scripts/get_latest_release.sh)
-          # get_latest_release.sh only matches standard tags; use git describe
-          # to find the topologically nearest ancestral research release.
-          # Excluding the current tag also ignores newer or unrelated lineages.
-          prev_research=$(git describe --tags --abbrev=0 \
-            --match '*-research' --exclude "${GITHUB_REF_NAME}" \
-            "${GITHUB_REF_NAME}" 2>/dev/null || true)
-          if [ -n "$LAST_RELEASE" ] && [ -n "$prev_research" ] && \
-             git merge-base --is-ancestor "$LAST_RELEASE" "$prev_research"; then
-            LAST_RELEASE="$prev_research"
-          fi
+          # so derive the range end from the tag name directly. A stable
+          # research tag starts from the last stable research tag; see the
+          # script for the prerelease rule.
+          LAST_RELEASE=$(./scripts/get_previous_research_release.sh "${GITHUB_REF_NAME}")
           ./scripts/build_changelog.py --range "$LAST_RELEASE...${GITHUB_REF_NAME}"
 
       - name: Rename
@@ -2218,7 +2390,7 @@ jobs:
           cat "dist/${MANIFEST}"
 
       - name: Release
-        uses: softprops/action-gh-release@b4309332981a82ec1c5618f44dd2e27cc8bfbfda # v3
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
           draft: true
           # Empty name falls back to the tag name (standard releases unchanged).
