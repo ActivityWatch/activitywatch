@@ -49,6 +49,13 @@ on:
   pull_request:
     branches: [master]
 
+# A new push to a pull request cancels the runs of the version before. On master
+# a running build finishes and only the newest waiting one is kept. Tags,
+# schedules and manual runs never cancel each other or wait for each other.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref == 'refs/heads/master' && 'master') || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: write
   actions: read
