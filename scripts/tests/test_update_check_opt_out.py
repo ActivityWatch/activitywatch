@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -57,6 +59,21 @@ def test_qt_merges_existing_settings_without_dropping_other_keys(tmp_path: Path)
     assert data["newReleaseCheckData"]["isEnabled"] is False
     assert data["newReleaseCheckData"]["timesChecked"] == 3
     assert data["newReleaseCheckData"]["nextCheckTime"] == "2026-01-01T00:00:00.000Z"
+
+
+def test_ps1_replaces_non_object_release_check_data(tmp_path: Path):
+    powershell = shutil.which("powershell.exe") or shutil.which("pwsh")
+    if not powershell:
+        pytest.skip("PowerShell is not installed")
+    settings = tmp_path / opt_out.QT_SETTINGS_REL
+    settings.parent.mkdir(parents=True)
+    settings.write_text('{"theme":"dark","newReleaseCheckData":"old"}', encoding="utf-8")
+    subprocess.run(
+        [powershell, "-NoProfile", "-File", PS1, "-Bundle", "qt", "-LocalAppData", tmp_path],
+        check=True,
+    )
+    data = json.loads(settings.read_text(encoding="utf-8"))
+    assert data == {"theme": "dark", "newReleaseCheckData": opt_out.NEW_RELEASE_CHECK}
 
 
 def test_qt_cli(tmp_path: Path):
