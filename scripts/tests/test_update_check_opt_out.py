@@ -254,6 +254,38 @@ def test_tauri_inline_updates_table_without_check_gets_one(tmp_path: Path):
     assert "updates = { check = false, interval = 5 }" in text
 
 
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (
+            "port = 5600\nupdates.check = true # notify\nupdates.interval = 5\n",
+            "port = 5600\nupdates.check = false # notify\nupdates.interval = 5\n",
+        ),
+        ("updates . check=true", "updates . check=false"),
+        (
+            "updates.interval = 5\n\n[server]\nport = 1\n",
+            "updates.check = false\nupdates.interval = 5\n\n[server]\nport = 1\n",
+        ),
+        # Below a header the key is server.updates.check, a different setting.
+        (
+            "[server]\nupdates.check = true\n",
+            "[server]\nupdates.check = true\n\n[updates]\ncheck = false\n",
+        ),
+    ],
+    ids=("check", "spaces", "check-missing", "other-table"),
+)
+def test_tauri_dotted_updates_keys(tmp_path: Path, before: str, after: str):
+    assert _opt_out_config(tmp_path, before) == after
+
+
+@pytest.mark.parametrize("before", ("on", 1, False, None, [], ["a"]), ids=repr)
+def test_qt_check_data_that_is_no_object_is_replaced(tmp_path: Path, before: object):
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"theme": "dark", "newReleaseCheckData": before}))
+    data = opt_out.apply_qt_settings(settings)
+    assert data == {"theme": "dark", "newReleaseCheckData": opt_out.NEW_RELEASE_CHECK}
+
+
 def test_tauri_crlf_header_with_comment_preserves_line_endings(tmp_path: Path):
     config_dir = tmp_path / "activitywatch" / "aw-tauri"
     config_dir.mkdir(parents=True)
@@ -447,6 +479,11 @@ QT_SETTINGS = {
         ensure_ascii=False,
     ).encode("utf-8"),
     "partial-check-data": b'{"newReleaseCheckData": {"isEnabled": true}}',
+    "check-data-string": b'{"theme": "dark", "newReleaseCheckData": "on"}',
+    "check-data-number": b'{"theme": "dark", "newReleaseCheckData": 1}',
+    "check-data-false": b'{"theme": "dark", "newReleaseCheckData": false}',
+    "check-data-empty-list": b'{"theme": "dark", "newReleaseCheckData": []}',
+    "check-data-list": b'{"theme": "dark", "newReleaseCheckData": [{"isEnabled": true}]}',
 }
 
 
@@ -484,6 +521,10 @@ TAURI_CONFIGS = {
     "inline-table": "updates = { check = true, interval = 5 }\n",
     "inline-table-check-missing": "updates = { interval = 5 }\n",
     "inline-table-empty": "updates = {}\n",
+    "dotted": "port = 5600\r\nupdates.check = true # notify\r\nupdates.interval = 5\r\n",
+    "dotted-spaces": "updates . check=true",
+    "dotted-check-missing": "port = 1\nupdates.interval = 5\n\n[server]\nport = 1\n",
+    "dotted-in-other-table": "[server]\nupdates.check = true\n",
     "broken-header": "[updates]\n[broken\ncheck = true\n",
     "array-of-tables": "[updates]\n\n[[updates.servers]]\ncheck = true\n",
     "non-ascii": "# Bj\u00e4reholt \u65e5\u672c\n[updates]\ncheck = true\n",

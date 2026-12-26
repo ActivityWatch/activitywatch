@@ -133,10 +133,23 @@ function Apply-TauriOptOut([string]$Dir) {
                 }
             }
         } else {
-            if ($text.Length -gt 0 -and -not $text.EndsWith("`n")) {
-                $text += "`n"
+            # Dotted keys (updates.check = true) define the table too, but only above
+            # the first table header: below one they belong to that table.
+            $nxt = [regex]::Match($text, "(?im)^[ \t]*\[\[?[ \t]*[A-Za-z0-9_.-]+[ \t]*\]")
+            $root = if ($nxt.Success) { $text.Substring(0, $nxt.Index) } else { $text }
+            $check = [regex]::Match($root, "(?m)^[ \t]*updates[ \t]*\.[ \t]*check[ \t]*=[ \t]*(true|false)\b")
+            $dotted = [regex]::Match($root, "(?m)^[ \t]*updates[ \t]*\.")
+            if ($check.Success) {
+                $value = $check.Groups[1]
+                $text = $text.Substring(0, $value.Index) + "false" + $text.Substring($value.Index + $value.Length)
+            } elseif ($dotted.Success) {
+                $text = $text.Insert($dotted.Index, "updates.check = false`n")
+            } else {
+                if ($text.Length -gt 0 -and -not $text.EndsWith("`n")) {
+                    $text += "`n"
+                }
+                $text += "`n[updates]`ncheck = false`n"
             }
-            $text += "`n[updates]`ncheck = false`n"
         }
     }
     Write-Utf8NoBom $configPath $text

@@ -43,6 +43,10 @@ _UPDATES_HEADER = re.compile(
     r"(?im)^[ \t]*\[[ \t]*updates[ \t]*\][ \t]*(?:#[^\r\n]*)?\r?$"
 )
 _UPDATES_INLINE = re.compile(r"(?im)^[ \t]*updates[ \t]*=[ \t]*\{")
+_UPDATES_DOTTED = re.compile(r"(?m)^[ \t]*updates[ \t]*\.")
+_CHECK_DOTTED = re.compile(
+    r"(?m)^[ \t]*updates[ \t]*\.[ \t]*check[ \t]*=[ \t]*(true|false)\b"
+)
 _CHECK_IN_SECTION = re.compile(r"(?im)^([ \t]*check\s*=\s*)(true|false)\b")
 _CHECK_INLINE = re.compile(r"\b(check[ \t]*=[ \t]*)(true|false)\b")
 _NEXT_TABLE = re.compile(r"(?im)^[ \t]*\[\[?[ \t]*[A-Za-z0-9_.-]+[ \t]*\]")
@@ -91,6 +95,17 @@ def _set_updates_check_false(toml_text: str) -> str:
     inline = _UPDATES_INLINE.search(toml_text)
     if inline:
         return _set_inline_updates_check_false(toml_text, inline)
+    # Dotted keys (updates.check = true) define the table too, but only above the
+    # first table header: below one they belong to that table.
+    first_table = _NEXT_TABLE.search(toml_text)
+    root = toml_text[: first_table.start()] if first_table else toml_text
+    check = _CHECK_DOTTED.search(root)
+    if check:
+        return toml_text[: check.start(1)] + "false" + toml_text[check.end(1) :]
+    dotted = _UPDATES_DOTTED.search(root)
+    if dotted:
+        at = dotted.start()
+        return toml_text[:at] + "updates.check = false\n" + toml_text[at:]
     if toml_text and not toml_text.endswith("\n"):
         toml_text += "\n"
     return toml_text + "\n[updates]\ncheck = false\n"
