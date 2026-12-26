@@ -263,7 +263,19 @@ PROFILE_PATCHES_TAURI: List[Patch] = [
 
 # --- port -------------------------------------------------------------------
 
+# Both bundles ship the aw-sync binary. It reads the port from the research
+# aw-server-rust config.toml, where the port line is commented out by default,
+# so its own fallback decides. With 5600, a participant who starts aw-sync
+# talks to their standard install instead of the research server.
+AW_SYNC_PORT_PATCH = Patch(
+    "aw-server-rust/aw-sync/src/util.rs",
+    "            port: if testing { 5666 } else { 5600 },\n",
+    f"            port: if testing {{ 5666 }} else {{ {RESEARCH_PORT} }},\n",
+    "aw-sync ServerConfig::default_for() port",
+)
+
 PORT_PATCHES_QT: List[Patch] = [
+    AW_SYNC_PORT_PATCH,
     Patch(
         "aw-server/aw_server/config.py",
         'port = "5600"\n',
@@ -330,6 +342,7 @@ PORT_PATCHES_QT: List[Patch] = [
 ]
 
 PORT_PATCHES_TAURI: List[Patch] = [
+    AW_SYNC_PORT_PATCH,
     # aw-tauri embeds aw-server-rust in-process and passes its own config
     # port, so the server crate's default_port() is irrelevant here.
     Patch(

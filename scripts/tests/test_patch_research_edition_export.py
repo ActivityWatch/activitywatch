@@ -213,6 +213,72 @@ def test_patch_fails_closed_without_test_anchor(tmp_path: Path, which):
     assert _util(root) == UTIL_SRC
 
 
+GIT_DEP = '{crate} = {{ git = "https://github.com/ActivityWatch/aw-server-rust.git", branch = "master" }}\n'
+TAURI_MANIFEST = '[dependencies]\nserde = "1"\n' + "".join(
+    GIT_DEP.format(crate=crate) for crate in patcher.TAURI_SERVER_CRATES
+)
+
+
+def _write_tauri_manifest(root: Path, text: str = TAURI_MANIFEST) -> Path:
+    manifest = root / patcher.TAURI_CARGO_TOML
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(text, encoding="utf-8")
+    return manifest
+
+
+def test_tauri_builds_the_patched_submodule(tmp_path: Path):
+    root = _write_tree(tmp_path, UTIL_SRC, MOD_SRC)
+    manifest = _write_tauri_manifest(root)
+
+    patcher.main(["--tauri", str(root)])
+    text = manifest.read_text(encoding="utf-8")
+
+    assert "git =" not in text
+    for crate in patcher.TAURI_SERVER_CRATES:
+        assert f'{crate} = {{ path = "../../aw-server-rust/{crate}" }}\n' in text
+    # The relative path resolves to the tree that was just patched
+    server = (manifest.parent / "../../aw-server-rust/aw-server").resolve()
+    assert (server / "src/endpoints/export_sanitize.rs").is_file()
+
+    patcher.main(["--tauri", str(root)])  # idempotent
+    assert manifest.read_text(encoding="utf-8") == text
+
+
+def test_qt_leaves_the_tauri_manifest_alone(tmp_path: Path):
+    root = _write_tree(tmp_path, UTIL_SRC, MOD_SRC)
+    manifest = _write_tauri_manifest(root)
+    patcher.main([str(root)])
+    assert manifest.read_text(encoding="utf-8") == TAURI_MANIFEST
+
+
+@pytest.mark.parametrize(
+    "manifest,message",
+    [
+        # A dependency moved to another form, so it would stay unpatched
+        (
+            TAURI_MANIFEST.replace('branch = "master"', 'rev = "abc"', 1),
+            "exactly one aw-server Git dependency, found 0",
+        ),
+        # aw-tauri started using another aw-server-rust crate
+        (TAURI_MANIFEST + GIT_DEP.format(crate="aw-query"), "still depends on"),
+    ],
+)
+def test_tauri_manifest_drift_fails_closed(tmp_path: Path, manifest, message):
+    root = _write_tree(tmp_path, UTIL_SRC, MOD_SRC)
+    path = _write_tauri_manifest(root, manifest)
+    with pytest.raises(ValueError, match=message):
+        patcher.patch_tree(root, tauri=True)
+    assert path.read_text(encoding="utf-8") == manifest
+    assert _util(root) == UTIL_SRC
+
+
+def test_live_tauri_manifest_is_patchable():
+    manifest = Path(__file__).resolve().parents[2] / patcher.TAURI_CARGO_TOML
+    if not manifest.is_file():
+        pytest.skip("aw-tauri not checked out")
+    patcher._tauri_manifest_text(manifest)
+
+
 def test_live_tree_is_patchable_or_already_patched():
     root = Path(__file__).resolve().parents[2]
     util = root / ENDPOINTS / "util.rs"
@@ -250,3 +316,5 @@ def test_every_research_build_patches_the_export_sanitizer():
 
     assert workflow.count("python3 scripts/patch_research_edition_config.py") == 3
     assert workflow.count("python3 scripts/patch_research_edition_export.py") == 3
+    tauri_job = workflow[workflow.index("name: Build Tauri artifacts (") :]
+    assert tauri_job.count("python3 scripts/patch_research_edition_export.py --tauri\n") == 1

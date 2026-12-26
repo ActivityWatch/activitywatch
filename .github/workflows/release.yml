@@ -464,6 +464,11 @@ jobs:
           cp aw-qt/aw_qt/config.py "$RUNNER_TEMP/aw_qt_config.py"
           python3 scripts/patch_research_edition_awqt.py "$RUNNER_TEMP/aw_qt_config.py"
 
+      # Both patchers also run against the pinned submodules, so a bump that
+      # moves an anchor fails here instead of in a research release.
+      - name: Test research export and awatcher patchers
+        run: python3 -m pytest scripts/tests/test_patch_research_edition_export.py scripts/tests/test_patch_research_edition_awatcher.py -q
+
       # Research bundles ship only aw-server-rust (the sanitized server): a
       # bundled Python aw-server would be startable from aw-qt's tray menu.
       - name: Test research bundles leave out the Python aw-server
@@ -740,6 +745,8 @@ jobs:
           # Participants' machines must resume tracking after reboots without
           # setup steps: enable start-at-login on first launch (aw-qt#131).
           python3 scripts/patch_research_edition_awqt.py aw-qt/aw_qt/config.py
+          # aw-awatcher replaces aw-watcher-window on Wayland: same title filter.
+          python3 scripts/patch_research_edition_awatcher.py
 
       # Watchers store buckets as `{client}_{hostname}`. That hostname is a
       # participant identifier on named machines, and /api/0/export copies it
@@ -810,7 +817,7 @@ jobs:
         if: env.AW_RESEARCH_EDITION == 'true' && matrix.skip_rust != true
         run: |
           source venv/bin/activate || source venv/Scripts/activate
-          make --directory=aw-server-rust aw-server SKIP_WEBUI=true
+          make --directory=aw-server-rust aw-server aw-sync SKIP_WEBUI=true
 
       - name: Package
         run: |
@@ -1122,6 +1129,8 @@ jobs:
           # Participants' machines must resume tracking after reboots without
           # setup steps: enable start-at-login on first launch (aw-qt#131).
           python3 scripts/patch_research_edition_awqt.py aw-qt/aw_qt/config.py
+          # aw-awatcher replaces aw-watcher-window on Wayland: same title filter.
+          python3 scripts/patch_research_edition_awatcher.py
 
       - name: Patch research edition export hostname sanitizer
         if: env.AW_RESEARCH_EDITION == 'true'
@@ -1175,7 +1184,7 @@ jobs:
         if: env.AW_RESEARCH_EDITION == 'true'
         run: |
           source venv/bin/activate
-          make --directory=aw-server-rust aw-server SKIP_WEBUI=true
+          make --directory=aw-server-rust aw-server aw-sync SKIP_WEBUI=true
 
       - name: Package
         run: |
@@ -1442,7 +1451,10 @@ jobs:
 
       - name: Patch research edition defaults
         if: env.AW_RESEARCH_EDITION == 'true'
-        run: python3 scripts/patch_research_edition_config.py aw-watcher-window/aw_watcher_window/config.py
+        run: |
+          python3 scripts/patch_research_edition_config.py aw-watcher-window/aw_watcher_window/config.py
+          # aw-tauri records with aw-awatcher on Linux: same title filter.
+          python3 scripts/patch_research_edition_awatcher.py
 
       # Watchers store buckets as `{client}_{hostname}`. That hostname is a
       # participant identifier on named machines, and /api/0/export copies it
@@ -1450,7 +1462,9 @@ jobs:
       # must not change; this patch is Research-only and fail-closed.
       - name: Patch research edition export hostname sanitizer
         if: env.AW_RESEARCH_EDITION == 'true'
-        run: python3 scripts/patch_research_edition_export.py
+        # --tauri also points aw-tauri's Cargo.toml at the patched submodule;
+        # otherwise it compiles the unpatched server from its Cargo.lock.
+        run: python3 scripts/patch_research_edition_export.py --tauri
 
       # The watcher keeps approved app names and replaces browser titles with a
       # study category. This preset maps both representations into the study
@@ -1566,6 +1580,16 @@ jobs:
           command: |
             set -e
             source venv/bin/activate || source venv/Scripts/activate
+            if [ "${{ matrix.skip_rust }}" != true ]; then
+              # `make build` staged the unpatched aw-sync on Linux.
+              make --directory=aw-server-rust aw-sync SKIP_WEBUI=true
+              if [ -d aw-tauri/src-tauri/modules ]; then
+                # Same choice as both Makefiles: RELEASE=false (PR builds) is a debug build.
+                targetdir=release
+                if [ "${RELEASE:-}" = false ]; then targetdir=debug; fi
+                cp "aw-server-rust/target/$targetdir/aw-sync" aw-tauri/src-tauri/modules/aw-sync
+              fi
+            fi
             make --directory=aw-tauri build
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets[env.AW_RESEARCH_EDITION == 'true' && 'TAURI_SIGNING_PRIVATE_KEY_RESEARCH' || 'TAURI_SIGNING_PRIVATE_KEY'] }}
