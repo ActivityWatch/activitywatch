@@ -300,6 +300,10 @@ dist/$(APP_BUNDLE).dmg: dist/$(APP_BUNDLE).app
 dist/notarize:
 	APP_BUNDLE="$(APP_BUNDLE)" ./scripts/notarize.sh
 
+# Run the app step before building the DMG, so the packed app is already stapled.
+dist/notarize-app dist/notarize-dmg: dist/notarize-%:
+	APP_BUNDLE="$(APP_BUNDLE)" ./scripts/notarize.sh $*
+
 package:
 	rm -rf dist
 	mkdir -p dist/activitywatch
