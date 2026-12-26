@@ -10,7 +10,7 @@ fi
 
 source_library=$1
 bundle=$2
-runtimes=$(find "$bundle" -type f -name 'libpython*.so*' -printf '%h\n' | sort -u)
+runtimes=$(find "$bundle" -type f -name 'libpython*.so*' -exec dirname {} \; | sort -u)
 if [ -z "$runtimes" ]; then
     echo "ERROR: no PyInstaller Python runtimes in $bundle" >&2
     exit 1
