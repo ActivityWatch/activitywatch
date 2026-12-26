@@ -3,12 +3,16 @@ on:
   pull_request:
     paths:
       - 'scripts/build_changelog.py'
+      - 'scripts/get_latest_release.sh'
+      - 'scripts/get_previous_research_release.sh'
       - 'scripts/tests/test_build_changelog.py'
       - '.github/workflows/changelog-tests.yml'
   push:
     branches: [master]
     paths:
       - 'scripts/build_changelog.py'
+      - 'scripts/get_latest_release.sh'
+      - 'scripts/get_previous_research_release.sh'
       - 'scripts/tests/test_build_changelog.py'
       - '.github/workflows/changelog-tests.yml'
 permissions:

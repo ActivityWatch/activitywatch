@@ -2143,19 +2143,10 @@ jobs:
         if: endsWith(github.ref_name, '-research')
         run: |
           # check-version-format-action cannot parse research-suffixed tags,
-          # so derive the range end from the tag name directly. Research
-          # releases are never stable.
-          LAST_RELEASE=$(STABLE_ONLY=false ./scripts/get_latest_release.sh)
-          # get_latest_release.sh only matches standard tags; use git describe
-          # to find the topologically nearest ancestral research release.
-          # Excluding the current tag also ignores newer or unrelated lineages.
-          prev_research=$(git describe --tags --abbrev=0 \
-            --match '*-research' --exclude "${GITHUB_REF_NAME}" \
-            "${GITHUB_REF_NAME}" 2>/dev/null || true)
-          if [ -n "$LAST_RELEASE" ] && [ -n "$prev_research" ] && \
-             git merge-base --is-ancestor "$LAST_RELEASE" "$prev_research"; then
-            LAST_RELEASE="$prev_research"
-          fi
+          # so derive the range end from the tag name directly. A stable
+          # research tag starts from the last stable research tag; see the
+          # script for the prerelease rule.
+          LAST_RELEASE=$(./scripts/get_previous_research_release.sh "${GITHUB_REF_NAME}")
           ./scripts/build_changelog.py --range "$LAST_RELEASE...${GITHUB_REF_NAME}"
 
       - name: Rename
