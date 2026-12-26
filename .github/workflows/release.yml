@@ -496,6 +496,9 @@ jobs:
       - name: Test Debian package version and staging
         run: python3 -m pytest scripts/tests/test_package_deb.py -q
 
+      - name: Test AppImage packaging script
+        run: python3 -m pytest scripts/tests/test_package_appimage.py -q
+
   build-qt:
     name: Build Qt artifacts (${{ matrix.os }}${{ (matrix.research || (github.event_name == 'workflow_dispatch' && inputs.edition == 'research') || endsWith(github.ref_name, '-research')) && ', research' || '' }})${{ needs.nightly-submodules.outputs.latest == 'true' && ' [latest submodules]' || '' }}
     needs: nightly-submodules
