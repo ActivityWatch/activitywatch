@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import argparse
 import pathlib
+import re
 import shutil
 import sys
 from typing import List, Optional, Sequence, Tuple
@@ -222,6 +223,39 @@ UTIL_EDITS: List[Tuple[str, str, str, str]] = [
     ("export-sanitizer", EXPORT_INSERT_NEEDLE, EXPORT_INSERT_REPLACEMENT, MARKER),
     ("csv-export", CSV_NEEDLE, CSV_REPLACEMENT, CSV_MARKER),
 ]
+
+
+def _with_dates(code: str) -> str:
+    """The same JSON export code, but with aw-server-rust#857's start and end."""
+    code = re.sub(
+        r"( +)(bucket_id: Option<(?:String|&str)>,\n)",
+        r"\1\2\1start: Option<DateTime<Utc>>,\n\1end: Option<DateTime<Utc>>,\n",
+        code,
+    )
+    for old, new in (
+        (
+            "bucket_id.map(str::to_owned),\n",
+            "bucket_id.map(str::to_owned),\n            start,\n            end,\n",
+        ),
+        ("self.bucket_id, writer)", "self.bucket_id, self.start, self.end, writer)"),
+        ("(bucket_id, staging)", "(bucket_id, start, end, staging)"),
+        ("_export(datastore, bucket_id)", "_export(datastore, bucket_id, start, end)"),
+    ):
+        code = code.replace(old, new)
+    return code
+
+
+# The same edits for a server with aw-server-rust#857 (JSON export of a date range).
+UTIL_EDITS_WITH_DATES: List[Tuple[str, str, str, str]] = [
+    (name, _with_dates(needle), _with_dates(replacement), marker)
+    for name, needle, replacement, marker in UTIL_EDITS[:2]
+] + UTIL_EDITS[2:]
+
+
+def util_edits(util: str) -> List[Tuple[str, str, str, str]]:
+    """The edits for this util.rs: with or without a date range for the JSON export."""
+    dated = UTIL_EDITS_WITH_DATES[0][1] in util
+    return UTIL_EDITS_WITH_DATES if dated else UTIL_EDITS
 
 
 # Upstream tests that assert the standard export behaviour, rewritten for
@@ -401,7 +435,7 @@ def patch_tree(repo_root: pathlib.Path, tauri: bool = False) -> None:
 
     # Check every anchor before writing anything, so a missing one leaves the
     # tree untouched and the build fails.
-    util_text = _edited_text(util_rs, UTIL_EDITS)
+    util_text = _edited_text(util_rs, util_edits(util_rs.read_text(encoding="utf-8")))
     mod_text = _edited_text(
         mod_rs,
         [("export-sanitize module", MOD_NEEDLE, MOD_REPLACEMENT, "mod export_sanitize;")],
