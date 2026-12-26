@@ -1195,7 +1195,7 @@ jobs:
         run: |
           source venv/bin/activate
           poetry install
-          make package
+          make package BUNDLE_LIBCRYPT=/usr/lib64/libcrypt.so.1
 
       - name: Host-ABI gate — verify no host system libraries are bundled
         run: bash scripts/package/host-abi-gate.sh dist/activitywatch
