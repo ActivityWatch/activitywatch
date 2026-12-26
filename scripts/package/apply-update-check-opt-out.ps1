@@ -63,10 +63,15 @@ function Apply-QtSettings([string]$Root) {
 }
 
 function Test-HasEntries([string]$Dir) {
-    if (-not (Test-Path $Dir)) { return $false }
-    $names = @(Get-ChildItem -Force -Path $Dir | ForEach-Object { $_.Name } |
-        Where-Object { $_ -notmatch "\.(migrating|migrated|pre-migration)-" })
-    return $names.Count -gt 0
+    # A folder that can't be listed counts as empty, as in the Python spec.
+    try {
+        if (-not (Test-Path $Dir)) { return $false }
+        $names = @(Get-ChildItem -Force -Path $Dir | ForEach-Object { $_.Name } |
+            Where-Object { $_ -notmatch "\.(migrating|migrated|pre-migration)-" })
+        return $names.Count -gt 0
+    } catch {
+        return $false
+    }
 }
 
 # The folder aw-tauri reads its config from: %LOCALAPPDATA%, unless only the

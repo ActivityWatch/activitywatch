@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -507,3 +508,32 @@ def test_ps1_writes_the_same_tauri_files(
         results.append(_tree(root))
     assert results[1] == results[0]
     assert any(name.endswith("disable-update-check") for name in results[1])
+
+
+def _set_listable(folder: Path, listable: bool) -> None:
+    if os.name == "nt":
+        everyone = "*S-1-1-0"
+        change = ["/remove:d", everyone] if listable else ["/deny", f"{everyone}:(RD)"]
+        subprocess.run(["icacls", str(folder), *change], check=True, capture_output=True)
+    else:
+        folder.chmod(0o700 if listable else 0)
+
+
+@needs_powershell
+def test_ps1_treats_an_unreadable_folder_as_empty_like_python(tmp_path: Path):
+    results = []
+    for run in (_run_python, _run_ps1):
+        root = tmp_path / run.__name__
+        old_config = root / "roaming" / opt_out.TAURI_REL
+        _fill(old_config)
+        _set_listable(old_config, False)
+        try:
+            with pytest.raises(PermissionError):
+                os.listdir(old_config)
+            run("tauri", root / "local", root / "roaming")
+        finally:
+            _set_listable(old_config, True)
+        results.append(_tree(root))
+    assert results[1] == results[0]
+    marker = Path("local") / opt_out.TAURI_REL / opt_out.DISABLE_MARKER_NAME
+    assert marker.as_posix() in results[1]
