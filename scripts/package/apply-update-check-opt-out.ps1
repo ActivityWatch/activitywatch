@@ -62,8 +62,30 @@ function Apply-QtSettings([string]$Root) {
     Write-Utf8NoBom $path (($obj | ConvertTo-Json -Depth 8) + "`n")
 }
 
-function Apply-TauriOptOut([string]$Root) {
-    $dir = Join-Path $Root "activitywatch\aw-tauri"
+function Test-HasEntries([string]$Dir) {
+    if (-not (Test-Path $Dir)) { return $false }
+    $names = @(Get-ChildItem -Force -Path $Dir | ForEach-Object { $_.Name } |
+        Where-Object { $_ -notmatch "\.(migrating|migrated|pre-migration)-" })
+    return $names.Count -gt 0
+}
+
+# The folder aw-tauri reads its config from: %LOCALAPPDATA%, unless only the
+# Roaming folder of v0.14.0 has content (then aw-tauri moves that over, and a
+# marker in the empty new folder would make it skip the old config). Mirrors
+# choose_tauri_config_dir in apply_update_check_opt_out.py.
+function Get-TauriConfigDir([string]$Local, [string]$Roaming) {
+    $target = Join-Path $Local "activitywatch\aw-tauri"
+    if ($Roaming) {
+        $misplaced = Join-Path $Roaming "activitywatch\aw-tauri"
+        if ((Test-HasEntries $misplaced) -and -not (Test-HasEntries $target)) {
+            return $misplaced
+        }
+    }
+    return $target
+}
+
+function Apply-TauriOptOut([string]$Dir) {
+    $dir = $Dir
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     Write-Utf8NoBom (Join-Path $dir "disable-update-check") "true`n"
 
@@ -115,14 +137,11 @@ function Apply-TauriOptOut([string]$Root) {
     Write-Utf8NoBom $configPath $text
 }
 
+if ([string]::IsNullOrEmpty($LocalAppData)) {
+    throw "LOCALAPPDATA is empty"
+}
 if ($Bundle -eq "qt") {
-    if ([string]::IsNullOrEmpty($LocalAppData)) {
-        throw "LOCALAPPDATA is empty"
-    }
     Apply-QtSettings $LocalAppData
 } else {
-    if ([string]::IsNullOrEmpty($AppData)) {
-        throw "APPDATA is empty"
-    }
-    Apply-TauriOptOut $AppData
+    Apply-TauriOptOut (Get-TauriConfigDir $LocalAppData $AppData)
 }

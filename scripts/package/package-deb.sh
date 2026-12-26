@@ -70,5 +70,9 @@ sudo sed -i 's!Exec=aw-qt!Exec=/opt/activitywatch/aw-qt!' $PKGDIR/opt/activitywa
 sudo cp $PKGDIR/opt/activitywatch/aw-qt.desktop $PKGDIR/etc/xdg/autostart/
 sudo cp $PKGDIR/opt/activitywatch/aw-qt.desktop $PKGDIR/usr/share/applications/
 
+# aw-qt.desktop says Icon=activitywatch: install that icon where menus look for it.
+sudo install -Dm644 $PKGDIR/opt/activitywatch/media/logo/logo.png \
+    $PKGDIR/usr/share/icons/hicolor/512x512/apps/activitywatch.png
+
 dpkg-deb --build $PKGDIR
 sudo mv activitywatch_${VERSION_NUM}.deb dist/activitywatch${EDITION}-${VERSION}-linux-x86_64.deb

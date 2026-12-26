@@ -102,9 +102,9 @@ WINDOWS_WIX_UPGRADE_CODE_TAURI = "ABF0AB0C-5BA0-4C2C-BF3E-797B2E1913DA"
 LINUX_PACKAGE = "activitywatch-research"
 LINUX_OPT_DIR = f"/opt/{LINUX_PACKAGE}"
 LINUX_DESKTOP_FILENAME = f"{LINUX_PACKAGE}.desktop"
-# Desktop-entry `Icon=` id. Only the AppImage actually installs an icon under
-# this name (`linuxdeploy --icon-filename`); the deb ships none today. Patch
-# both together so they cannot drift apart.
+# Desktop-entry `Icon=` id. The AppImage (`linuxdeploy --icon-filename`) and the
+# deb (hicolor theme) both install an icon under this name. Patch the entry and
+# both installers together so they cannot drift apart.
 LINUX_ICON_ID = LINUX_PACKAGE
 # macOS LaunchAgent label written by aw-qt's own first-run autostart (distinct
 # from the .app bundle id, which the installer/LaunchServices own).
@@ -127,12 +127,21 @@ class Patch:
     new: str
     why: str
     counts: tuple[int, ...] = (1,)
+    #: Source that already does what this patch would. When ``old`` is gone and
+    #: this appears exactly once, the patch is skipped instead of failing, so the
+    #: patcher holds on both sides of an upstream change. Any other drift fails.
+    upstream_form: str = ""
 
 
 # --- profile fallbacks ------------------------------------------------------
 
 _PY_FALLBACK = "        return TESTING_PROFILE if testing else DEFAULT_PROFILE\n"
 _PY_FALLBACK_NEW = "        return TESTING_PROFILE if testing else BUILD_PROFILE\n"
+# ActivityWatch/aw-server#267: resolve_profile(None) reads AW_PROFILE, so it
+# reaches the build profile through profile_from_env's patched fallbacks.
+_PY_FALLBACK_VIA_ENV = (
+    "        return TESTING_PROFILE if testing else profile_from_env()\n"
+)
 
 
 def _python_profile_patches(path: str) -> List[Patch]:
@@ -158,6 +167,7 @@ def _python_profile_patches(path: str) -> List[Patch]:
             "    if profile is None:\n" + _PY_FALLBACK,
             "    if profile is None:\n" + _PY_FALLBACK_NEW,
             "resolve_profile(None) falls back to the build profile",
+            upstream_form="    if profile is None:\n" + _PY_FALLBACK_VIA_ENV,
         ),
         Patch(
             path,
@@ -263,7 +273,19 @@ PROFILE_PATCHES_TAURI: List[Patch] = [
 
 # --- port -------------------------------------------------------------------
 
+# Both bundles ship the aw-sync binary. It reads the port from the research
+# aw-server-rust config.toml, where the port line is commented out by default,
+# so its own fallback decides. With 5600, a participant who starts aw-sync
+# talks to their standard install instead of the research server.
+AW_SYNC_PORT_PATCH = Patch(
+    "aw-server-rust/aw-sync/src/util.rs",
+    "            port: if testing { 5666 } else { 5600 },\n",
+    f"            port: if testing {{ 5666 }} else {{ {RESEARCH_PORT} }},\n",
+    "aw-sync ServerConfig::default_for() port",
+)
+
 PORT_PATCHES_QT: List[Patch] = [
+    AW_SYNC_PORT_PATCH,
     Patch(
         "aw-server/aw_server/config.py",
         'port = "5600"\n',
@@ -330,6 +352,7 @@ PORT_PATCHES_QT: List[Patch] = [
 ]
 
 PORT_PATCHES_TAURI: List[Patch] = [
+    AW_SYNC_PORT_PATCH,
     # aw-tauri embeds aw-server-rust in-process and passes its own config
     # port, so the server crate's default_port() is irrelevant here.
     Patch(
@@ -509,6 +532,12 @@ WINDOWS_PATCHES_TAURI: List[Patch] = [
     ),
     Patch(
         "scripts/package/aw-tauri.iss",
+        '#define MyAutostartName "aw-tauri"\n',
+        f'#define MyAutostartName "aw-tauri-{RESEARCH_PROFILE}-edition"\n',
+        "Inno Tauri uninstall login values (match the research runtime app_name)",
+    ),
+    Patch(
+        "scripts/package/aw-tauri.iss",
         "AppId={{983D0855-08C8-46BD-AEFB-3924581C6703}\n",
         f"AppId={{{{{WINDOWS_APPID_TAURI}}}\n",
         "Inno Tauri AppId (separate product, not an upgrade of standard Tauri)",
@@ -524,6 +553,12 @@ WINDOWS_PATCHES_TAURI: List[Patch] = [
         "OutputBaseFilename=activitywatch-setup\n",
         "OutputBaseFilename=activitywatch-research-tauri-setup\n",
         "Inno Tauri setup .exe filename",
+    ),
+    Patch(
+        "scripts/package/aw-tauri.iss",
+        'AppUserModelID: "net.activitywatch.tauri"\n',
+        f'AppUserModelID: "{TAURI_IDENTIFIER}"\n',
+        "Inno Tauri AppUserModelID (must match the Tauri identifier for toasts)",
     ),
 ]
 
@@ -578,6 +613,14 @@ LINUX_PATCHES_QT: List[Patch] = [
         f"sudo cp $PKGDIR{LINUX_OPT_DIR}/aw-qt.desktop "
         f"$PKGDIR/usr/share/applications/{LINUX_DESKTOP_FILENAME}\n",
         "Exec path plus distinct autostart/menu desktop-entry filename",
+    ),
+    Patch(
+        "scripts/package/package-deb.sh",
+        "sudo install -Dm644 $PKGDIR/opt/activitywatch/media/logo/logo.png \\\n"
+        "    $PKGDIR/usr/share/icons/hicolor/512x512/apps/activitywatch.png\n",
+        f"sudo install -Dm644 $PKGDIR{LINUX_OPT_DIR}/media/logo/logo.png \\\n"
+        f"    $PKGDIR/usr/share/icons/hicolor/512x512/apps/{LINUX_ICON_ID}.png\n",
+        "deb icon under its own id (two packages cannot own the same file)",
     ),
     Patch(
         "aw-qt/resources/aw-qt.desktop",
@@ -754,6 +797,13 @@ def apply_patches(
                     "patch a tree twice"
                 )
             occurrences = text.count(patch.old)
+            if (
+                occurrences == 0
+                and patch.upstream_form
+                and text.count(patch.upstream_form) == 1
+            ):
+                applied.append(f"{rel_path}: {patch.why} (already upstream)")
+                continue
             if occurrences not in patch.counts:
                 expected = (
                     "exactly one match"

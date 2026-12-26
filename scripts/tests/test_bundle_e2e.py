@@ -289,6 +289,69 @@ def test_entry_point_that_never_serves_fails(tmp_path, monkeypatch):
     assert "Module aw-server not found" in report
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="uses a POSIX shell script as the entry point")
+def test_entry_point_that_ignores_sigterm_fails(tmp_path, monkeypatch):
+    # Stands in for aw-qt before ActivityWatch/aw-qt#169: it serves, but SIGTERM
+    # does not stop it, so aw-qt's single-instance lock would stay held.
+    import json
+
+    root = tmp_path / "bundle" / "activitywatch"
+    root.mkdir(parents=True)
+    entry = root / "aw-qt"
+    entry.write_text("#!/bin/sh\ntrap '' TERM\nwhile :; do sleep 1; done\n")
+    entry.chmod(0o755)
+
+    def fake_json(url):
+        if url.endswith("/buckets/"):
+            return ["aw-watcher-afk_test", "aw-watcher-window_test"]
+        return {"testing": False, "version": "v0.14.3"}
+
+    monkeypatch.setattr(e2e, "port_in_use", lambda p: False)
+    monkeypatch.setattr(e2e, "get_json", fake_json)
+    code = e2e.main(
+        [
+            str(tmp_path / "bundle"),
+            "--port",
+            "5999",
+            "--startup-timeout",
+            "2",
+            "--duration",
+            "0.3",
+            "--interval",
+            "0.05",
+            "--shutdown-timeout",
+            "1",
+            "--workdir",
+            str(tmp_path / "work"),
+            "--report",
+            str(tmp_path / "r.json"),
+        ]
+    )
+    report = json.loads((tmp_path / "r.json").read_text())
+    assert code == 1
+    assert any("did not exit within" in failure for failure in report["failures"])
+    # The SIGKILL cleanup still runs and is reported.
+    assert report["shutdown"]["entry_exited"] is False
+    assert report["shutdown"]["killed"]
+
+
+def test_shutdown_failures_cover_the_restart_shutdown():
+    # The restart leg must not let a hung entry point hide either.
+    failures = e2e.shutdown_failures(
+        " after the restart",
+        {
+            "survivors_checked": True,
+            "entry_exited": False,
+            "killed": {123: "aw-qt --verbose"},
+            "still_running": {456: "aw-server"},
+        },
+        timeout=30,
+    )
+    assert any("did not exit within 30s of SIGTERM after the restart" in f for f in failures)
+    assert any("SIGKILLed aw-qt --verbose" in f for f in failures)
+    assert any("still running after SIGKILL after the restart: PID 456: aw-server" in f for f in failures)
+
+
 @pytest.mark.parametrize("suffix", [".zip", ".tar.gz"])
 def test_malformed_archive_replaces_stale_report(tmp_path, monkeypatch, suffix):
     import json
@@ -553,6 +616,41 @@ def test_reused_research_workdir_writes_fresh_setup_report(tmp_path, monkeypatch
     assert "fresh --workdir" in report["setup_error"]
     assert "previous_run" not in report
     assert e2e.snapshot_standard_dirs(home) == before
+
+
+def test_reused_workdir_cannot_launch_a_module_dropped_from_the_bundle(tmp_path, monkeypatch):
+    import json
+
+    archive = tmp_path / "activitywatch-v0.14.3-linux-x86_64.zip"
+    workdir = tmp_path / "work"
+    module = workdir / "unpacked" / "activitywatch" / "aw-server" / "aw-server"
+    report_path = tmp_path / "report.json"
+
+    def build(*names):
+        with zipfile.ZipFile(archive, "w") as zf:
+            for name in names:
+                info = zipfile.ZipInfo(name)
+                info.external_attr = (stat.S_IFREG | 0o755) << 16
+                zf.writestr(info, "#!/bin/sh\n")
+
+    module_at_launch = []
+
+    def fake_launch(*args, **kwargs):
+        module_at_launch.append(module.is_file())
+        raise e2e.SetupError("stop at launch")
+
+    monkeypatch.setattr(e2e, "port_in_use", lambda port: False)
+    monkeypatch.setattr(e2e.shutil, "which", lambda command: None)  # stdlib extraction, as on Windows
+    monkeypatch.setattr(e2e, "launch", fake_launch)
+    argv = [str(archive), "--workdir", str(workdir), "--report", str(report_path)]
+    build("activitywatch/aw-qt", "activitywatch/aw-server/aw-server")
+    e2e.main(argv)
+    build("activitywatch/aw-qt")
+
+    assert e2e.main(argv) == 2
+    assert module_at_launch == [True]  # the second run never reached launch
+    assert "fresh --workdir" in json.loads(report_path.read_text())["setup_error"]
+    assert module.is_file()  # the first run's files are left in place
 
 
 def test_standard_install_writes_are_reported(tmp_path):
@@ -1252,9 +1350,8 @@ def test_windows_driver_needs_powershell(monkeypatch):
         e2e.drive_windows_windows(["alpha"], 10, rounds=1)
 
 
-@pytest.mark.parametrize("app", ["qt", "tauri"])
-def test_tauri_research_privacy_checks_are_known_gaps(app, tmp_path, monkeypatch):
-    """A leaky export fails Qt research but is a named known gap on Tauri."""
+def test_research_export_leaks_fail(tmp_path, monkeypatch):
+    """b4-research Tauri shipped the real hostname and served CSV, as warnings."""
     import io
 
     home = tmp_path / "home"
@@ -1268,32 +1365,54 @@ def test_tauri_research_privacy_checks_are_known_gaps(app, tmp_path, monkeypatch
     monkeypatch.setattr(e2e, "bundle_contains", lambda root, needle: True)
     buckets = {"aw-watcher-afk_": ["aw-watcher-afk_leaky-host"]}
 
-    result = e2e.research_checks("http://127.0.0.1:5667/api/0", tmp_path, home, buckets, app)
+    result = e2e.research_checks("http://127.0.0.1:5667/api/0", tmp_path, home, buckets)
 
-    privacy = [*result["failures"], *result["known_gaps"]]
-    assert any("real hostname" in f for f in privacy)
-    assert any("CSV export" in f for f in privacy)
-    if app == "tauri":
-        assert result["failures"] == []
-        assert len(result["known_gaps"]) == len(privacy)
-    else:
-        assert result["known_gaps"] == []
+    assert any("real hostname" in f for f in result["failures"])
+    assert any("CSV export" in f for f in result["failures"])
 
 
-def test_tauri_research_still_fails_on_wrong_profile(tmp_path, monkeypatch):
+def test_refused_research_export_fails(tmp_path, monkeypatch):
+    """Linux Tauri stored raw titles until aw-awatcher got the filter: no export at all."""
+    import io
+
+    def refuse(url, timeout=30):
+        raise e2e.urllib.error.HTTPError(url, 409, "Conflict", {}, io.BytesIO(b"contains unfiltered event data"))
+
+    monkeypatch.setattr(e2e, "get_json", lambda url, timeout=3.0: {"profile": "research"})
+    monkeypatch.setattr(e2e.urllib.request, "urlopen", refuse)
+    monkeypatch.setattr(e2e, "bundle_contains", lambda root, needle: True)
+
+    result = e2e.research_checks("http://127.0.0.1:5667/api/0", tmp_path, tmp_path, {})
+
+    refused = [f for f in result["failures"] if "refused (409)" in f]
+    assert len(refused) == 1 and "unfiltered event data" in refused[0]
+
+
+def test_other_export_errors_are_not_treated_as_a_refusal(tmp_path, monkeypatch):
+    import io
+
+    def broken(url, timeout=30):
+        raise e2e.urllib.error.HTTPError(url, 500, "Internal Server Error", {}, io.BytesIO(b""))
+
+    monkeypatch.setattr(e2e, "get_json", lambda url, timeout=3.0: {"profile": "research"})
+    monkeypatch.setattr(e2e.urllib.request, "urlopen", broken)
+    with pytest.raises(e2e.urllib.error.HTTPError):
+        e2e.research_checks("http://127.0.0.1:5667/api/0", tmp_path, tmp_path, {})
+
+
+def test_research_fails_on_wrong_profile(tmp_path, monkeypatch):
     import io
 
     monkeypatch.setattr(e2e, "get_json", lambda url, timeout=3.0: {"profile": "default"})
     monkeypatch.setattr(e2e.urllib.request, "urlopen", lambda url, timeout=30: io.BytesIO(b"{}"))
     monkeypatch.setattr(e2e, "bundle_contains", lambda root, needle: True)
 
-    result = e2e.research_checks("http://127.0.0.1:5667/api/0", tmp_path, tmp_path, {}, "tauri")
+    result = e2e.research_checks("http://127.0.0.1:5667/api/0", tmp_path, tmp_path, {})
 
     assert any("profile" in f for f in result["failures"])
 
 
-@pytest.mark.parametrize("app", ["qt", "tauri"])
-def test_raw_titles_are_a_known_gap_only_on_tauri_research(app, monkeypatch):
+def test_raw_titles_fail_research_window_activity(monkeypatch):
     log = [{"title": "a", "at": T0}, {"title": None, "at": T0 + 10}]
     leak = [_ev(T0, 10, "a")]
     for driver in ("drive_windows_x11", "drive_windows_macos", "drive_windows_windows"):
@@ -1301,23 +1420,20 @@ def test_raw_titles_are_a_known_gap_only_on_tauri_research(app, monkeypatch):
     monkeypatch.setattr(e2e, "poll_checked_events", lambda base, bucket, driven, check: (leak, check(leak, driven)))
     buckets = {"aw-watcher-window_": ["bucket"]}
 
-    result = e2e.window_activity("base", buckets, 10, "research", app)
+    result = e2e.window_activity("base", buckets, 10, "research")
 
-    expected = [f"{e2e.RAW_TITLE_LEAK}: a"]
-    assert result["known_gaps"] == (expected if app == "tauri" else [])
-    assert result["failures"] == ([] if app == "tauri" else expected)
+    assert result["failures"] == [f"{e2e.RAW_TITLE_LEAK}: a"]
 
 
-def test_tauri_research_missing_window_coverage_still_fails(monkeypatch):
+def test_research_missing_window_coverage_still_fails(monkeypatch):
     log = [{"title": "a", "at": T0}, {"title": None, "at": T0 + 10}]
     for driver in ("drive_windows_x11", "drive_windows_macos", "drive_windows_windows"):
         monkeypatch.setattr(e2e, driver, lambda titles, dwell: log)
     monkeypatch.setattr(e2e, "poll_checked_events", lambda base, bucket, driven, check: ([], check([], driven)))
 
-    result = e2e.window_activity("base", {"aw-watcher-window_": ["bucket"]}, 10, "research", "tauri")
+    result = e2e.window_activity("base", {"aw-watcher-window_": ["bucket"]}, 10, "research")
 
     assert len(result["failures"]) == 1 and "incomplete" in result["failures"][0]
-    assert result["known_gaps"] == []
 
 
 RENDERED_BUCKETS = (
@@ -1850,10 +1966,38 @@ db.write_text(json.dumps(events))
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
+    def record(self, action):
+        with (home / "requests").open("a") as f:
+            print(n, action, self.path, file=f)
+    def do_POST(self):
+        self.record("POST")
+        bucket = self.path.split("/")[4]
+        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path.endswith("/events"):
+            events[bucket].extend(payload)
+        else:
+            events[bucket] = []
+        db.write_text(json.dumps(events))
+        self.send_response(200)
+        self.end_headers()
     def do_GET(self):
         path = self.path.split("?")[0]
         if path == "/api/0/info":
             body = {"version": "v0.0.0", "testing": False}
+        elif path == "/api/0/export":
+            self.record("GET")
+            if n == 1 and os.environ.get("FAKE_AW_EXPORT_ERROR"):
+                if os.environ["FAKE_AW_EXPORT_ERROR"] == "truncated":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "100")
+                    self.end_headers()
+                    self.wfile.write(b"{")
+                else:
+                    self.send_error(500)
+                return
+            body = {"buckets": {b: {"events": rows} for b, rows in events.items()}}
+            if n == 2 and os.environ.get("FAKE_AW_DROP_EXPORTED_AFK"):
+                body["buckets"].pop("aw-watcher-afk_journey-e2e", None)
         elif path == "/api/0/buckets/":
             body = {b: {"id": b} for b in events}
         elif path.startswith("/api/0/buckets/") and path.endswith("/events"):
@@ -1945,6 +2089,36 @@ def test_restart_check_reads_back_the_first_runs_events(tmp_path, monkeypatch, l
     else:
         assert restart["failures"] == [], report
         assert report["passed"] is True, report
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="script entry point")
+def test_restart_with_surviving_children_reports_one_failure(tmp_path, monkeypatch):
+    entry = tmp_path / "bundle" / "activitywatch" / "aw-qt"
+    entry.parent.mkdir(parents=True)
+    entry.write_text(f"#!{sys.executable}\n{FAKE_SERVER}")
+    entry.chmod(0o755)
+    port = _free_port()
+    monkeypatch.setenv("FAKE_AW_PORT", str(port))
+    real_shutdown = e2e.shutdown
+    calls = []
+
+    def shutdown_with_orphan_after_restart(*a, **kw):
+        result = real_shutdown(*a, **kw)
+        calls.append(result)
+        if len(calls) == 2:  # the restart leg
+            result["surviving_children"] = {999999: "aw-watcher-afk"}
+        return result
+
+    monkeypatch.setattr(e2e, "shutdown", shutdown_with_orphan_after_restart)
+    args = e2e.parse_args(
+        [str(tmp_path / "bundle"), "--app", "qt", "--port", str(port), "--duration", "1", "--interval", "0.5",
+         "--restart-check", "--restart-settle", "0", "--startup-timeout", "10", "--shutdown-timeout", "5",
+         "--workdir", str(tmp_path / "work")]
+    )
+    report = e2e.run(args)
+    assert len(calls) == 2, report
+    survived = [f for f in report["failures"] if "survived SIGTERM" in f]
+    assert survived == ["1 child process(es) survived SIGTERM to the entry point after the restart"], report["failures"]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="script entry point")
@@ -2062,3 +2236,155 @@ def test_web_ui_check_fails_when_the_retry_fails_too(monkeypatch, tmp_path):
     assert len(calls) == 2
     assert result["failures"] == ["browser did not finish rendering the web UI in 1s"]
     assert [a["stderr_tail"] for a in result["attempts"]] == ["stuck", "stuck"]
+
+
+ACTIVITY_DAY = """
+<div>Host: <span>journey-e2e</span></div>
+<b>Time active:</b><span>18m 0s</span>
+<svg><text>Editor</text><text>15m 0s</text><text>Browser</text><text>3m 0s</text></svg>
+<div>Editor task 15m 0s Browser task 3m 0s</div>
+"""
+
+
+def test_activity_day_checks_the_requested_host_and_local_day(monkeypatch, tmp_path):
+    args = e2e.parse_args(["app.zip", "--check-activity-day"])
+    assert args.restart_check
+    assert not e2e.parse_args(["app.zip"]).check_activity_day
+
+    def fake_run(cmd, **kwargs):
+        assert cmd[-1] == "http://127.0.0.1:5600/#/activity/journey-e2e/day/2025-01-15"
+        return subprocess.CompletedProcess(cmd, 0, stdout=ACTIVITY_DAY, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    result = e2e.web_ui_check("http://127.0.0.1:5600", [], tmp_path, browser="chrome", activity_day=True)
+    assert result["failures"] == []
+
+
+@pytest.mark.parametrize("old,new", [
+    ("18m", "20m"), ("3m", "5m"), ("15m", "5m"), ("journey-e2e", "another-host"),
+    ("<text>Editor</text>", "<title>Editor 15m 0s</title>"),
+])
+def test_activity_day_rejects_wrong_chart_even_with_correct_title_chart(old, new):
+    assert e2e.check_activity_dom(ACTIVITY_DAY.replace(old, new, 1))
+
+
+@pytest.mark.parametrize("fault", ["duplicate", "missing", "duration", "status"])
+def test_activity_day_checks_raw_export_including_afk(fault):
+    buckets = {b: {"events": list(reversed(events))} for b, _, events in e2e.activity_fixture()}
+    export = {"buckets": buckets}
+    assert e2e.check_activity_export(export) == []
+    afk = buckets["aw-watcher-afk_journey-e2e"]["events"]
+    assert afk[1]["duration"] == 120
+    if fault == "duplicate":
+        afk.append(afk[1])
+    elif fault == "missing":
+        afk.pop(1)
+    elif fault == "duration":
+        afk[1]["duration"] -= 1
+    else:
+        afk[1]["data"]["status"] = "not-afk"
+    assert e2e.check_activity_export(export)
+
+
+def test_activity_day_rejects_colliding_host_before_writing(monkeypatch):
+    monkeypatch.setattr(e2e, "get_json", lambda url: {"existing": {"hostname": "journey-e2e"}})
+    monkeypatch.setattr(e2e.urllib.request, "urlopen", lambda *a, **kw: pytest.fail("unexpected write"))
+    with pytest.raises(e2e.SetupError, match="existing"):
+        e2e.seed_activity_day("http://localhost")
+
+
+@pytest.mark.parametrize("platform,edition", [("win32", "standard"), ("linux", "research"), ("linux", "standard")])
+def test_activity_day_requires_fresh_standard_linux_install(tmp_path, monkeypatch, platform, edition):
+    if platform == "linux" and edition == "standard":
+        (tmp_path / "home").mkdir()
+    monkeypatch.setattr(e2e, "port_in_use", lambda port: False)
+    monkeypatch.setattr(sys, "platform", platform)
+    args = e2e.parse_args([str(tmp_path), "--edition", edition, "--check-activity-day", "--workdir", str(tmp_path)])
+    with pytest.raises(e2e.SetupError, match="fresh workdir"):
+        e2e.run(args)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="activity day requires a standard Linux profile")
+@pytest.mark.parametrize("fault", [None, "lose-export", "http-error", "truncated", "silent-watcher", "focus", "focus-and-loss"])
+def test_activity_day_seeds_once_and_reads_both_launches(tmp_path, monkeypatch, fault):
+    entry = tmp_path / "bundle" / "aw-qt"
+    entry.parent.mkdir()
+    entry.write_text(f"#!{sys.executable}\n{FAKE_SERVER}")
+    entry.chmod(0o755)
+    port = _free_port()
+    monkeypatch.setenv("FAKE_AW_PORT", str(port))
+    if fault in ("lose-export", "focus-and-loss"):
+        monkeypatch.setenv("FAKE_AW_DROP_EXPORTED_AFK", "1")
+    if fault in ("http-error", "truncated"):
+        monkeypatch.setenv("FAKE_AW_EXPORT_ERROR", fault)
+    work = tmp_path / "work"
+    renders = []
+
+    def render(browser, url, ids, profile, *args, activity_day):
+        assert activity_day
+        renders.append(((work / "home" / "starts").read_text(), profile))
+        return [], "", ""
+
+    monkeypatch.setattr(e2e, "find_browser", lambda: "chrome")
+    monkeypatch.setattr(e2e, "render_web_ui", render)
+    args = e2e.parse_args([
+        str(entry.parent), "--app", "qt", "--port", str(port), "--check-activity-day",
+        "--duration", "0.5", "--interval", "0.25", "--restart-settle", "0",
+        "--restart-module-wait", "1", "--startup-timeout", "10", "--shutdown-timeout", "5",
+        "--workdir", str(work),
+    ])
+    if fault in ("silent-watcher", "focus", "focus-and-loss"):
+        args.drive_windows = 10
+
+        def drive(titles, dwell, rounds=2):
+            if fault != "silent-watcher" and (work / "home" / "starts").read_text() == "2":
+                raise e2e.SetupError("window never activated")
+            return [{"title": titles[0], "at": 0}, {"title": titles[1], "at": 10}, {"title": None, "at": 20}]
+
+        monkeypatch.setattr(e2e, "drive_windows_x11", drive)
+
+        def poll(base, bucket, log, check):
+            assert bucket == "aw-watcher-window_h"
+            if (work / "home" / "starts").read_text() == "1":
+                return [], []
+            assert log[1]["title"].startswith("aw-e2e-restart-")
+            return [], check([], log)
+
+        monkeypatch.setattr(e2e, "poll_checked_events", poll)
+
+    report = e2e.run(args)
+    assert [launch for launch, _ in renders] == ["1", "2"], report
+    assert renders[0][1] != renders[1][1]
+    assert report["restart"]["events_before"] == 3  # watcher events only
+    assert (work / "home" / "requests").read_text().splitlines() == [
+        "1 POST /api/0/buckets/aw-watcher-window_journey-e2e",
+        "1 POST /api/0/buckets/aw-watcher-window_journey-e2e/events",
+        "1 POST /api/0/buckets/aw-watcher-afk_journey-e2e",
+        "1 POST /api/0/buckets/aw-watcher-afk_journey-e2e/events",
+        "1 GET /api/0/export",
+        "2 GET /api/0/export",
+    ]
+    first = report["activity_day"]
+    second = report["restart"]["activity_day"]
+    if fault in ("http-error", "truncated"):
+        assert first["browser"] == "chrome"
+        error = "HTTP Error 500" if fault == "http-error" else "IncompleteRead"
+        assert error in first["export_failures"][0]
+        assert report["failures"] == first["export_failures"]
+        assert second["failures"] == []
+    elif fault in ("focus", "focus-and-loss"):
+        assert "window never activated" in report["setup_error"]
+        assert bool(second["export_failures"]) == (fault == "focus-and-loss")
+        assert report["failures"] == second["export_failures"]
+        monkeypatch.setattr(e2e, "run", lambda args: report)
+        assert e2e.main(["app.zip"]) == (2 if fault == "focus" else 1)
+    elif fault == "silent-watcher":
+        assert not first["failures"] and not second["failures"]
+        assert "aw-e2e-restart-" in report["restart"]["activity"]["failures"][0]
+        assert report["failures"] == report["restart"]["activity"]["failures"]
+    else:
+        expected = ["raw export differs from the seeded events for aw-watcher-afk_journey-e2e"] if fault else []
+        assert first["failures"] == []
+        assert second["failures"] == expected
+        assert report["failures"] == expected
+    assert report["passed"] == (fault is None)

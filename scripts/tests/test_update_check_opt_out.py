@@ -21,6 +21,7 @@ ISS_FILES = (
     PACKAGE / "aw-tauri.iss",
 )
 PRIVACY = PACKAGE / "privacy-before-install.txt"
+PRIVACY_TAURI = PACKAGE / "privacy-before-install-tauri.txt"
 PS1 = PACKAGE / "apply-update-check-opt-out.ps1"
 CODE_INCLUDE = PACKAGE / "update-check-opt-out.iss"
 
@@ -117,7 +118,8 @@ def test_tauri_replaces_indented_check_with_comment_without_duplicate(tmp_path: 
 @pytest.mark.parametrize("iss_path", ISS_FILES, ids=lambda p: p.name)
 def test_iss_wires_privacy_page_and_opt_out(iss_path: Path):
     text = iss_path.read_text(encoding="utf-8")
-    assert "InfoBeforeFile=privacy-before-install.txt" in text
+    page = "privacy-before-install-tauri.txt" if iss_path.name == "aw-tauri.iss" else "privacy-before-install.txt"
+    assert f"InfoBeforeFile={page}\n" in text
     assert 'Name: "updatecheck"' in text
     assert "Check for updates automatically" in text
     assert "dontcopy" in text
@@ -137,14 +139,24 @@ def test_iss_wires_privacy_page_and_opt_out(iss_path: Path):
         assert '#define AWUpdateCheckBundle "qt"' in text
 
 
-def test_privacy_text_names_github_and_opt_out():
-    text = PRIVACY.read_text(encoding="utf-8")
+@pytest.mark.parametrize("page", (PRIVACY, PRIVACY_TAURI), ids=lambda p: p.name)
+def test_privacy_text_names_github_and_opt_out(page: Path):
+    text = page.read_text(encoding="utf-8")
     assert re.search(r"(?<![\w.])github\.com", text)
     assert re.search(r"(?<![\w.])api\.github\.com", text)
     assert text.isascii()  # Inno reads .txt as ANSI without a BOM
     assert "activity data" in text.lower()
     assert "Check for updates automatically" in text
     assert "SignPath" not in text  # no certificate claim before acceptance
+
+
+def test_tauri_privacy_text_says_the_web_interface_check_stays():
+    # An installer cannot write aw-server-rust's database-backed setting, so the
+    # page must not promise that the box switches off the web interface's check.
+    text = " ".join(PRIVACY_TAURI.read_text(encoding="utf-8").split())
+    assert "does NOT switch that one off" in text
+    assert "Settings > Check for new releases" in text
+    assert "%LOCALAPPDATA%\\activitywatch\\aw-tauri" in text
 
 
 def test_code_include_runs_on_postinstall_only_when_unchecked():
@@ -270,3 +282,75 @@ def test_module_does_not_use_python_310_only_write_text_kwarg():
         assert not any(kw.arg == "newline" for kw in node.keywords), (
             "Path.write_text(newline=...) requires Python 3.10"
         )
+
+
+def _fill(folder: Path, name: str = "config.toml") -> None:
+    folder.mkdir(parents=True)
+    (folder / name).write_text("port = 5600\n", encoding="utf-8")
+
+
+def test_tauri_config_dir_is_local_on_a_new_machine(tmp_path: Path):
+    local, roaming = tmp_path / "local", tmp_path / "roaming"
+    chosen = opt_out.choose_tauri_config_dir(local, roaming)
+    assert chosen == local / "activitywatch" / "aw-tauri"
+
+
+def test_tauri_config_dir_is_local_when_it_already_exists(tmp_path: Path):
+    local, roaming = tmp_path / "local", tmp_path / "roaming"
+    _fill(local / "activitywatch" / "aw-tauri")
+    assert opt_out.choose_tauri_config_dir(local, roaming) == (
+        local / "activitywatch" / "aw-tauri"
+    )
+    # Roaming content does not move it back: aw-tauri keeps preferring Local.
+    _fill(roaming / "activitywatch" / "aw-tauri")
+    assert opt_out.choose_tauri_config_dir(local, roaming) == (
+        local / "activitywatch" / "aw-tauri"
+    )
+
+
+def test_tauri_config_dir_follows_the_v0140_roaming_config(tmp_path: Path):
+    local, roaming = tmp_path / "local", tmp_path / "roaming"
+    (local / "activitywatch" / "aw-tauri").mkdir(parents=True)  # exists, empty
+    _fill(roaming / "activitywatch" / "aw-tauri")
+    chosen = opt_out.choose_tauri_config_dir(local, roaming)
+    assert chosen == roaming / "activitywatch" / "aw-tauri"
+
+
+def test_tauri_migration_leftovers_do_not_count_as_content(tmp_path: Path):
+    local, roaming = tmp_path / "local", tmp_path / "roaming"
+    _fill(local / "activitywatch" / "aw-tauri", "x.migrated-1234")
+    _fill(roaming / "activitywatch" / "aw-tauri")
+    assert opt_out.choose_tauri_config_dir(local, roaming) == (
+        roaming / "activitywatch" / "aw-tauri"
+    )
+
+
+def test_tauri_cli_patches_the_roaming_config_of_an_update(tmp_path: Path):
+    local, roaming = tmp_path / "local", tmp_path / "roaming"
+    folder = roaming / "activitywatch" / "aw-tauri"
+    folder.mkdir(parents=True)
+    (folder / "config.toml").write_text("[updates]\ncheck = true\n", encoding="utf-8")
+    args = ["--bundle", "tauri", "--localappdata", str(local), "--appdata", str(roaming)]
+    assert opt_out.main(args) == 0
+    assert "check = false" in (folder / "config.toml").read_text(encoding="utf-8")
+    assert (folder / "disable-update-check").is_file()
+    # Nothing is created in the new folder: that would hide the old config.
+    assert not (local / "activitywatch" / "aw-tauri").exists()
+
+
+def test_tauri_cli_on_a_new_machine_writes_the_marker_under_local(tmp_path: Path):
+    local, roaming = tmp_path / "local", tmp_path / "roaming"
+    args = ["--bundle", "tauri", "--localappdata", str(local), "--appdata", str(roaming)]
+    assert opt_out.main(args) == 0
+    folder = local / "activitywatch" / "aw-tauri"
+    assert (folder / "disable-update-check").is_file()
+    assert not (folder / "config.toml").exists()
+    assert not roaming.exists()
+
+
+def test_ps1_chooses_the_tauri_folder_like_the_python_spec():
+    text = PS1.read_text(encoding="utf-8")
+    assert "function Get-TauriConfigDir" in text
+    assert "Get-TauriConfigDir $LocalAppData $AppData" in text
+    # Same migration leftovers as _MIGRATION_TAGS in the Python spec.
+    assert "migrating|migrated|pre-migration" in text

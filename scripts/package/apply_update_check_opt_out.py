@@ -7,13 +7,19 @@ module is the tested spec for the same file shapes:
 - Qt bundle: ``%LOCALAPPDATA%\\activitywatch\\aw-server\\settings.json``
   (``newReleaseCheckData.isEnabled = false``). Missing files are created;
   existing files keep every other key.
-- Tauri bundle: marker
-  ``%APPDATA%\\activitywatch\\aw-tauri\\disable-update-check``. If
+- Tauri bundle: marker ``disable-update-check`` in aw-tauri's config folder,
+  ``%LOCALAPPDATA%\\activitywatch\\aw-tauri`` (v0.14.0 used the Roaming
+  ``%APPDATA%`` folder, see :func:`choose_tauri_config_dir`). If
   ``config.toml`` already exists, ``[updates] check`` is set to false
   without rewriting the rest of the file. A missing config is left missing
   so aw-tauri can still write its first-run defaults; the marker is what
   disables the check on that first run (ActivityWatch/aw-tauri#314 plus the
   installer marker).
+
+Only the desktop app's own check is switched off. The web interface keeps its
+setting in aw-server-rust's database (``settings.newReleaseCheckData``), which
+an installer cannot write while the server is not running; the Tauri privacy
+page says so instead.
 """
 
 from __future__ import annotations
@@ -107,6 +113,42 @@ def _set_inline_updates_check_false(toml_text: str, match: re.Match) -> str:
     return toml_text[: brace + 1] + " check = false " + toml_text[brace + 1 :]
 
 
+TAURI_REL = Path("activitywatch") / "aw-tauri"
+# Names aw-server-rust's folder migration leaves behind; they do not count as
+# content (``is_marker_name`` in aw_server::dirs).
+_MIGRATION_TAGS = (".migrating-", ".migrated-", ".pre-migration-")
+
+
+def _has_entries(folder: Path) -> bool:
+    try:
+        return any(
+            not any(tag in entry.name for tag in _MIGRATION_TAGS)
+            for entry in folder.iterdir()
+        )
+    except OSError:
+        return False
+
+
+def choose_tauri_config_dir(local_root: Path, roaming_root: Path | None) -> Path:
+    """Return the folder aw-tauri will read its config from.
+
+    aw-tauri v0.14.0 kept it under Roaming ``%APPDATA%``; later versions use
+    ``%LOCALAPPDATA%`` and move the old folder over at first start. The choice
+    mirrors ``choose_module_dir`` in aw-server-rust for a folder without a
+    database: the new folder wins if it has any content or the old one is
+    empty. A marker written into an empty new folder would therefore make
+    aw-tauri skip a user's existing Roaming config, so the opt-out goes where
+    the config is.
+    """
+    target = local_root / TAURI_REL
+    if roaming_root is None:
+        return target
+    misplaced = roaming_root / TAURI_REL
+    if _has_entries(misplaced) and not _has_entries(target):
+        return misplaced
+    return target
+
+
 def apply_tauri_opt_out(config_dir: Path) -> None:
     """Write the disable marker; patch config.toml only when it already exists."""
     config_dir.mkdir(parents=True, exist_ok=True)
@@ -130,12 +172,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--localappdata",
         type=Path,
-        help="Override %%LOCALAPPDATA%% (Qt settings.json parent root).",
+        help="Override %%LOCALAPPDATA%% (Qt settings.json, Tauri config folder).",
     )
     parser.add_argument(
         "--appdata",
         type=Path,
-        help="Override %%APPDATA%% (Tauri config dir parent root).",
+        help="Override %%APPDATA%% (where aw-tauri v0.14.0 kept its config).",
     )
     args = parser.parse_args(argv)
 
@@ -145,10 +187,10 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("--localappdata is required for --bundle qt")
         apply_qt_settings(root / QT_SETTINGS_REL)
     else:
-        root = args.appdata
+        root = args.localappdata
         if root is None:
-            raise SystemExit("--appdata is required for --bundle tauri")
-        apply_tauri_opt_out(root / "activitywatch" / "aw-tauri")
+            raise SystemExit("--localappdata is required for --bundle tauri")
+        apply_tauri_opt_out(choose_tauri_config_dir(root, args.appdata))
     return 0
 
 

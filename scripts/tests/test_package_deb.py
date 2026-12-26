@@ -52,6 +52,8 @@ def make_tree(tmp_path: Path, version: str) -> Path:
     dist.mkdir(parents=True)
     (dist / "aw-qt.desktop").write_text("[Desktop Entry]\nExec=aw-qt\n")
     (dist / "aw-qt").write_text("")
+    (dist / "media" / "logo").mkdir(parents=True)
+    (dist / "media" / "logo" / "logo.png").write_text("")
     bindir = tmp_path / "bin"
     bindir.mkdir()
     for name, content in STUBS.items():
@@ -164,3 +166,11 @@ def test_rebuild_drops_stale_files(tmp_path: Path) -> None:
     files = (root / "activitywatch_0.14.0.files").read_text()
     assert "removed-module" not in files
     assert "./opt/activitywatch/aw-qt" in files
+
+
+def test_icon_is_installed_where_menus_look(tmp_path: Path) -> None:
+    root = make_tree(tmp_path, "v0.14.0")
+    result = run_package_deb(tmp_path, root)
+    assert result.returncode == 0, result.stderr
+    files = (root / "activitywatch_0.14.0.files").read_text().splitlines()
+    assert "./usr/share/icons/hicolor/512x512/apps/activitywatch.png" in files

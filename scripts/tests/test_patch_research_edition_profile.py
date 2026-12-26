@@ -345,9 +345,39 @@ def test_windows_installer_is_a_separate_product(tmp_path: Path, target: str):
     # Shortcut / uninstall identity must still *derive* from MyAppName. If
     # upstream ever hardcodes the name here, the research build would install a
     # shortcut and uninstall entry indistinguishable from a standard install.
-    for line in ("{autoprograms}", "{autodesktop}", "{userstartup}"):
+    shortcuts = ["{autoprograms}", "{autodesktop}"]
+    if target == "qt":
+        shortcuts.append("{userstartup}")  # the Tauri app owns its own login item
+    for line in shortcuts:
         assert f'Name: "{line}\\{{#MyAppName}}"' in text
     assert "UninstallDisplayName={#MyAppName}\n" in text
+
+
+@pytest.mark.parametrize("edition", ["standard", "research"])
+def test_tauri_start_menu_shortcut_registers_the_toast_identity(
+    tmp_path: Path, edition: str
+):
+    """Windows drops toasts whose AppUserModelID no Start Menu shortcut carries.
+
+    tauri-plugin-notification sends them under the Tauri ``identifier``, so the
+    shortcut has to register that same string in both editions.
+    """
+    patches = patcher.TARGETS["tauri"]
+    identifier_patch = next(
+        p for p in patches if p.path.endswith("tauri.conf.json") and '"identifier"' in p.old
+    )
+    if edition == "standard":
+        iss = (_repo_root() / WINDOWS_REAL_FILES["tauri"]).read_text(encoding="utf-8")
+        conf = identifier_patch.old
+    else:
+        iss = _patch_real_file(tmp_path, WINDOWS_REAL_FILES["tauri"], patches)
+        conf = identifier_patch.new
+    identifier = re.search(r'"identifier": "([^"]+)"', conf).group(1)
+
+    shortcut = next(
+        line for line in iss.splitlines() if line.startswith('Name: "{autoprograms}')
+    )
+    assert f'AppUserModelID: "{identifier}"' in shortcut
 
 
 def test_windows_research_upgrade_removes_only_the_obsolete_server(tmp_path: Path):
@@ -361,6 +391,42 @@ def test_windows_research_upgrade_removes_only_the_obsolete_server(tmp_path: Pat
     # Delete the obsolete program directory only, not the install root or
     # participant databases/configuration under their user-data directories.
     assert entries == ['Type: filesandordirs; Name: "{app}\\aw-server"']
+
+
+@pytest.mark.parametrize("research", [False, True])
+def test_tauri_uninstall_cleans_only_its_edition_login_values(tmp_path: Path, research: bool):
+    text = _patch_real_file(
+        tmp_path,
+        WINDOWS_REAL_FILES["tauri"],
+        patcher.WINDOWS_PATCHES_TAURI if research else [],
+    )
+    # Resolve the Inno macros used by the uninstall code, like the preprocessor.
+    defines = dict(re.findall(r'^#define (\w+) "([^"\n]+)"$', text, re.MULTILINE))
+    code = re.sub(r"\{#(\w+)\}", lambda m: defines[m[1]], text.split("[Code]\n", 1)[1])
+    expected = "aw-tauri-research-edition" if research else "aw-tauri"
+    assert f"AutostartName = '{expected}';" in code
+    assert "RunKey = 'Software\\Microsoft\\Windows\\CurrentVersion\\Run';" in code
+    assert (
+        "StartupApprovedKey = "
+        "'Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run';"
+    ) in code
+    # Deletion is gated on the Run command pointing at this installation (either
+    # installed copy of the exe), so a portable copy registered under the same name
+    # keeps its login item. Both deletes sit inside that one guarded block and
+    # nowhere else.
+    for path in ("{app}\\aw-tauri.exe", "{app}\\aw-tauri\\aw-tauri.exe"):
+        assert f"Pos(Lowercase(ExpandConstant('{path}')), Command) > 0" in code
+    assert (
+        "  if RegQueryStringValue(HKCU, RunKey, AutostartName, Command) and\n"
+        "     PointsAtThisInstall(Command) then\n"
+        "  begin\n"
+        "    RegDeleteValue(HKCU, RunKey, AutostartName);\n"
+        "    RegDeleteValue(HKCU, StartupApprovedKey, AutostartName);\n"
+        "  end;\n"
+    ) in code
+    assert code.count("RegDeleteValue(") == 2
+    # No unconditional uninsdeletevalue entry may remain.
+    assert "uninsdeletevalue" not in text
 
 
 def test_windows_research_installers_do_not_collide_with_each_other(tmp_path: Path):
@@ -394,6 +460,20 @@ def test_windows_research_installers_do_not_collide_with_each_other(tmp_path: Pa
     assert "DefaultDirName={autopf}\\{#MyAppName}\n" in qt
     assert f"DefaultDirName={{autopf}}\\{patcher.BUNDLE_DIR_STEM}-Tauri\n" in tauri
     assert "DefaultDirName={autopf}\\ActivityWatch-Tauri\n" not in tauri
+
+
+def test_tauri_installer_leaves_autostart_to_the_app(tmp_path: Path):
+    """aw-tauri registers its own login item; a shortcut would outlive its toggle."""
+    text = _patch_real_file(tmp_path, WINDOWS_REAL_FILES["tauri"], patcher.WINDOWS_PATCHES_TAURI)
+    entries = [
+        line
+        for line in text.splitlines()
+        if "{userstartup}" in line or "{commonstartup}" in line or "{autostartup}" in line
+    ]
+    # Only the cleanup of the shortcut older installers created.
+    assert entries == ['Type: files; Name: "{userstartup}\\{#MyAppName}.lnk"']
+    assert entries[0] in text.split("\n[InstallDelete]\n", 1)[1].split("\n[", 1)[0]
+    assert "StartMenuEntry" not in text
 
 
 @pytest.fixture(
@@ -575,6 +655,15 @@ def test_linux_deb_installs_beside_a_standard_install(tmp_path: Path):
         assert f"$PKGDIR/{dest}/\n" not in script
 
 
+def test_linux_deb_installs_the_icon_its_desktop_entry_names(tmp_path: Path):
+    """dpkg refuses a second package that owns the same icon file."""
+    script = _patch_real_file(
+        tmp_path, "scripts/package/package-deb.sh", patcher.LINUX_PATCHES_QT
+    )
+    assert f"/usr/share/icons/hicolor/512x512/apps/{patcher.LINUX_ICON_ID}.png\n" in script
+    assert "/apps/activitywatch.png" not in script
+
+
 def test_linux_desktop_entry_is_rebranded(tmp_path: Path):
     """Menu/dock name and icon id must not read as a standard install."""
     entry = _patch_real_file(
@@ -747,3 +836,70 @@ def test_research_skips_the_default_database_recovery_probe(tmp_path: Path):
     text = path.read_text(encoding="utf-8")
     assert "migrated_v0140_default_database" not in text
     assert "    let recover_v0140_import = false;\n" in text
+
+
+# ActivityWatch/aw-server#267: resolve_profile(None) reads AW_PROFILE instead of
+# returning DEFAULT_PROFILE itself. Only the fallback sites matter here.
+_PROFILE_VIA_ENV = """import os
+from typing import Optional
+
+DEFAULT_PROFILE = "default"
+TESTING_PROFILE = "testing"
+
+
+def resolve_profile(profile: Optional[str], testing: bool) -> str:
+    if profile is None:
+        return TESTING_PROFILE if testing else profile_from_env()
+    return profile
+
+
+def profile_from_env(testing: bool = False) -> str:
+    profile = os.environ.get("AW_PROFILE", "")
+    if not profile:
+        return TESTING_PROFILE if testing else DEFAULT_PROFILE
+    try:
+        if not profile.isalnum():
+            raise ValueError(profile)
+    except ValueError:
+        return TESTING_PROFILE if testing else DEFAULT_PROFILE
+    return profile
+"""
+
+
+def _aw_server_patches():
+    return [
+        p for p in patcher.TARGETS["qt"] if p.path == "aw-server/aw_server/profile.py"
+    ]
+
+
+def test_profile_that_reads_the_env_still_ends_up_research(tmp_path: Path, monkeypatch):
+    dest = tmp_path / "aw-server" / "aw_server" / "profile.py"
+    dest.parent.mkdir(parents=True)
+    dest.write_text(_PROFILE_VIA_ENV, encoding="utf-8")
+
+    applied = patcher.apply_patches(tmp_path, _aw_server_patches(), check=False)
+    assert any(line.endswith("(already upstream)") for line in applied)
+
+    spec = importlib.util.spec_from_file_location("patched_env_profile", dest)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    monkeypatch.delenv("AW_PROFILE", raising=False)
+    assert module.resolve_profile(None, False) == "research"
+    assert module.resolve_profile(None, True) == "testing"
+    monkeypatch.setenv("AW_PROFILE", "Bad-Name!")
+    assert module.resolve_profile(None, False) == "research"
+    monkeypatch.setenv("AW_PROFILE", "default")
+    assert module.resolve_profile(None, False) == "default"
+
+
+def test_profile_none_branch_in_neither_form_fails_closed(tmp_path: Path):
+    dest = tmp_path / "aw-server" / "aw_server" / "profile.py"
+    dest.parent.mkdir(parents=True)
+    dest.write_text(
+        _PROFILE_VIA_ENV.replace("else profile_from_env()", "else read_profile()"),
+        encoding="utf-8",
+    )
+    with pytest.raises(patcher.PatchError, match="resolve_profile"):
+        patcher.apply_patches(tmp_path, _aw_server_patches(), check=True)

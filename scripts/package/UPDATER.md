@@ -8,7 +8,15 @@ Tauri embeds as its package version. `generate_latest_json.py` uses the same
 Development builds also receive a SemVer version, with a `dev.g<hash>` suffix.
 
 The standard build keeps its checked-in updater endpoint and public key.
-Research builds use only:
+An opt-in `[updates] channel = "beta"` setting in aw-tauri (after v0.14.4
+stable) reads the same key at:
+
+```text
+https://raw.githubusercontent.com/ActivityWatch/activitywatch/beta-updates/latest-beta.json
+```
+
+That file is a republish of each published standard release's `latest.json`
+(see [BETA_FEED.md](BETA_FEED.md)). Research builds use only:
 
 ```text
 https://raw.githubusercontent.com/ActivityWatch/activitywatch/research-updates/latest-research.json

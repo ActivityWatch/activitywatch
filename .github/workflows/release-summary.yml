@@ -1,0 +1,73 @@
+name: Release summary
+
+# Puts release-notes/<tag>.md on top of the release page of <tag>.
+on:
+  push:
+    branches: [master]
+    paths:
+      - release-notes/v*.md
+      - .github/workflows/release-summary.yml
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-summary
+
+jobs:
+  add-summary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # On a release event the default is the tag, which can be older than the summary.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - name: Add missing summaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          failed=0
+          tags=$(gh release list --limit 200 --json tagName --jq '.[].tagName')
+          for file in release-notes/v*.md; do
+            tag=$(basename "$file" .md)
+            if ! grep -qxF -- "$tag" <<<"$tags"; then
+              echo "$tag: no release yet"
+              continue
+            fi
+            # The heading is how a later run sees that the page is done.
+            if ! head -n 1 "$file" | grep -q '^## Summary'; then
+              echo "::error::$tag: $file must start with '## Summary'"
+              failed=1
+              continue
+            fi
+            if ! gh release view "$tag" --json body --jq .body > old.md; then
+              echo "::error::$tag: could not read the release page"
+              failed=1
+              continue
+            fi
+            # The marker stays when somebody rewords the heading on the page.
+            if grep -qE '^(## Summary|<!-- release-summary -->)' old.md; then
+              echo "$tag: has a summary already"
+              continue
+            fi
+            if ! grep -q '^# Installation' old.md; then
+              echo "::error::$tag: no '# Installation' heading to put the summary above"
+              failed=1
+              continue
+            fi
+            awk -v summary="$file" '
+              /^# Installation/ && !done { print "<!-- release-summary -->"; while ((getline line < summary) > 0) print line; print ""; done = 1 }
+              { print }
+            ' old.md > new.md
+            if ! gh release edit "$tag" --notes-file new.md; then
+              echo "::error::$tag: could not update the release page"
+              failed=1
+              continue
+            fi
+            echo "$tag: summary added"
+          done
+          exit "$failed"

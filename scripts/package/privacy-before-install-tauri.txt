@@ -1,0 +1,26 @@
+ActivityWatch privacy
+
+ActivityWatch stores your activity data on this computer. It does not send
+activity data to ActivityWatch or to any third party.
+
+Optional network use
+--------------------
+If "Check for updates automatically" is enabled (the default), the
+ActivityWatch app contacts GitHub when it starts to see whether a newer
+version is available (github.com/ActivityWatch/activitywatch/releases).
+
+The web interface has a check of its own: it may request api.github.com at
+most once per day. Unchecking the box here does NOT switch that one off. You
+can turn it off in the web interface under Settings > Check for new releases.
+
+Those requests include your IP address and user agent. They do not include
+your activity data. GitHub's privacy statement:
+
+  https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement
+
+You can turn the app's check off on the next page (uncheck "Check for updates
+automatically"), or later in the file config.toml in
+%LOCALAPPDATA%\activitywatch\aw-tauri (set check = false under [updates]).
+
+Other network use happens only when you ask for it (for example opening a
+link in the browser, or using the optional AI summary with your own API key).
