@@ -152,7 +152,7 @@ def choose_tauri_config_dir(local_root: Path, roaming_root: Path | None) -> Path
 def apply_tauri_opt_out(config_dir: Path) -> None:
     """Write the disable marker; patch config.toml only when it already exists."""
     config_dir.mkdir(parents=True, exist_ok=True)
-    (config_dir / DISABLE_MARKER_NAME).write_text("true\n", encoding="utf-8")
+    (config_dir / DISABLE_MARKER_NAME).write_bytes(b"true\n")
     config_path = config_dir / "config.toml"
     if config_path.is_file():
         # write_bytes keeps CRLF intact and works on Python 3.9, which the

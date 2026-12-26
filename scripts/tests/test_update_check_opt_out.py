@@ -371,3 +371,139 @@ def test_ps1_chooses_the_tauri_folder_like_the_python_spec():
     assert "Get-TauriConfigDir $LocalAppData $AppData" in text
     # Same migration leftovers as _MIGRATION_TAGS in the Python spec.
     assert "migrating|migrated|pre-migration" in text
+
+
+# The installer runs the PowerShell script, not the Python module. On Windows
+# these tests run the real script on the same files and compare the results.
+# Windows PowerShell 5.1 (powershell.exe) is what Inno Setup starts.
+POWERSHELL = shutil.which("powershell.exe")
+needs_powershell = pytest.mark.skipif(
+    not POWERSHELL, reason="needs Windows PowerShell"
+)
+
+
+def _run_ps1(bundle: str, local: Path, roaming: Path) -> None:
+    # Same switches as update-check-opt-out.iss, plus explicit folders.
+    result = subprocess.run(
+        [
+            POWERSHELL,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(PS1),
+            "-Bundle",
+            bundle,
+            "-LocalAppData",
+            str(local),
+            "-AppData",
+            str(roaming),
+        ],
+        capture_output=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+
+
+def _run_python(bundle: str, local: Path, roaming: Path) -> None:
+    args = ["--bundle", bundle, "--localappdata", str(local), "--appdata", str(roaming)]
+    assert opt_out.main(args) == 0
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+
+QT_SETTINGS = {
+    "missing": None,
+    "empty": b"",
+    "array-root": b"[1, 2]",
+    "other-keys": json.dumps(
+        {
+            "theme": "dark",
+            "name": "Bj\u00e4reholt <&'> \u65e5\u672c",
+            "always_active_pattern": "",
+            "devmode": False,
+            "landingpage": None,
+            "classes": [{"id": 0, "name": ["Work"], "rule": {"type": "regex"}}],
+            "views": [
+                {
+                    "id": "summary",
+                    "elements": [{"type": "top_apps", "size": 3, "props": {"a": []}}],
+                }
+            ],
+            "newReleaseCheckData": {
+                "isEnabled": True,
+                "howOftenToCheck": 86400,
+                "timesChecked": 3,
+                "nextCheckTime": "2026-01-01T00:00:00.000Z",
+            },
+        },
+        ensure_ascii=False,
+    ).encode("utf-8"),
+    "partial-check-data": b'{"newReleaseCheckData": {"isEnabled": true}}',
+}
+
+
+@needs_powershell
+@pytest.mark.parametrize("before", QT_SETTINGS.values(), ids=QT_SETTINGS.keys())
+def test_ps1_writes_the_same_qt_settings(tmp_path: Path, before: bytes | None):
+    results = []
+    for run in (_run_python, _run_ps1):
+        local = tmp_path / run.__name__
+        settings = local / opt_out.QT_SETTINGS_REL
+        if before is not None:
+            settings.parent.mkdir(parents=True)
+            settings.write_bytes(before)
+        run("qt", local, tmp_path / "roaming")
+        # Layout and escaping differ between the two; the data must not.
+        # utf-8, not utf-8-sig: a byte order mark would break aw-server.
+        results.append(json.loads(settings.read_bytes().decode("utf-8")))
+    assert results[1] == results[0]
+
+
+TAURI_CONFIGS = {
+    "missing": None,
+    "empty": "",
+    "no-updates-table": "port = 5600\n",
+    "no-final-newline": "port = 5600",
+    "check-true": "[updates]\ncheck = true\nauto_download = true\n",
+    "check-missing": "port = 5600\n\n[updates]\nauto_download = true\n",
+    "indented-with-comment": (
+        "port = 5600\ncheck = true\n\n[updates]\n  check = true # notify me\n"
+    ),
+    "crlf": "port = 5600\r\n[updates]\r\ncheck = true\r\n",
+    "crlf-check-missing": "[updates]\r\ninterval = 5\r\n",
+    "header-comment": "[updates] # update settings\r\ncheck = true\r\n",
+    "header-whitespace": "[ updates ]\ncheck = true\n",
+    "inline-table": "updates = { check = true, interval = 5 }\n",
+    "inline-table-check-missing": "updates = { interval = 5 }\n",
+    "inline-table-empty": "updates = {}\n",
+    "broken-header": "[updates]\n[broken\ncheck = true\n",
+    "array-of-tables": "[updates]\n\n[[updates.servers]]\ncheck = true\n",
+    "non-ascii": "# Bj\u00e4reholt \u65e5\u672c\n[updates]\ncheck = true\n",
+}
+
+
+@needs_powershell
+@pytest.mark.parametrize("folder", ("local", "roaming"))
+@pytest.mark.parametrize("before", TAURI_CONFIGS.values(), ids=TAURI_CONFIGS.keys())
+def test_ps1_writes_the_same_tauri_files(
+    tmp_path: Path, before: str | None, folder: str
+):
+    results = []
+    for run in (_run_python, _run_ps1):
+        root = tmp_path / run.__name__
+        root.mkdir()
+        if before is not None:
+            config = root / folder / opt_out.TAURI_REL / "config.toml"
+            config.parent.mkdir(parents=True)
+            config.write_bytes(before.encode("utf-8"))
+        run("tauri", root / "local", root / "roaming")
+        results.append(_tree(root))
+    assert results[1] == results[0]
+    assert any(name.endswith("disable-update-check") for name in results[1])
