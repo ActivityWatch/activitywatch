@@ -1,0 +1,78 @@
+name: Publish beta updater feed
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Standard release tag whose latest.json to republish (e.g. v0.14.3)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+# Distinct tags must not evict each other from Actions' one-pending-run slot.
+# Concurrent tags serialize at the publisher's CAS, retrying a changed parent.
+concurrency:
+  group: beta-feed-publisher-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: ${{ !endsWith(github.event.release.tag_name || inputs.tag, '-research') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      # On release events this workflow file comes from the tagged commit, so a
+      # tag without it starts no run (dispatch it by hand; see BETA_FEED.md).
+      # The checkout always uses the latest publisher from the default branch.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.9'
+      - run: pip install 'semver>=3,<4'
+      - name: Fetch published latest.json
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/latest.json" \
+            -o "${RUNNER_TEMP}/latest.json"
+      - name: Publish beta feed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          gh auth setup-git
+          read_parent() {
+            git ls-remote --refs "https://github.com/${GITHUB_REPOSITORY}.git" \
+              refs/heads/beta-updates | awk '{print $1}'
+          }
+          PARENT=$(read_parent)
+          PARENT=${PARENT:-absent}
+          for ATTEMPT in 1 2 3 4 5; do
+            if python3 scripts/package/publish_research_feed.py \
+              --channel beta \
+              --tag "$TAG" \
+              --manifest "${RUNNER_TEMP}/latest.json" \
+              --expected-parent "$PARENT" \
+              --work-dir "${RUNNER_TEMP}/beta-feed-${ATTEMPT}" \
+              --publish; then
+              exit 0
+            fi
+            NEXT_PARENT=$(read_parent)
+            NEXT_PARENT=${NEXT_PARENT:-absent}
+            # Unchanged parent means this was not a concurrent publisher race.
+            # Keep validation, signature, and transport failures visible.
+            if [ "$NEXT_PARENT" = "$PARENT" ]; then
+              exit 1
+            fi
+            PARENT=$NEXT_PARENT
+          done
+          echo "::error::Beta feed changed during all five publish attempts; retry this tag"
+          exit 1

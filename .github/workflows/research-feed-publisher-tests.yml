@@ -5,12 +5,14 @@ on:
       - 'scripts/package/publish_research_feed.py'
       - 'scripts/tests/test_publish_research_feed.py'
       - '.github/workflows/research-feed-publisher-tests.yml'
+      - '.github/workflows/beta-feed-publisher.yml'
   push:
     branches: [master]
     paths:
       - 'scripts/package/publish_research_feed.py'
       - 'scripts/tests/test_publish_research_feed.py'
       - '.github/workflows/research-feed-publisher-tests.yml'
+      - '.github/workflows/beta-feed-publisher.yml'
 permissions:
   contents: read
 
@@ -27,5 +29,5 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.9'
-      - run: pip install pytest 'semver>=3,<4'
+      - run: pip install pytest pyyaml 'semver>=3,<4'
       - run: python3 -m pytest scripts/tests/test_publish_research_feed.py -q

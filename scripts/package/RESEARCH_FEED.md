@@ -1,7 +1,9 @@
 # Research updater feed publisher
 
-`publish_research_feed.py` prepares an ordinary commit of
-`latest-research.json` on the `research-updates` branch. It preserves branch
+`publish_research_feed.py` (default `--channel research`) prepares an ordinary
+commit of `latest-research.json` on the `research-updates` branch. The same
+command publishes the standard beta channel (`--channel beta`); see
+[BETA_FEED.md](BETA_FEED.md). It preserves branch
 history and existing files. The default invocation changes only a new local
 checkout. `--publish` explicitly enables the remote update.
 
@@ -48,8 +50,10 @@ Validation requires:
 - An unauthenticated GitHub API read of the exact published, immutable,
   non-draft research release.
 - All required release targets: macOS arm64/x86_64, Linux arm64/x86_64
-  AppImage plus `linux-<arch>-deb` and `linux-<arch>-rpm`, and Windows
-  x86_64. A reduced platform rollout requires an explicit code review.
+  AppImage plus `linux-<arch>-deb` and `linux-<arch>-rpm`. A reduced platform
+  rollout requires an explicit code review. Windows x86_64 is accepted but not
+  required: releases ship no Windows updater artifact yet (#1493), so Windows
+  research installs get no auto-update and need a manual install.
 - A supported updater bundle and nonempty uploaded `.sig` asset for each
   platform, under the exact selected release and research filename prefix.
 - The manifest signature must equal the publicly downloaded `.sig` contents.
@@ -89,7 +93,7 @@ Standard release publication does not invoke this command or change this branch.
 ## Tests
 
 ```sh
-uv run --with pytest --with 'semver>=3,<4' python3 -m pytest \
+uv run --with pytest --with pyyaml --with 'semver>=3,<4' python3 -m pytest \
   "$REPO_ROOT/scripts/tests/test_publish_research_feed.py" -q
 ```
 
