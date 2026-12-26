@@ -827,3 +827,70 @@ def test_research_skips_the_default_database_recovery_probe(tmp_path: Path):
     text = path.read_text(encoding="utf-8")
     assert "migrated_v0140_default_database" not in text
     assert "    let recover_v0140_import = false;\n" in text
+
+
+# ActivityWatch/aw-server#267: resolve_profile(None) reads AW_PROFILE instead of
+# returning DEFAULT_PROFILE itself. Only the fallback sites matter here.
+_PROFILE_VIA_ENV = """import os
+from typing import Optional
+
+DEFAULT_PROFILE = "default"
+TESTING_PROFILE = "testing"
+
+
+def resolve_profile(profile: Optional[str], testing: bool) -> str:
+    if profile is None:
+        return TESTING_PROFILE if testing else profile_from_env()
+    return profile
+
+
+def profile_from_env(testing: bool = False) -> str:
+    profile = os.environ.get("AW_PROFILE", "")
+    if not profile:
+        return TESTING_PROFILE if testing else DEFAULT_PROFILE
+    try:
+        if not profile.isalnum():
+            raise ValueError(profile)
+    except ValueError:
+        return TESTING_PROFILE if testing else DEFAULT_PROFILE
+    return profile
+"""
+
+
+def _aw_server_patches():
+    return [
+        p for p in patcher.TARGETS["qt"] if p.path == "aw-server/aw_server/profile.py"
+    ]
+
+
+def test_profile_that_reads_the_env_still_ends_up_research(tmp_path: Path, monkeypatch):
+    dest = tmp_path / "aw-server" / "aw_server" / "profile.py"
+    dest.parent.mkdir(parents=True)
+    dest.write_text(_PROFILE_VIA_ENV, encoding="utf-8")
+
+    applied = patcher.apply_patches(tmp_path, _aw_server_patches(), check=False)
+    assert any(line.endswith("(already upstream)") for line in applied)
+
+    spec = importlib.util.spec_from_file_location("patched_env_profile", dest)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    monkeypatch.delenv("AW_PROFILE", raising=False)
+    assert module.resolve_profile(None, False) == "research"
+    assert module.resolve_profile(None, True) == "testing"
+    monkeypatch.setenv("AW_PROFILE", "Bad-Name!")
+    assert module.resolve_profile(None, False) == "research"
+    monkeypatch.setenv("AW_PROFILE", "default")
+    assert module.resolve_profile(None, False) == "default"
+
+
+def test_profile_none_branch_in_neither_form_fails_closed(tmp_path: Path):
+    dest = tmp_path / "aw-server" / "aw_server" / "profile.py"
+    dest.parent.mkdir(parents=True)
+    dest.write_text(
+        _PROFILE_VIA_ENV.replace("else profile_from_env()", "else read_profile()"),
+        encoding="utf-8",
+    )
+    with pytest.raises(patcher.PatchError, match="resolve_profile"):
+        patcher.apply_patches(tmp_path, _aw_server_patches(), check=True)
