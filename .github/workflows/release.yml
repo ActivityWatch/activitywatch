@@ -721,7 +721,10 @@ jobs:
             libxi-dev \
             libxrandr-dev \
             libxrender-dev \
-            libxkbcommon-dev
+            libxkbcommon-dev \
+            libxcb-cursor0
+          # PyInstaller only bundles what the build host has. Qt 6.5+ can't start
+          # without libxcb-cursor, and Mint and Ubuntu don't install it by default.
 
       - name: Install dependencies
         run: |
@@ -1088,6 +1091,7 @@ jobs:
             libXrender-devel \
             libxcb-devel \
             libxkbcommon-devel \
+            xcb-util-cursor \
             openssl-devel \
             kernel-headers \
             gcc \
@@ -1818,7 +1822,8 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb libxcb-cursor0 libxkbcommon-x11-0 libegl1 openbox xdotool x11-utils
+          # No libxcb-cursor0 here: users don't have it either, the bundle must bring it.
+          sudo apt-get install -y xvfb libxkbcommon-x11-0 libegl1 openbox xdotool x11-utils
           # The Tauri AppImage leaves the display-server libs to the host, as
           # every desktop install has them; the runner image does not.
           if [[ "${{ matrix.app }}" == tauri ]]; then
