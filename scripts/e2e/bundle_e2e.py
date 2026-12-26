@@ -1935,7 +1935,9 @@ def shutdown(proc: subprocess.Popen, timeout: float, appimage: bool = False) -> 
     """SIGTERM the entry point and report what is still running afterwards.
 
     Children left running (orphaned server or watchers) are a failure. An entry
-    point that stopped its children but did not exit itself is only reported.
+    point that stopped its children but did not exit itself is a failure too: a
+    regression there leaves aw-qt's single-instance lock held and blocks later
+    starts.
 
     An AppImage's entry point is the AppImage runtime, which forks the app,
     waits for it and dies on SIGTERM without passing it on, so signalling it
@@ -2004,11 +2006,33 @@ def shutdown(proc: subprocess.Popen, timeout: float, appimage: bool = False) -> 
         try:
             os.kill(pid, signal.SIGKILL)  # a process that left the groups we know of
         except ProcessLookupError:
+            # The process exited between the liveness check and this kill, so
+            # there is nothing left to signal; that is the outcome we wanted.
             pass
     proc.wait(timeout=10)
     still = wait_gone([p for p in leftover if p != proc.pid], 10)
     result["still_running"] = process_names(still) or {p: "?" for p in still}
     return result
+
+
+def shutdown_failures(label: str, result: Dict[str, object], timeout: float) -> List[str]:
+    """Failures for one shutdown() result: leftovers, a hang, or a surviving process."""
+    failures: List[str] = []
+    if result.get("surviving_children"):
+        failures.append(
+            f"{len(result['surviving_children'])} child process(es) survived SIGTERM to the entry point{label}"
+        )
+    if result.get("survivors_checked") and not result.get("entry_exited"):
+        failures.append(
+            f"entry point stopped its children but did not exit within {timeout:.0f}s of SIGTERM{label}"
+            + (f" (SIGKILLed {', '.join(map(str, result['killed'].values()))})" if result.get("killed") else "")
+        )
+    if result.get("still_running"):
+        failures.append(
+            f"{len(result['still_running'])} process(es) still running after SIGKILL{label}: "
+            + ", ".join(f"PID {p}: {c}" for p, c in result["still_running"].items())
+        )
+    return failures
 
 
 def run(args: argparse.Namespace) -> Dict[str, object]:
@@ -2181,11 +2205,6 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
         failures.extend(restart["failures"])  # type: ignore[arg-type]
         if "setup_error" in restart:
             report["setup_error"] = restart["setup_error"]
-        again = restart.get("shutdown")
-        if isinstance(again, dict) and again.get("surviving_children"):
-            failures.append(
-                f"{len(again['surviving_children'])} child process(es) survived SIGTERM after the restart"
-            )
 
     # Compared after shutdown (and the restart) so that writes on exit, and a
     # second start's legacy import, count too.
@@ -2201,21 +2220,10 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
 
     shut = report["shutdown"]
     if isinstance(shut, dict):
-        if shut.get("surviving_children"):
-            failures.append(
-                f"{len(shut['surviving_children'])} child process(es) survived SIGTERM to the entry point"
-            )
-        if shut.get("survivors_checked") and not shut.get("entry_exited"):
-            report.setdefault("warnings", []).append(  # type: ignore[union-attr]
-                f"entry point stopped its children but did not exit within {args.shutdown_timeout:.0f}s of SIGTERM"
-                + (f" (SIGKILLed {', '.join(map(str, shut['killed'].values()))})" if shut.get("killed") else "")
-            )
-    for label, result in (("", shut), (" after the restart", (report.get("restart") or {}).get("shutdown"))):  # type: ignore[union-attr]
-        if isinstance(result, dict) and result.get("still_running"):
-            failures.append(
-                f"{len(result['still_running'])} process(es) still running after SIGKILL{label}: "
-                + ", ".join(f"PID {p}: {c}" for p, c in result["still_running"].items())
-            )
+        failures.extend(shutdown_failures("", shut, args.shutdown_timeout))
+    restart_shut = (report.get("restart") or {}).get("shutdown")  # type: ignore[union-attr]
+    if isinstance(restart_shut, dict):
+        failures.extend(shutdown_failures(" after the restart", restart_shut, args.shutdown_timeout))
 
     log_dirs = [entry_log, home, *[Path(p) for p in args.log_dir]]
     if restart_log.exists():
