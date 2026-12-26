@@ -2133,6 +2133,86 @@ jobs:
           # which upload-artifact skips by default.
           include-hidden-files: true
 
+  e2e-distribution-switch:
+    # Same home folder, first the classic app, then the Tauri app and back
+    # (scripts/e2e/bundle_e2e.py --switch-to): the history has to survive
+    # both switches, one server may listen, and at most one autostart entry
+    # may exist. Nightly and with `ci:full` only; `release` does not wait for
+    # it, so a first red run costs a look, not a release.
+    name: Bundle E2E distribution switch (Linux, qt <-> tauri)${{ needs.nightly-submodules.outputs.latest == 'true' && ' [latest submodules]' || '' }}
+    needs: [nightly-submodules, build-qt, build-tauri]
+    if: >-
+      !cancelled()
+      && needs.build-qt.result == 'success'
+      && needs.build-tauri.result == 'success'
+      && (github.event_name == 'schedule'
+        || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download the Linux Qt zip and the Linux Tauri AppImage
+        uses: actions/download-artifact@v8
+        with:
+          pattern: builds-*ubuntu-2[24].04-py*
+          path: dist
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install a virtual display
+        run: |
+          sudo apt-get update
+          # No libxcb-cursor0: users don't have it either, the bundle must bring it.
+          sudo apt-get install -y xvfb libxkbcommon-x11-0 libegl1 openbox xdotool x11-utils stalonetray \
+            libwayland-server0 libwayland-client0 libwayland-cursor0 libwayland-egl1 libgbm1
+          Xvfb :99 -screen 0 1280x800x24 +extension MIT-SCREEN-SAVER > /tmp/xvfb.log 2>&1 &
+          sleep 2
+          DISPLAY=:99 openbox > /tmp/openbox.log 2>&1 &
+          DISPLAY=:99 stalonetray > /tmp/stalonetray.log 2>&1 &
+          tray_pid=$!
+          sleep 2
+          kill -0 "$tray_pid" || { cat /tmp/stalonetray.log; exit 1; }
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+
+      - name: Switch between the two apps in one home folder
+        run: |
+          set -euo pipefail
+          qt=$(find dist -path '*/updater/*' -prune -o -type f -name 'activitywatch-v*-linux-*.zip' -print | sort | head -1)
+          tauri=$(find dist -path '*/updater/*' -prune -o -type f -name 'activitywatch-tauri-v*-linux-*.AppImage' -print | sort | head -1)
+          if [[ -z "$qt" || -z "$tauri" ]]; then
+            echo "::error::need both the Qt zip ($qt) and the Tauri AppImage ($tauri)"
+            find dist -type f | sort
+            exit 1
+          fi
+          mkdir -p e2e
+          # Both directions, as users do them. Window and AFK driving gives
+          # the first run history that has to be there after each switch.
+          status=0
+          python3 scripts/e2e/bundle_e2e.py "$qt" --app qt --require-qt-tray \
+            --drive-windows 10 --drive-afk 20 --switch-to "$tauri" --switch-app tauri \
+            --workdir e2e/qt-to-tauri --report e2e/qt-to-tauri.json < /dev/null || status=1
+          python3 scripts/e2e/bundle_e2e.py "$tauri" --app tauri \
+            --drive-windows 10 --drive-afk 20 --switch-to "$qt" --switch-app qt \
+            --workdir e2e/tauri-to-qt --report e2e/tauri-to-qt.json < /dev/null || status=1
+          exit "$status"
+
+      - name: Upload e2e reports and logs
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-distribution-switch
+          path: |
+            e2e/*.json
+            e2e/*/entrypoint-output.log
+            e2e/*/entrypoint-*output.log
+            e2e/*/home/**/*.log
+          if-no-files-found: warn
+          include-hidden-files: true
+
   release-notes:
     name: Generate release notes
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
