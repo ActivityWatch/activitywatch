@@ -25,6 +25,7 @@ STUBS = {
     ),
     "apt-get": "#!/bin/bash\nexit 0\n",
     "jdupes": "#!/bin/bash\nexit 0\n",
+    "getconf": '#!/bin/bash\n[[ "$1" == GNU_LIBC_VERSION ]] && echo "glibc 2.35"\n',
     # Record the staged control file and tree, then emit the .deb dpkg-deb
     # would produce (named after the staging directory).
     "dpkg-deb": (
@@ -102,6 +103,15 @@ def test_control_version(tmp_path: Path, tag: str, expected: str) -> None:
     assert control_version(root, f"activitywatch_{plain}") == f"1:{expected}"
     name = tag.removesuffix("-research")
     assert (root / "dist" / f"activitywatch-{name}-linux-x86_64.deb").exists()
+
+
+def test_depends_on_the_build_host_glibc(tmp_path: Path) -> None:
+    root = make_tree(tmp_path, "v0.14.0")
+    result = run_package_deb(tmp_path, root)
+    assert result.returncode == 0, result.stderr
+    control = (root / "activitywatch_0.14.0.control").read_text()
+    assert "Depends: libc6 (>= 2.35), " in control
+    assert "_HERE" not in control
 
 
 @pytest.mark.skipif(shutil.which("dpkg") is None, reason="needs dpkg")
