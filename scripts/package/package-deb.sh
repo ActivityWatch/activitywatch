@@ -72,6 +72,8 @@ sudo chown -R root:root $PKGDIR
 sudo sed -i 's!Exec=aw-qt!Exec=/opt/activitywatch/aw-qt!' $PKGDIR/opt/activitywatch/aw-qt.desktop
 sudo cp $PKGDIR/opt/activitywatch/aw-qt.desktop $PKGDIR/etc/xdg/autostart/
 sudo cp $PKGDIR/opt/activitywatch/aw-qt.desktop $PKGDIR/usr/share/applications/
+# Without this list, dpkg overwrites the user's changes in /etc on every upgrade.
+(cd "$PKGDIR" && find etc -type f -printf '/%p\n') | sudo tee "$PKGDIR/DEBIAN/conffiles"
 
 # aw-qt.desktop says Icon=activitywatch: install that icon where menus look for it.
 sudo install -Dm644 $PKGDIR/opt/activitywatch/media/logo/logo.png \
