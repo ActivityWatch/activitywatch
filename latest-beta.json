@@ -1,0 +1,39 @@
+{
+  "notes": "ActivityWatch v0.14.5",
+  "platforms": {
+    "darwin-aarch64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTd245MThuZnlQM0tZd1VKSGhLZTgvRHFoOFVDcVphdUdDN1daYlpoVkY0UTRZd2FuSW9LMHFMZ2NKcDErN1lUS0U5c3ZFL2J5UjhJYSt1dFVNcldHdDhCcit3NHcrd2drPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NzIyNTY0CWZpbGU6YWN0aXZpdHl3YXRjaC10YXVyaS0wLjE0LjUtZGFyd2luLWFhcmNoNjQuYXBwLnRhci5negpXNnpJRmo0WTQ5a2lwRU9IcEdjRmR0Nm1SOXFXaHVldGlYRWhNNGJVb2ZBbFVZWHZpOFIweDlTYXBkT2ZrNXBETDdLZlVBZjd2NUhiM3UrbXY4NTZEdz09Cg==",
+      "url": "https://github.com/ActivityWatch/activitywatch/releases/download/v0.14.5/activitywatch-tauri-0.14.5-darwin-aarch64.app.tar.gz"
+    },
+    "darwin-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTd245MThuZnlQM0JsL0pXZUYzQzNubFNUMmRFN1ZxWmx1WS9uZ3dtRGJZSHp6NUttUjVramN2MjFlL0F2anY4NlBzTDNJREw2RGNIaWpGUnBHZHQvTzVMQWlZcHJ5dlE0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NzIyMjI5CWZpbGU6YWN0aXZpdHl3YXRjaC10YXVyaS0wLjE0LjUtZGFyd2luLXg4Nl82NC5hcHAudGFyLmd6CmZMUTFTYVZ0VzFKdHFmZk1ZYjF2aDNubit3cEtOQWZJYnI1Y2NwekZNaUdIYVpyOUkrckV5SWNEVVRLS1dCdWhLOFA2UjMrajd5d2lrZHBGeTNRb0NBPT0K",
+      "url": "https://github.com/ActivityWatch/activitywatch/releases/download/v0.14.5/activitywatch-tauri-0.14.5-darwin-x86_64.app.tar.gz"
+    },
+    "linux-aarch64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTd245MThuZnlQM0lETmZKL2ZKTExYUXZ1L3JQNWNQcStsN0NJK2pMMEJ4WmJXWHhMNkNjajJUV1BIOExiN2ZZUWN1ODVqWTd5VllReGgydXpCd2NsMmJlRW5wT2NVeXdJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NzIxNjk4CWZpbGU6YXctdGF1cmlfMC4xNC41X2FhcmNoNjQuQXBwSW1hZ2UJdmVyc2lvbjowLjE0LjUKK3BkQzBLUEQzNmUybjlaekFwUEcyS0JNOE51cXJLUzFtellsa1BkTWJ5S2g3bHhYTWROank5ZGdYeExvUnhOSFJhNkRlN0RDTEFZNHJzS3VPc3dYRGc9PQo=",
+      "url": "https://github.com/ActivityWatch/activitywatch/releases/download/v0.14.5/activitywatch-tauri-0.14.5-linux-aarch64.AppImage"
+    },
+    "linux-aarch64-deb": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTd245MThuZnlQM05jUE8vTEMrTVB1TFVUNkFXdVZvVkNFNnpSYXArakw1clZSYnN0azdPN0EvQXpWNG92RVVoQ0ttcmNvMW9OKzcraENHWEZ3VVhpalQ0VWxPZGVzOFE4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NzIxNjk4CWZpbGU6YXctdGF1cmlfMC4xNC41X2FybTY0LmRlYgl2ZXJzaW9uOjAuMTQuNQpmNmpCeXN2bGtTQXBhU2hUa0h0TTJBSWduRms4a2FmSjJWVW00TXdMdGE1K3JvOGl1QzNOODZManVaZTE4NEFCcHo2RmRvM1RibDZEaUNoR3pwdmFEQT09Cg==",
+      "url": "https://github.com/ActivityWatch/activitywatch/releases/download/v0.14.5/activitywatch-tauri-0.14.5-linux-aarch64-deb.deb"
+    },
+    "linux-aarch64-rpm": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTd245MThuZnlQM056SDNjUm5nNGxyVGdLZHJpbktXNHRCbDFoaDI1Yi81MTZSRzZRbWl0WFhqRDQ4QitscXFMNnFOblVOY2FRK1FoOFFTTGQ2Ynp3a2lhUzdVR05pT3djPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NzIxNjk4CWZpbGU6YXctdGF1cmktMC4xNC41LTEuYWFyY2g2NC5ycG0JdmVyc2lvbjowLjE0LjUKOEU1SDVYWW5qMGEzZ0t4TTh3VnMxWVNPWTlPVTFObVZ2a3ZSVVBtUnRxd2dMUTFPcWlFb0FTT3ArMVNLMk11bkJhQ1lIV1I3OFNqU0U2MXdNeXV6QlE9PQo=",
+      "url": "https://github.com/ActivityWatch/activitywatch/releases/download/v0.14.5/activitywatch-tauri-0.14.5-linux-aarch64-rpm.rpm"
+    },
+    "linux-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTd245MThuZnlQM0VEWlFybkkrSEJieUQ1WmlrRThuWHB2VzJGVVFFc091UFJyYjhhWHppUG93b0tteTIyZDNXa055b2VEaXpGWEhrWVdNemFxY0pZOTExOTBHS0tQOWdVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NzIxNTI0CWZpbGU6YXctdGF1cmlfMC4xNC41X2FtZDY0LkFwcEltYWdlCXZlcnNpb246MC4xNC41ClNFWlh6T1hVc1RZbE9jUDBVMFdhTVJVdzhrM0RFZTVTZXRmNDVGMUZKcFlGS0JSU0NXQjhwaWRYbFlsbU5SK2xWTnJUNWR3ZkVaSm14VHpZUm1NWkFnPT0K",
+      "url": "https://github.com/ActivityWatch/activitywatch/releases/download/v0.14.5/activitywatch-tauri-0.14.5-linux-x86_64.AppImage"
+    },
+    "linux-x86_64-deb": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTd245MThuZnlQM0RkTnFvc05wa1VJR0lLSnc4TkxwdERXck5tdWJGQnNUUG0wRXhoQjdwb21zbTZic1E4OHVGbExiR29LWGxROHM5NmwyMnFhS01jS3ZHMXhSZThPWEFzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NzIxNTI0CWZpbGU6YXctdGF1cmlfMC4xNC41X2FtZDY0LmRlYgl2ZXJzaW9uOjAuMTQuNQpGRmo2UnZYVW9RZ3FHZEVLd3lFcXdCN05WRXVXcThYM2ttS1JkMTJtRDk4QXJUekZ3K0pDSDBEaS80QmpSRlZzdzhhZ1ovWDE1TXhkN1BBMUFjK2lCZz09Cg==",
+      "url": "https://github.com/ActivityWatch/activitywatch/releases/download/v0.14.5/activitywatch-tauri-0.14.5-linux-x86_64-deb.deb"
+    },
+    "linux-x86_64-rpm": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTd245MThuZnlQM1AwcEJzd1ZySHNtVGJmQjYwd3RUbEZ3N2pDZy9xc2JYRFo0eTBvNmZHSTNqRnJUU0ovVmpLQmhrcVVwVEZRRk0xS2FtbFEydmR5MkNZR1dtaEJIVEEwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NzIxNTI0CWZpbGU6YXctdGF1cmktMC4xNC41LTEueDg2XzY0LnJwbQl2ZXJzaW9uOjAuMTQuNQpNbXBnTHE2ZWExM3F6MWlzMHhKYTJNWmhwR1l6YVVWcFgzTlJyNGlIVmJBRDlTcHhCQzdLY29lK011RmM1M1hzTTFRUUU2Y2hCUDhtejNVSXlhVnVEZz09Cg==",
+      "url": "https://github.com/ActivityWatch/activitywatch/releases/download/v0.14.5/activitywatch-tauri-0.14.5-linux-x86_64-rpm.rpm"
+    }
+  },
+  "pub_date": "2026-12-20T00:53:19Z",
+  "version": "0.14.5"
+}
