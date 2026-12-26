@@ -345,7 +345,10 @@ def test_windows_installer_is_a_separate_product(tmp_path: Path, target: str):
     # Shortcut / uninstall identity must still *derive* from MyAppName. If
     # upstream ever hardcodes the name here, the research build would install a
     # shortcut and uninstall entry indistinguishable from a standard install.
-    for line in ("{autoprograms}", "{autodesktop}", "{userstartup}"):
+    shortcuts = ["{autoprograms}", "{autodesktop}"]
+    if target == "qt":
+        shortcuts.append("{userstartup}")  # the Tauri app owns its own login item
+    for line in shortcuts:
         assert f'Name: "{line}\\{{#MyAppName}}"' in text
     assert "UninstallDisplayName={#MyAppName}\n" in text
 
@@ -421,6 +424,20 @@ def test_windows_research_installers_do_not_collide_with_each_other(tmp_path: Pa
     assert "DefaultDirName={autopf}\\{#MyAppName}\n" in qt
     assert f"DefaultDirName={{autopf}}\\{patcher.BUNDLE_DIR_STEM}-Tauri\n" in tauri
     assert "DefaultDirName={autopf}\\ActivityWatch-Tauri\n" not in tauri
+
+
+def test_tauri_installer_leaves_autostart_to_the_app(tmp_path: Path):
+    """aw-tauri registers its own login item; a shortcut would outlive its toggle."""
+    text = _patch_real_file(tmp_path, WINDOWS_REAL_FILES["tauri"], patcher.WINDOWS_PATCHES_TAURI)
+    entries = [
+        line
+        for line in text.splitlines()
+        if "{userstartup}" in line or "{commonstartup}" in line or "{autostartup}" in line
+    ]
+    # Only the cleanup of the shortcut older installers created.
+    assert entries == ['Type: files; Name: "{userstartup}\\{#MyAppName}.lnk"']
+    assert entries[0] in text.split("\n[InstallDelete]\n", 1)[1].split("\n[", 1)[0]
+    assert "StartMenuEntry" not in text
 
 
 @pytest.fixture(
