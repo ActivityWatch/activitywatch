@@ -655,6 +655,15 @@ def test_linux_deb_installs_beside_a_standard_install(tmp_path: Path):
         assert f"$PKGDIR/{dest}/\n" not in script
 
 
+def test_linux_deb_installs_the_icon_its_desktop_entry_names(tmp_path: Path):
+    """dpkg refuses a second package that owns the same icon file."""
+    script = _patch_real_file(
+        tmp_path, "scripts/package/package-deb.sh", patcher.LINUX_PATCHES_QT
+    )
+    assert f"/usr/share/icons/hicolor/512x512/apps/{patcher.LINUX_ICON_ID}.png\n" in script
+    assert "/apps/activitywatch.png" not in script
+
+
 def test_linux_desktop_entry_is_rebranded(tmp_path: Path):
     """Menu/dock name and icon id must not read as a standard install."""
     entry = _patch_real_file(
