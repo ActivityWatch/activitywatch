@@ -69,6 +69,10 @@ def test_make_package_opt_in_precedes_archive_and_default_is_unchanged():
         "PACKAGEABLES=",
         "SKIP_SERVER_RUST=true",
         "OS=Linux",
+        "TAURI_BUILD=false",
+        "AW_RESEARCH_EDITION=false",
+        "AW_EXTRAS=false",
+        "BUNDLE_LIBCRYPT=",
     ]
     default = subprocess.run(
         command, cwd=root, capture_output=True, text=True, check=True
@@ -109,6 +113,10 @@ def test_real_make_package_puts_compat_library_in_archive(tmp_path):
         "SUBMODULES=aw-qt",
         "SKIP_SERVER_RUST=true",
         "OS=Linux",
+        "TAURI_BUILD=false",
+        "AW_RESEARCH_EDITION=false",
+        "AW_EXTRAS=false",
+        "BUNDLE_LIBCRYPT=",
     ]
     for enabled in (False, True):
         result = subprocess.run(
