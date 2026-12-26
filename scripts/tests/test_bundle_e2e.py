@@ -2388,3 +2388,79 @@ def test_activity_day_seeds_once_and_reads_both_launches(tmp_path, monkeypatch, 
         assert second["failures"] == expected
         assert report["failures"] == expected
     assert report["passed"] == (fault is None)
+
+
+@pytest.mark.parametrize("bucket_prefix", ["aw-watcher-window_", "aw-watcher-afk_"])
+@pytest.mark.parametrize("window_bucket", [True, False])
+@pytest.mark.parametrize(
+    "initialized,dialog,query_error,passed",
+    [(True, False, False, True), (False, False, False, False), (True, True, False, False), (True, False, True, False)],
+)
+def test_required_qt_tray_checks_startup_and_early_window_events(
+    tmp_path, monkeypatch, initialized, dialog, query_error, passed,
+    bucket_prefix, window_bucket,
+):
+    entry = tmp_path / "aw-qt"
+    entry.write_text("entry point")
+
+    class Process:
+        def poll(self):
+            return None
+
+    def launch(*args, **kwargs):
+        (tmp_path / "work" / "entrypoint-output.log").write_text(
+            "Initialized aw-qt and trayicon successfully\n"
+            if initialized
+            else "Waiting for system tray\n"
+        )
+        return Process()
+
+    urls = []
+
+    def get_json(url, **kwargs):
+        urls.append(url)
+        if url.endswith("/info"):
+            return {"testing": False}
+        if "/events?" in url:
+            if query_error:
+                raise OSError("server exited before tray validation")
+            return [{"data": {"app": "aw-qt", "title": "Systray"}}] if dialog else []
+        buckets = {"aw-watcher-afk_test": {}}
+        if window_bucket:
+            buckets["aw-watcher-window_test"] = {}
+        return buckets
+
+    monkeypatch.setattr(e2e, "port_in_use", lambda port: False)
+    monkeypatch.setattr(e2e, "unpack", lambda *args: tmp_path)
+    monkeypatch.setattr(e2e, "find_entrypoint", lambda *args: entry)
+    monkeypatch.setattr(e2e, "launch", launch)
+    monkeypatch.setattr(e2e, "get_json", get_json)
+    monkeypatch.setattr(e2e, "shutdown", lambda *args, **kwargs: {})
+    args = e2e.parse_args(
+        [
+            str(tmp_path),
+            "--app",
+            "qt",
+            "--duration",
+            "0.01",
+            "--interval",
+            "0.01",
+            "--require-qt-tray",
+            "--bucket-prefix",
+            bucket_prefix,
+            "--workdir",
+            str(tmp_path / "work"),
+        ]
+    )
+    report = e2e.run(args)
+    assert report["passed"] is (passed and window_bucket)
+    assert report["qt_tray"]["initialized"] is initialized
+    assert report["qt_tray"]["systray_window_events"] == int(dialog and window_bucket)
+    if not window_bucket:
+        assert any("no bucket with prefix aw-watcher-window_" in failure for failure in report["failures"])
+    if query_error and window_bucket:
+        assert any("server exited before tray validation" in failure for failure in report["failures"])
+        assert "shutdown" in report
+    # Query the whole isolated run, not the driver's start-filtered window events:
+    # the startup dialog can disappear before the Tier 1 driver starts.
+    assert any("aw-watcher-window_test/events?limit=-1" in url for url in urls) is window_bucket
