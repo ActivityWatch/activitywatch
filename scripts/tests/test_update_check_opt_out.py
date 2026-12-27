@@ -660,6 +660,40 @@ def test_tauri_utf8_bom(tmp_path: Path, backend: str, newline: str):
         assert config.read_bytes() == before.replace("true", "false").encode("utf-8")
 
 
+@pytest.mark.parametrize("backend", ("python", "powershell"))
+@pytest.mark.parametrize("note", ('note = "}"', "note = '}'", '"}" = "{"'))
+def test_tauri_inline_quoted_braces(tmp_path: Path, backend: str, note: str):
+    if backend == "powershell" and not POWERSHELL:
+        pytest.skip("needs Windows PowerShell")
+    run = _run_python if backend == "python" else _run_ps1
+    local, roaming = tmp_path / "local", tmp_path / "roaming"
+    config = local / opt_out.TAURI_REL / "config.toml"
+    config.parent.mkdir(parents=True)
+    before = f"updates = {{ {note}, check = true }}\n"
+    config.write_bytes(before.encode("utf-8"))
+    run("tauri", local, roaming)
+    assert config.read_bytes() == before.replace(
+        "check = true", "check = false"
+    ).encode("utf-8")
+
+
+@pytest.mark.parametrize("backend", ("python", "powershell"))
+def test_qt_utf8_bom(tmp_path: Path, backend: str):
+    if backend == "powershell" and not POWERSHELL:
+        pytest.skip("needs Windows PowerShell")
+    run = _run_python if backend == "python" else _run_ps1
+    local, roaming = tmp_path / "local", tmp_path / "roaming"
+    settings = local / opt_out.QT_SETTINGS_REL
+    settings.parent.mkdir(parents=True)
+    settings.write_bytes(
+        b'\xef\xbb\xbf{"newReleaseCheckData":{"isEnabled":true},"port":5601}\r\n'
+    )
+    run("qt", local, roaming)
+    saved = json.loads(settings.read_text(encoding="utf-8"))
+    assert saved["newReleaseCheckData"]["isEnabled"] is False
+    assert saved["port"] == 5601
+
+
 TAURI_CONFIGS = {
     "missing": None,
     "empty": "",

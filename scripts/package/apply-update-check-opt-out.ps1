@@ -127,6 +127,23 @@ function Get-SearchableInlineToml([string]$Text) {
     })
 }
 
+function Get-InlineTableEnd([string]$Text, [int]$Start) {
+    # Consume quoted strings/keys before the brace token.
+    $tokens = $InlineTokens + '|(?<brace>[{}])'
+    $depth = 0
+    foreach ($token in [regex]::Matches($Text.Substring($Start), $tokens)) {
+        if ($token.Groups['brace'].Value -eq '{') {
+            $depth += 1
+        } elseif ($token.Groups['brace'].Value -eq '}') {
+            $depth -= 1
+            if ($depth -eq 0) {
+                return $Start + $token.Index
+            }
+        }
+    }
+    return -1
+}
+
 function Apply-TauriOptOut([string]$Dir) {
     $dir = $Dir
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -160,7 +177,7 @@ function Apply-TauriOptOut([string]$Dir) {
         $inline = [regex]::Match($root, "(?m)^[ \t]*$UpdatesKey[ \t]*=[ \t]*\{")
         if ($inline.Success) {
             $brace = $text.IndexOf("{", $inline.Index)
-            $close = if ($brace -ge 0) { $text.IndexOf("}", $brace + 1) } else { -1 }
+            $close = if ($brace -ge 0) { Get-InlineTableEnd $text $brace } else { -1 }
             if ($brace -ge 0 -and $close -gt $brace) {
                 $inner = $text.Substring($brace + 1, $close - $brace - 1)
                 $check = [regex]::Match((Get-SearchableInlineToml $inner), "(?:^|,)([ \t]*$CheckKey[ \t]*=[ \t]*)(true|false)\b")

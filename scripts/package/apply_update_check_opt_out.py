@@ -103,7 +103,7 @@ def apply_qt_settings(settings_path: Path) -> dict:
     settings_path.parent.mkdir(parents=True, exist_ok=True)
     data: dict
     if settings_path.is_file():
-        raw = settings_path.read_text(encoding="utf-8")
+        raw = settings_path.read_text(encoding="utf-8-sig")
         data = json.loads(raw) if raw.strip() else {}
         if not isinstance(data, dict):
             data = {}
@@ -158,10 +158,24 @@ def _set_updates_check_false(toml_text: str) -> str:
     return toml_text + "\n[updates]\ncheck = false\n"
 
 
+def _inline_table_end(text: str, start: int) -> int:
+    # The string/key alternatives consume quoted braces before the brace token.
+    tokens = re.compile(_INLINE_TOKENS.pattern + r"|(?P<brace>[{}])")
+    depth = 0
+    for token in tokens.finditer(text, start):
+        if token.group("brace") == "{":
+            depth += 1
+        elif token.group("brace") == "}":
+            depth -= 1
+            if depth == 0:
+                return token.start()
+    return -1
+
+
 def _set_inline_updates_check_false(toml_text: str, match: re.Match) -> str:
     """Patch ``updates = { check = true }`` without defining the table twice."""
     brace = toml_text.find("{", match.start())
-    close = toml_text.find("}", brace + 1) if brace != -1 else -1
+    close = _inline_table_end(toml_text, brace) if brace != -1 else -1
     if brace == -1 or close == -1:
         return toml_text  # unparsable shape; leave the file untouched
     inner = toml_text[brace + 1 : close]
