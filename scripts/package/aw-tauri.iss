@@ -12,6 +12,7 @@
 #define MyAutostartName "aw-tauri"
 #define RootDir "..\.."
 #define DistDir "..\..\dist"
+#define AWUpdateCheckBundle "tauri"
 
 #pragma verboselevel 9
 
@@ -37,16 +38,19 @@ UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma
 SolidCompression=yes
 WizardStyle=modern
+InfoBeforeFile=privacy-before-install-tauri.txt
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "updatecheck"; Description: "Check for updates automatically"; GroupDescription: "Privacy";
 
 [Files]
 Source: "{#DistDir}\activitywatch\aw-tauri.exe"; DestDir: "{app}\aw-tauri"; Flags: ignoreversion
 Source: "{#DistDir}\activitywatch\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "apply-update-check-opt-out.ps1"; Flags: dontcopy
 
 [Icons]
 ; The app sends toasts under its Tauri identifier. Windows only shows toasts from
@@ -100,3 +104,5 @@ begin
     RegDeleteValue(HKCU, StartupApprovedKey, AutostartName);
   end;
 end;
+
+#include "update-check-opt-out.iss"

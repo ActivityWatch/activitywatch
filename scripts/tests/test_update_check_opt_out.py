@@ -1,0 +1,356 @@
+"""Installer privacy opt-out: JSON/TOML persistence and ISS wiring."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+PACKAGE = Path(__file__).resolve().parents[1] / "package"
+SCRIPT = PACKAGE / "apply_update_check_opt_out.py"
+SPEC = importlib.util.spec_from_file_location("apply_update_check_opt_out", SCRIPT)
+assert SPEC and SPEC.loader
+opt_out = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(opt_out)
+
+ISS_FILES = (
+    PACKAGE / "activitywatch-setup.iss",
+    PACKAGE / "aw-tauri.iss",
+)
+PRIVACY = PACKAGE / "privacy-before-install.txt"
+PRIVACY_TAURI = PACKAGE / "privacy-before-install-tauri.txt"
+PS1 = PACKAGE / "apply-update-check-opt-out.ps1"
+CODE_INCLUDE = PACKAGE / "update-check-opt-out.iss"
+
+
+def test_qt_creates_settings_json(tmp_path: Path):
+    settings = tmp_path / "activitywatch" / "aw-server" / "settings.json"
+    opt_out.apply_qt_settings(settings)
+    data = json.loads(settings.read_text(encoding="utf-8"))
+    assert data["newReleaseCheckData"]["isEnabled"] is False
+    assert data["newReleaseCheckData"]["howOftenToCheck"] == 86400
+    assert data["newReleaseCheckData"]["timesChecked"] == 0
+
+
+def test_qt_merges_existing_settings_without_dropping_other_keys(tmp_path: Path):
+    settings = tmp_path / "activitywatch" / "aw-server" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(
+        json.dumps(
+            {
+                "theme": "dark",
+                "newReleaseCheckData": {
+                    "isEnabled": True,
+                    "howOftenToCheck": 86400,
+                    "timesChecked": 3,
+                    "nextCheckTime": "2026-01-01T00:00:00.000Z",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    data = opt_out.apply_qt_settings(settings)
+    assert data["theme"] == "dark"
+    assert data["newReleaseCheckData"]["isEnabled"] is False
+    assert data["newReleaseCheckData"]["timesChecked"] == 3
+    assert data["newReleaseCheckData"]["nextCheckTime"] == "2026-01-01T00:00:00.000Z"
+
+
+def test_qt_cli(tmp_path: Path):
+    assert opt_out.main(["--bundle", "qt", "--localappdata", str(tmp_path)]) == 0
+    settings = tmp_path / opt_out.QT_SETTINGS_REL
+    assert json.loads(settings.read_text())["newReleaseCheckData"]["isEnabled"] is False
+
+
+def test_tauri_writes_marker_and_leaves_missing_config(tmp_path: Path):
+    config_dir = tmp_path / "activitywatch" / "aw-tauri"
+    opt_out.apply_tauri_opt_out(config_dir)
+    assert (config_dir / "disable-update-check").read_text(encoding="utf-8") == "true\n"
+    assert not (config_dir / "config.toml").exists()
+
+
+def test_tauri_sets_check_false_in_existing_config(tmp_path: Path):
+    config_dir = tmp_path / "activitywatch" / "aw-tauri"
+    config_dir.mkdir(parents=True)
+    (config_dir / "config.toml").write_text(
+        "port = 5600\n\n[updates]\nauto_download = true\n",
+        encoding="utf-8",
+    )
+    opt_out.apply_tauri_opt_out(config_dir)
+    text = (config_dir / "config.toml").read_text(encoding="utf-8")
+    assert "check = false" in text
+    assert "auto_download = true" in text
+    assert "port = 5600" in text
+
+
+def test_tauri_replaces_existing_check_true(tmp_path: Path):
+    config_dir = tmp_path / "activitywatch" / "aw-tauri"
+    config_dir.mkdir(parents=True)
+    (config_dir / "config.toml").write_text(
+        "[updates]\ncheck = true\nauto_download = true\n",
+        encoding="utf-8",
+    )
+    opt_out.apply_tauri_opt_out(config_dir)
+    text = (config_dir / "config.toml").read_text(encoding="utf-8")
+    assert text.count("check = false") == 1
+    assert "check = true" not in text
+
+
+def test_tauri_replaces_indented_check_with_comment_without_duplicate(tmp_path: Path):
+    config_dir = tmp_path / "activitywatch" / "aw-tauri"
+    config_dir.mkdir(parents=True)
+    (config_dir / "config.toml").write_text(
+        "port = 5600\ncheck = true\n\n[updates]\n  check = true # notify me\nauto_download = true\n",
+        encoding="utf-8",
+    )
+    opt_out.apply_tauri_opt_out(config_dir)
+    text = (config_dir / "config.toml").read_text(encoding="utf-8")
+    assert "  check = false # notify me" in text
+    assert text.count("check = false") == 1
+    assert "\ncheck = true\n" in text
+    assert "auto_download = true" in text
+    assert "port = 5600" in text
+
+
+@pytest.mark.parametrize("iss_path", ISS_FILES, ids=lambda p: p.name)
+def test_iss_wires_privacy_page_and_opt_out(iss_path: Path):
+    text = iss_path.read_text(encoding="utf-8")
+    page = "privacy-before-install-tauri.txt" if iss_path.name == "aw-tauri.iss" else "privacy-before-install.txt"
+    assert f"InfoBeforeFile={page}\n" in text
+    assert 'Name: "updatecheck"' in text
+    assert "Check for updates automatically" in text
+    assert "dontcopy" in text
+    assert "apply-update-check-opt-out.ps1" in text
+    assert '#include "update-check-opt-out.iss"' in text
+    assert "checkedonce" not in text
+    # Inno Setup tasks are checked by default (that's why desktopicon carries
+    # `Flags: unchecked`). There is no `checked` flag -- passing it makes ISCC
+    # fail with `Parameter "Flags" includes an unknown flag` -- so the opt-out
+    # task must carry no Flags at all and stay enabled by default.
+    updatecheck_line = re.search(r'Name: "updatecheck"[^\n]*', text).group(0)
+    assert "Flags:" not in updatecheck_line
+    assert "unchecked" not in updatecheck_line
+    if iss_path.name == "aw-tauri.iss":
+        assert '#define AWUpdateCheckBundle "tauri"' in text
+    else:
+        assert '#define AWUpdateCheckBundle "qt"' in text
+
+
+@pytest.mark.parametrize("page", (PRIVACY, PRIVACY_TAURI), ids=lambda p: p.name)
+def test_privacy_text_names_github_and_opt_out(page: Path):
+    text = page.read_text(encoding="utf-8")
+    assert re.search(r"(?<![\w.])github\.com", text)
+    assert re.search(r"(?<![\w.])api\.github\.com", text)
+    assert text.isascii()  # Inno reads .txt as ANSI without a BOM
+    assert "activity data" in text.lower()
+    assert "Check for updates automatically" in text
+    assert "SignPath" not in text  # no certificate claim before acceptance
+
+
+def test_tauri_privacy_text_says_the_web_interface_check_stays():
+    # An installer cannot write aw-server-rust's database-backed setting, so the
+    # page must not promise that the box switches off the web interface's check.
+    text = " ".join(PRIVACY_TAURI.read_text(encoding="utf-8").split())
+    assert "does NOT switch that one off" in text
+    assert "Settings > Check for new releases" in text
+    assert "%LOCALAPPDATA%\\activitywatch\\aw-tauri" in text
+
+
+def test_code_include_runs_on_postinstall_only_when_unchecked():
+    text = CODE_INCLUDE.read_text(encoding="utf-8")
+    assert "WizardIsTaskSelected('updatecheck')" in text
+    assert "ssPostInstall" in text
+    assert "apply-update-check-opt-out.ps1" in text
+    assert "ExecAsOriginalUser" in text
+    assert "Get-Content" not in PS1.read_text(encoding="utf-8")
+    assert text.lstrip().startswith("//")
+    assert PS1.is_file()
+
+
+def test_tauri_crlf_config_gets_single_updates_table(tmp_path: Path):
+    config_dir = tmp_path / "activitywatch" / "aw-tauri"
+    config_dir.mkdir(parents=True)
+    config = config_dir / "config.toml"
+    config.write_bytes(b"port = 5600\r\n[updates]\r\ncheck = true\r\n")
+    opt_out.apply_tauri_opt_out(config_dir)
+    assert config.read_bytes() == b"port = 5600\r\n[updates]\r\ncheck = false\r\n"
+
+    config.write_bytes(b"[updates]\r\ninterval = 5\r\n")
+    opt_out.apply_tauri_opt_out(config_dir)
+    text = config.read_bytes().decode()
+    assert text.count("[updates]") == 1
+    assert "check = false" in text
+
+
+def test_ps1_updates_header_regex_accepts_crlf_and_trailing_comment():
+    text = PS1.read_text(encoding="utf-8")
+    assert "\\r?$" in text
+    assert "(?:#[^\\r\\n]*)?" in text
+
+
+def test_installer_surfaces_opt_out_failure():
+    text = CODE_INCLUDE.read_text(encoding="utf-8")
+    assert text.count("SuppressibleMsgBox(") == 2
+
+
+def _opt_out_config(tmp_path: Path, body: str) -> str:
+    config_dir = tmp_path / "activitywatch" / "aw-tauri"
+    config_dir.mkdir(parents=True)
+    (config_dir / "config.toml").write_text(body, encoding="utf-8")
+    opt_out.apply_tauri_opt_out(config_dir)
+    return (config_dir / "config.toml").read_text(encoding="utf-8")
+
+
+def test_tauri_header_with_trailing_comment_is_patched_not_duplicated(tmp_path: Path):
+    text = _opt_out_config(
+        tmp_path, "[updates] # update settings\ncheck = true\nauto_download = true\n"
+    )
+    assert text.count("[updates]") == 1
+    assert "check = false" in text
+    assert "check = true" not in text
+    assert "auto_download = true" in text
+
+
+def test_tauri_header_with_inner_whitespace_is_patched(tmp_path: Path):
+    text = _opt_out_config(tmp_path, "[ updates ]\ncheck = true\n")
+    assert text.count("[ updates ]") == 1
+    assert "[updates]" not in text
+    assert "check = false" in text
+    assert "check = true" not in text
+
+
+def test_tauri_inline_updates_table_is_patched_in_place(tmp_path: Path):
+    text = _opt_out_config(tmp_path, "updates = { check = true, interval = 5 }\n")
+    assert "[updates]" not in text
+    assert text.count("updates = {") == 1
+    assert "check = false" in text
+    assert "interval = 5" in text
+
+
+def test_tauri_inline_updates_table_without_check_gets_one(tmp_path: Path):
+    text = _opt_out_config(tmp_path, "updates = { interval = 5 }\n")
+    assert "[updates]" not in text
+    assert "updates = { check = false, interval = 5 }" in text
+
+
+def test_tauri_crlf_header_with_comment_preserves_line_endings(tmp_path: Path):
+    config_dir = tmp_path / "activitywatch" / "aw-tauri"
+    config_dir.mkdir(parents=True)
+    config = config_dir / "config.toml"
+    config.write_bytes(b"[updates] # update settings\r\ncheck = true\r\n")
+    opt_out.apply_tauri_opt_out(config_dir)
+    assert config.read_bytes() == (
+        b"[updates] # update settings\r\ncheck = false\r\n"
+    )
+
+
+def test_tauri_non_header_bracket_line_does_not_end_the_section(tmp_path: Path):
+    """Only a well-formed table header ends the [updates] section."""
+    text = _opt_out_config(tmp_path, "[updates]\n[broken\ncheck = true\n")
+    assert text.count("check = false") == 1
+    assert "check = true" not in text
+
+
+def test_tauri_array_of_tables_ends_the_updates_section(tmp_path: Path):
+    text = _opt_out_config(
+        tmp_path, "[updates]\n\n[[updates.servers]]\ncheck = true\n"
+    )
+    assert text.startswith("[updates]\ncheck = false\n")
+    assert "[[updates.servers]]\ncheck = true" in text
+    assert text.count("check = false") == 1
+
+
+def test_ps1_normalizes_non_object_settings_root():
+    text = PS1.read_text(encoding="utf-8")
+    assert "PSCustomObject" in text
+
+
+def test_module_does_not_use_python_310_only_write_text_kwarg():
+    """ActivityWatch still supports Python 3.9 (pyproject: python = "^3.9")."""
+    import ast
+
+    tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if not isinstance(func, ast.Attribute) or func.attr != "write_text":
+            continue
+        assert not any(kw.arg == "newline" for kw in node.keywords), (
+            "Path.write_text(newline=...) requires Python 3.10"
+        )
+
+
+def _fill(folder: Path, name: str = "config.toml") -> None:
+    folder.mkdir(parents=True)
+    (folder / name).write_text("port = 5600\n", encoding="utf-8")
+
+
+def test_tauri_config_dir_is_local_on_a_new_machine(tmp_path: Path):
+    local, roaming = tmp_path / "local", tmp_path / "roaming"
+    chosen = opt_out.choose_tauri_config_dir(local, roaming)
+    assert chosen == local / "activitywatch" / "aw-tauri"
+
+
+def test_tauri_config_dir_is_local_when_it_already_exists(tmp_path: Path):
+    local, roaming = tmp_path / "local", tmp_path / "roaming"
+    _fill(local / "activitywatch" / "aw-tauri")
+    assert opt_out.choose_tauri_config_dir(local, roaming) == (
+        local / "activitywatch" / "aw-tauri"
+    )
+    # Roaming content does not move it back: aw-tauri keeps preferring Local.
+    _fill(roaming / "activitywatch" / "aw-tauri")
+    assert opt_out.choose_tauri_config_dir(local, roaming) == (
+        local / "activitywatch" / "aw-tauri"
+    )
+
+
+def test_tauri_config_dir_follows_the_v0140_roaming_config(tmp_path: Path):
+    local, roaming = tmp_path / "local", tmp_path / "roaming"
+    (local / "activitywatch" / "aw-tauri").mkdir(parents=True)  # exists, empty
+    _fill(roaming / "activitywatch" / "aw-tauri")
+    chosen = opt_out.choose_tauri_config_dir(local, roaming)
+    assert chosen == roaming / "activitywatch" / "aw-tauri"
+
+
+def test_tauri_migration_leftovers_do_not_count_as_content(tmp_path: Path):
+    local, roaming = tmp_path / "local", tmp_path / "roaming"
+    _fill(local / "activitywatch" / "aw-tauri", "x.migrated-1234")
+    _fill(roaming / "activitywatch" / "aw-tauri")
+    assert opt_out.choose_tauri_config_dir(local, roaming) == (
+        roaming / "activitywatch" / "aw-tauri"
+    )
+
+
+def test_tauri_cli_patches_the_roaming_config_of_an_update(tmp_path: Path):
+    local, roaming = tmp_path / "local", tmp_path / "roaming"
+    folder = roaming / "activitywatch" / "aw-tauri"
+    folder.mkdir(parents=True)
+    (folder / "config.toml").write_text("[updates]\ncheck = true\n", encoding="utf-8")
+    args = ["--bundle", "tauri", "--localappdata", str(local), "--appdata", str(roaming)]
+    assert opt_out.main(args) == 0
+    assert "check = false" in (folder / "config.toml").read_text(encoding="utf-8")
+    assert (folder / "disable-update-check").is_file()
+    # Nothing is created in the new folder: that would hide the old config.
+    assert not (local / "activitywatch" / "aw-tauri").exists()
+
+
+def test_tauri_cli_on_a_new_machine_writes_the_marker_under_local(tmp_path: Path):
+    local, roaming = tmp_path / "local", tmp_path / "roaming"
+    args = ["--bundle", "tauri", "--localappdata", str(local), "--appdata", str(roaming)]
+    assert opt_out.main(args) == 0
+    folder = local / "activitywatch" / "aw-tauri"
+    assert (folder / "disable-update-check").is_file()
+    assert not (folder / "config.toml").exists()
+    assert not roaming.exists()
+
+
+def test_ps1_chooses_the_tauri_folder_like_the_python_spec():
+    text = PS1.read_text(encoding="utf-8")
+    assert "function Get-TauriConfigDir" in text
+    assert "Get-TauriConfigDir $LocalAppData $AppData" in text
+    # Same migration leftovers as _MIGRATION_TAGS in the Python spec.
+    assert "migrating|migrated|pre-migration" in text

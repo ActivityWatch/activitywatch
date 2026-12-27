@@ -1,0 +1,23 @@
+ActivityWatch privacy
+
+ActivityWatch stores your activity data on this computer. It does not send
+activity data to ActivityWatch or to any third party.
+
+Optional network use
+--------------------
+If "Check for updates automatically" is enabled (the default), ActivityWatch
+contacts GitHub to see whether a newer version is available:
+
+  - the desktop app may request github.com/ActivityWatch/activitywatch/releases
+  - the web UI may request api.github.com at most once per day
+
+Those requests include your IP address and user agent. They do not include
+your activity data. GitHub's privacy statement:
+
+  https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement
+
+You can turn this off on the next page (uncheck "Check for updates
+automatically"), or later in Settings > Check for new releases.
+
+Other network use happens only when you ask for it (for example opening a
+link in the browser, or using the optional AI summary with your own API key).
