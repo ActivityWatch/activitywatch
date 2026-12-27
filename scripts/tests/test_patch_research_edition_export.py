@@ -114,6 +114,12 @@ def test_json_export_is_sanitized_before_headers_with_409(tmp_path: Path):
     assert "research_sanitized_export(datastore, bucket_id)?" in new
     assert new.index("research_sanitized_export") < new.index("Ok(Self {")
 
+    # The download name comes from the sanitized export, not from
+    # `export_filename`, whose bucket id contains the hostname
+    assert "let (sanitized, filename) = research_sanitized_export(" in new
+    assert "filename = export_filename(" not in util
+    assert "export.buckets.keys()" in helper
+
     # The responder only streams the sanitized spool
     responder = _fn_body(util, "impl<'r> Responder<'r, 'static> for BucketsExportRocket")
     assert "from_std(self.sanitized)" in responder
