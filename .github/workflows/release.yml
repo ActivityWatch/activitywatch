@@ -739,7 +739,8 @@ jobs:
         with:
           name: webui-dist-standard
           path: webui-dist/standard
-          retention-days: 7
+          # As long as GitHub allows re-running a failed build job, which needs this.
+          retention-days: 30
           if-no-files-found: error
 
       - name: Upload research aw-webui dist
@@ -748,7 +749,7 @@ jobs:
         with:
           name: webui-dist-research
           path: webui-dist/research
-          retention-days: 7
+          retention-days: 30
           if-no-files-found: error
 
   build-qt:
