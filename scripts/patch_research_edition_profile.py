@@ -131,6 +131,9 @@ class Patch:
     #: this appears exactly once, the patch is skipped instead of failing, so the
     #: patcher holds on both sides of an upstream change. Any other drift fails.
     upstream_form: str = ""
+    #: The same site as newer upstream source writes it, as ``(old, new)``. Used
+    #: only when ``old`` is gone and this one appears exactly once.
+    moved_to: tuple[str, str] = ("", "")
 
 
 # --- profile fallbacks ------------------------------------------------------
@@ -360,6 +363,12 @@ PORT_PATCHES_TAURI: List[Patch] = [
         "        UserConfig {\n            port: 5600,\n",
         f"        UserConfig {{\n            port: {RESEARCH_PORT},\n",
         "aw-tauri UserConfig::default port",
+        # ActivityWatch/aw-tauri#412: one function now supplies the default and
+        # fills in a config file without `port`.
+        moved_to=(
+            "fn default_port() -> u16 {\n    5600\n}\n",
+            f"fn default_port() -> u16 {{\n    {RESEARCH_PORT}\n}}\n",
+        ),
     ),
     Patch(
         "aw-client/aw_client/config.py",
@@ -789,7 +798,8 @@ def apply_patches(
             ) from None
 
         for patch in file_patches:
-            if patch.new in text:
+            moved_old, moved_new = patch.moved_to
+            if patch.new in text or (moved_new and moved_new in text):
                 # Declaration inserts keep `old` as a prefix of `new`, so a
                 # second run would silently double-insert without this check.
                 raise PatchError(
@@ -803,6 +813,10 @@ def apply_patches(
                 and text.count(patch.upstream_form) == 1
             ):
                 applied.append(f"{rel_path}: {patch.why} (already upstream)")
+                continue
+            if occurrences == 0 and moved_old and text.count(moved_old) == 1:
+                text = text.replace(moved_old, moved_new)
+                applied.append(f"{rel_path}: {patch.why}")
                 continue
             if occurrences not in patch.counts:
                 expected = (
