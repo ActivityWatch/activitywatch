@@ -606,6 +606,60 @@ def test_tauri_quoted_keys_and_headers(
     assert config.read_bytes().decode("utf-8") == after
 
 
+# Exercise the installer entry points, not just the TOML replacement helper.
+ARRAY_TAURI_CONFIGS = [
+    prefix + f"channels = [\n  {element}{comma}\n]\n" + setting
+    for prefix, setting in (
+        ("[updates]\n", "check = true\n"),
+        ("", "updates.check = true\n"),
+        ("", "updates.interval = 5\n"),
+        ("", "updates = { check = true }\n"),
+    )
+    for element in ('["stable"]', '[["stable"]\n  ],\n  ["beta"]')
+    for comma in (",", "", " # final element")
+]
+
+
+@pytest.mark.parametrize("before", ARRAY_TAURI_CONFIGS)
+@pytest.mark.parametrize("backend", ("python", "powershell"))
+def test_tauri_array_elements_are_not_table_headers(
+    tmp_path: Path, before: str, backend: str
+):
+    if backend == "powershell" and not POWERSHELL:
+        pytest.skip("needs Windows PowerShell")
+    run = _run_python if backend == "python" else _run_ps1
+    local, roaming = tmp_path / "local", tmp_path / "roaming"
+    config = local / opt_out.TAURI_REL / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_bytes(before.encode("utf-8"))
+    if "check = true" in before:
+        after = before.replace("check = true", "check = false")
+    else:
+        after = before.replace(
+            "updates.interval", "updates.check = false\nupdates.interval"
+        )
+    for _ in range(2):
+        run("tauri", local, roaming)
+        assert config.read_bytes() == after.encode("utf-8")
+        assert (config.parent / opt_out.DISABLE_MARKER_NAME).read_bytes() == b"true\n"
+
+
+@pytest.mark.parametrize("backend", ("python", "powershell"))
+@pytest.mark.parametrize("newline", ("\n", "\r\n"))
+def test_tauri_utf8_bom(tmp_path: Path, backend: str, newline: str):
+    if backend == "powershell" and not POWERSHELL:
+        pytest.skip("needs Windows PowerShell")
+    run = _run_python if backend == "python" else _run_ps1
+    local, roaming = tmp_path / "local", tmp_path / "roaming"
+    config = local / opt_out.TAURI_REL / "config.toml"
+    config.parent.mkdir(parents=True)
+    before = f"[updates]{newline}check = true{newline}"
+    config.write_bytes(b"\xef\xbb\xbf" + before.encode("utf-8"))
+    for _ in range(2):
+        run("tauri", local, roaming)
+        assert config.read_bytes() == before.replace("true", "false").encode("utf-8")
+
+
 TAURI_CONFIGS = {
     "missing": None,
     "empty": "",

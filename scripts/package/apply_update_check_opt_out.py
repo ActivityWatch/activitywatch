@@ -53,15 +53,17 @@ _CHECK_DOTTED = re.compile(
 )
 _CHECK_IN_SECTION = re.compile(rf"(?m)^([ \t]*{_CHECK_KEY}[ \t]*=[ \t]*)(true|false)\b")
 _CHECK_INLINE = re.compile(rf"(?:^|,)([ \t]*{_CHECK_KEY}[ \t]*=[ \t]*)(true|false)\b")
+_TABLE_PATH = rf"[ \t]*{_TABLE_KEY}(?:[ \t]*\.[ \t]*{_TABLE_KEY})*[ \t]*"
 _NEXT_TABLE = re.compile(
-    rf"(?m)^[ \t]*\[\[?[ \t]*{_TABLE_KEY}(?:[ \t]*\.[ \t]*{_TABLE_KEY})*[ \t]*\]"
+    rf"(?m)^[ \t]*(?:\[{_TABLE_PATH}\]|\[\[{_TABLE_PATH}\]\])[ \t]*(?:#[^\r\n]*)?\r?$"
 )
-# Consume comments and ordinary strings too, so triple quotes inside them do not
-# start a multiline string. Mask only multiline strings, preserving all offsets.
-_TOML_STRINGS = re.compile(
-    r'''#[^\r\n]*|(?P<multi>"""(?:[^"\\]|\\.|"(?!""))*"""(?:"{0,2})|'''
+# Consume headers, comments and strings before square brackets. Array elements
+# can look exactly like table headers, even with no trailing comma.
+_TOML_TOKENS = re.compile(
+    _NEXT_TABLE.pattern
+    + r'''|#[^\r\n]*|(?P<multi>"""(?:[^"\\]|\\.|"(?!""))*"""(?:"{0,2})|'''
     r"'''[\s\S]*?'''(?:'{0,2}))"
-    r"|\"(?:[^\"\\\r\n]|\\.)*\"|'[^'\r\n]*'",
+    r"|\"(?:[^\"\\\r\n]|\\.)*\"|'[^'\r\n]*'|(?P<bracket>[\[\]])",
     re.DOTALL,
 )
 _INLINE_TOKENS = re.compile(
@@ -70,13 +72,21 @@ _INLINE_TOKENS = re.compile(
 )
 
 
-def _mask_multiline_strings(text: str) -> str:
-    return _TOML_STRINGS.sub(
-        lambda match: re.sub(r"[^\r\n]", " ", match.group())
-        if match.group("multi") is not None
-        else match.group(),
-        text,
-    )
+def _mask_toml_values(text: str) -> str:
+    depth = 0
+
+    def mask(match: re.Match) -> str:
+        nonlocal depth
+        inside_array = depth > 0
+        if match.group("bracket") == "[":
+            depth += 1
+        elif match.group("bracket") == "]":
+            depth = max(0, depth - 1)
+        if inside_array or depth > 0 or match.group("multi") is not None:
+            return re.sub(r"[^\r\n]", " ", match.group())
+        return match.group()
+
+    return _TOML_TOKENS.sub(mask, text)
 
 
 def _mask_inline_strings(text: str) -> str:
@@ -116,7 +126,7 @@ def _set_updates_check_false(toml_text: str) -> str:
     Only the ``[updates]`` table is edited. Indented keys and trailing comments
     are kept; a missing ``check`` is inserted under the header.
     """
-    searchable = _mask_multiline_strings(toml_text)
+    searchable = _mask_toml_values(toml_text)
     header = _UPDATES_HEADER.search(searchable)
     if header:
         start = header.end()
@@ -209,7 +219,7 @@ def apply_tauri_opt_out(config_dir: Path) -> None:
     if config_path.is_file():
         # write_bytes keeps CRLF intact and works on Python 3.9, which the
         # repository still supports (Path.write_text(newline=...) is 3.10+).
-        text = _set_updates_check_false(config_path.read_bytes().decode("utf-8"))
+        text = _set_updates_check_false(config_path.read_bytes().decode("utf-8-sig"))
         config_path.write_bytes(text.encode("utf-8"))
 
 

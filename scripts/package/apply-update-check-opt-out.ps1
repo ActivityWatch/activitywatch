@@ -93,16 +93,24 @@ function Get-TauriConfigDir([string]$Local, [string]$Roaming) {
 $UpdatesKey = '(?:updates|"updates"|''updates'')'
 $CheckKey = '(?:check|"check"|''check'')'
 $TableKey = '(?:[A-Za-z0-9_-]+|"(?:[^"\\\r\n]|\\.)*"|''[^''\r\n]*'')'
-$NextTable = "(?m)^[ \t]*\[\[?[ \t]*$TableKey(?:[ \t]*\.[ \t]*$TableKey)*[ \t]*\]"
-# Consume comments and ordinary strings too, so embedded triple quotes do not
-# start a multiline string. Mask only multiline strings, preserving all offsets.
-$TomlStrings = '(?s)#[^\r\n]*|(?<multi>"""(?:[^"\\]|\\.|"(?!""))*"""(?:"{0,2})|''''''[\s\S]*?''''''(?:''{0,2}))|"(?:[^"\\\r\n]|\\.)*"|''[^''\r\n]*'''
+$TablePath = "[ \t]*$TableKey(?:[ \t]*\.[ \t]*$TableKey)*[ \t]*"
+$NextTable = "(?m)^[ \t]*(?:\[$TablePath\]|\[\[$TablePath\]\])[ \t]*(?:#[^\r\n]*)?\r?$"
+# Consume headers, comments and strings before square brackets. Array elements
+# can look exactly like table headers, even with no trailing comma.
+$TomlTokens = $NextTable + '|(?s)#[^\r\n]*|(?<multi>"""(?:[^"\\]|\\.|"(?!""))*"""(?:"{0,2})|''''''[\s\S]*?''''''(?:''{0,2}))|"(?:[^"\\\r\n]|\\.)*"|''[^''\r\n]*''|(?<bracket>[\[\]])'
 $InlineTokens = '(?:^|,)[ \t]*(?:"(?:[^"\\\r\n]|\\.)*"|''[^''\r\n]*'')[ \t]*=|(?<str>"(?:[^"\\\r\n]|\\.)*"|''[^''\r\n]*'')'
 
 function Get-SearchableToml([string]$Text) {
-    return [regex]::Replace($Text, $TomlStrings, [System.Text.RegularExpressions.MatchEvaluator]{
+    $state = @{ Depth = 0 }
+    return [regex]::Replace($Text, $TomlTokens, [System.Text.RegularExpressions.MatchEvaluator]{
         param($Match)
-        if ($Match.Groups['multi'].Success) {
+        $insideArray = $state.Depth -gt 0
+        if ($Match.Groups['bracket'].Value -eq '[') {
+            $state.Depth += 1
+        } elseif ($Match.Groups['bracket'].Value -eq ']') {
+            $state.Depth = [Math]::Max(0, $state.Depth - 1)
+        }
+        if ($insideArray -or $state.Depth -gt 0 -or $Match.Groups['multi'].Success) {
             return [regex]::Replace($Match.Value, '[^\r\n]', ' ')
         }
         return $Match.Value
