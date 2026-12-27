@@ -762,9 +762,6 @@ jobs:
         if: env.AW_RESEARCH_EDITION == 'true'
         run: |
           python3 scripts/patch_research_edition_config.py aw-watcher-window/aw_watcher_window/config.py
-          # Participants' machines must resume tracking after reboots without
-          # setup steps: enable start-at-login on first launch (aw-qt#131).
-          python3 scripts/patch_research_edition_awqt.py aw-qt/aw_qt/config.py
           # aw-awatcher replaces aw-watcher-window on Wayland: same title filter.
           python3 scripts/patch_research_edition_awatcher.py
 
@@ -821,6 +818,16 @@ jobs:
         run: |
           source venv/bin/activate || source venv/Scripts/activate
           python3 -m pytest scripts/tests/test_patch_research_edition_profile.py -q
+
+      # Participants' machines must resume tracking after reboots without
+      # setup steps: enable start-at-login on first launch (aw-qt#131) and
+      # start aw-server-rust. aw-qt's own tests assert the ordinary defaults
+      # (autostart_modules = ["aw-server", ...]), so this is baked after them,
+      # like the profile identity below; the editable install is collected at
+      # package time.
+      - name: Patch research edition aw-qt autostart defaults
+        if: env.AW_RESEARCH_EDITION == 'true'
+        run: python3 scripts/patch_research_edition_awqt.py aw-qt/aw_qt/config.py
 
       # Research Edition profile identity is baked AFTER the module test
       # suites: they assert the ordinary defaults (profile=default, port 5600)
@@ -1151,9 +1158,6 @@ jobs:
         if: env.AW_RESEARCH_EDITION == 'true'
         run: |
           python3 scripts/patch_research_edition_config.py aw-watcher-window/aw_watcher_window/config.py
-          # Participants' machines must resume tracking after reboots without
-          # setup steps: enable start-at-login on first launch (aw-qt#131).
-          python3 scripts/patch_research_edition_awqt.py aw-qt/aw_qt/config.py
           # aw-awatcher replaces aw-watcher-window on Wayland: same title filter.
           python3 scripts/patch_research_edition_awatcher.py
 
@@ -1193,6 +1197,16 @@ jobs:
         run: |
           source venv/bin/activate
           python3 -m pytest scripts/tests/test_patch_research_edition_profile.py -q
+
+      # Participants' machines must resume tracking after reboots without
+      # setup steps: enable start-at-login on first launch (aw-qt#131) and
+      # start aw-server-rust. aw-qt's own tests assert the ordinary defaults
+      # (autostart_modules = ["aw-server", ...]), so this is baked after them,
+      # like the profile identity below; the editable install is collected at
+      # package time.
+      - name: Patch research edition aw-qt autostart defaults
+        if: env.AW_RESEARCH_EDITION == 'true'
+        run: python3 scripts/patch_research_edition_awqt.py aw-qt/aw_qt/config.py
 
       # Research Edition profile identity is baked AFTER the module test
       # suites: they assert the ordinary defaults (profile=default, port 5600)
