@@ -73,8 +73,8 @@ fn configured_categories() -> Vec<String> {
         return Vec::new();
     };
     let path = watcher_config_path(&root, &crate::dirs::appname(), cfg!(windows));
-    match std::fs::read_to_string(&path) {
-        Ok(config) => categories_from_config(&config).unwrap_or_else(|err| {
+    match std::fs::read(&path) {
+        Ok(config) => categories_from_config(&decode_config(config)).unwrap_or_else(|err| {
             warn!("Ignoring study categories in {}: {err}", path.display());
             Vec::new()
         }),
@@ -84,6 +84,15 @@ fn configured_categories() -> Vec<String> {
             Vec::new()
         }
     }
+}
+
+/// The watcher also reads files that aren't UTF-8: an editor on Windows may have
+/// saved the config in the system's encoding. Such a file is read as Latin-1, so
+/// that one accented letter, even in a comment, doesn't lose all names.
+fn decode_config(config: Vec<u8>) -> String {
+    let text = String::from_utf8(config)
+        .unwrap_or_else(|err| err.as_bytes().iter().map(|&byte| byte as char).collect());
+    text.trim_start_matches('\u{feff}').to_string()
 }
 
 /// Where aw-watcher-window keeps its config. It is a Python module, and on
@@ -386,6 +395,18 @@ research_enabled = true
         }
         // Without the config, only the built-in names are allowed
         assert!(sanitize_with_categories(browser_export("News"), &[]).is_err());
+    }
+
+    #[test]
+    fn config_in_any_encoding_keeps_its_categories() {
+        let text = "[aw-watcher-window.research_category_map]\n\"café\" = \"Économie\"\n\"vrt\" = \"News\"\n";
+        let latin1: Vec<u8> = text.chars().map(|c| c as u8).collect();
+        let with_bom = [b"\xef\xbb\xbf", text.as_bytes()].concat();
+        for bytes in [text.as_bytes().to_vec(), latin1, with_bom] {
+            let names = categories_from_config(&decode_config(bytes)).unwrap();
+            assert!(names.contains(&"Économie".to_string()), "{names:?}");
+            assert!(names.contains(&"News".to_string()), "{names:?}");
+        }
     }
 
     #[test]
