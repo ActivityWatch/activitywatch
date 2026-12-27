@@ -35,8 +35,9 @@ def icon_from_app(app_path):
 # Uncomment to override the output volume name
 # volume_name = 'Test'
 
-# Volume format (see hdiutil create -help)
-format = defines.get('format', 'UDBZ')
+# Volume format (see hdiutil create -help). dmgbuild 2, which pip installs from Python 3.11 on, no longer
+# accepts bzip2 (UDBZ); ULFO is its default, works with the older version too, and opens from macOS 10.11 on.
+format = defines.get('format', 'ULFO')
 
 # Volume size
 size = defines.get('size', None)

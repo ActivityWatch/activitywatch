@@ -11,7 +11,7 @@ from pathlib import Path
 # PyInstaller supplies SPECPATH; runpy supplies __file__ in spec tests.
 spec_dir = Path(SPECPATH) if "SPECPATH" in globals() else Path(__file__).resolve().parent
 sys.path.insert(0, str(spec_dir / "scripts" / "package"))
-from bundle_version import cf_bundle_version, release_version
+from bundle_version import cf_bundle_version, oldest_macos, release_version
 
 import aw_core
 import flask_restx
@@ -261,6 +261,12 @@ if platform.system() == "Darwin":
             "the macOS bundle will not include it"
         )
     
+    # Qt decides the oldest macOS the app runs on.
+    import PyQt6
+
+    qt = Path(PyQt6.__file__).parent / "Qt6" / "lib" / "QtCore.framework"
+    minimum_macos = oldest_macos(qt / "Versions" / "A" / "QtCore")
+
     app = BUNDLE(
         *bundle_args,
         name="ActivityWatch.app",
@@ -273,6 +279,7 @@ if platform.system() == "Darwin":
             "NSPrincipalClass": "NSApplication",
             "CFBundleExecutable": "MacOS/aw-qt",
             "CFBundleIconFile": "logo.icns",
+            "LSMinimumSystemVersion": minimum_macos,
             "NSAppleEventsUsageDescription": "Please grant access to use Apple Events",
             # This could be set to a more specific version string (including the commit id, for example)
             "CFBundleVersion": cf_bundle_version(current_release),
