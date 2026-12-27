@@ -96,13 +96,24 @@ $TableKey = '(?:[A-Za-z0-9_-]+|"(?:[^"\\\r\n]|\\.)*"|''[^''\r\n]*'')'
 $NextTable = "(?m)^[ \t]*\[\[?[ \t]*$TableKey(?:[ \t]*\.[ \t]*$TableKey)*[ \t]*\]"
 # Consume comments and ordinary strings too, so embedded triple quotes do not
 # start a multiline string. Mask only multiline strings, preserving all offsets.
-$TomlStrings = '(?s)#[^\r\n]*|(?<multi>"""(?:[^"\\]|\\.|"(?!""))*"""|''''''[\s\S]*?'''''')|"(?:[^"\\\r\n]|\\.)*"|''[^''\r\n]*'''
+$TomlStrings = '(?s)#[^\r\n]*|(?<multi>"""(?:[^"\\]|\\.|"(?!""))*"""(?:"{0,2})|''''''[\s\S]*?''''''(?:''{0,2}))|"(?:[^"\\\r\n]|\\.)*"|''[^''\r\n]*'''
+$InlineTokens = '(?:^|,)[ \t]*(?:"(?:[^"\\\r\n]|\\.)*"|''[^''\r\n]*'')[ \t]*=|(?<str>"(?:[^"\\\r\n]|\\.)*"|''[^''\r\n]*'')'
 
 function Get-SearchableToml([string]$Text) {
     return [regex]::Replace($Text, $TomlStrings, [System.Text.RegularExpressions.MatchEvaluator]{
         param($Match)
         if ($Match.Groups['multi'].Success) {
             return [regex]::Replace($Match.Value, '[^\r\n]', ' ')
+        }
+        return $Match.Value
+    })
+}
+
+function Get-SearchableInlineToml([string]$Text) {
+    return [regex]::Replace($Text, $InlineTokens, [System.Text.RegularExpressions.MatchEvaluator]{
+        param($Match)
+        if ($Match.Groups['str'].Success) {
+            return (' ' * $Match.Length)
         }
         return $Match.Value
     })
@@ -144,7 +155,7 @@ function Apply-TauriOptOut([string]$Dir) {
             $close = if ($brace -ge 0) { $text.IndexOf("}", $brace + 1) } else { -1 }
             if ($brace -ge 0 -and $close -gt $brace) {
                 $inner = $text.Substring($brace + 1, $close - $brace - 1)
-                $check = [regex]::Match($inner, "(?:^|,)([ \t]*$CheckKey[ \t]*=[ \t]*)(true|false)\b")
+                $check = [regex]::Match((Get-SearchableInlineToml $inner), "(?:^|,)([ \t]*$CheckKey[ \t]*=[ \t]*)(true|false)\b")
                 if ($check.Success) {
                     $abs = $brace + 1 + $check.Groups[2].Index
                     $text = $text.Substring(0, $abs) + "false" + $text.Substring($abs + $check.Groups[2].Length)

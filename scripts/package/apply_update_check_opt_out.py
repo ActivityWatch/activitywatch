@@ -40,9 +40,9 @@ DISABLE_MARKER_NAME = "disable-update-check"
 QT_SETTINGS_REL = Path("activitywatch") / "aw-server" / "settings.json"
 
 # Bare and quoted spellings name the same TOML key.
-_UPDATES_KEY = r'''(?:updates|"updates"|'updates')'''
-_CHECK_KEY = r'''(?:check|"check"|'check')'''
-_TABLE_KEY = r'''(?:[A-Za-z0-9_-]+|"(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*')'''
+_UPDATES_KEY = r"""(?:updates|"updates"|'updates')"""
+_CHECK_KEY = r"""(?:check|"check"|'check')"""
+_TABLE_KEY = r"""(?:[A-Za-z0-9_-]+|"(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*')"""
 _UPDATES_HEADER = re.compile(
     rf"(?m)^[ \t]*\[[ \t]*{_UPDATES_KEY}[ \t]*\][ \t]*(?:#[^\r\n]*)?\r?$"
 )
@@ -59,10 +59,14 @@ _NEXT_TABLE = re.compile(
 # Consume comments and ordinary strings too, so triple quotes inside them do not
 # start a multiline string. Mask only multiline strings, preserving all offsets.
 _TOML_STRINGS = re.compile(
-    r'''#[^\r\n]*|(?P<multi>"""(?:[^"\\]|\\.|"(?!""))*"""|'''
-    r"'''[\s\S]*?''')"
+    r'''#[^\r\n]*|(?P<multi>"""(?:[^"\\]|\\.|"(?!""))*"""(?:"{0,2})|'''
+    r"'''[\s\S]*?'''(?:'{0,2}))"
     r"|\"(?:[^\"\\\r\n]|\\.)*\"|'[^'\r\n]*'",
     re.DOTALL,
+)
+_INLINE_TOKENS = re.compile(
+    r"""(?:^|,)[ \t]*(?:"(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*')[ \t]*=|"""
+    r"""(?P<str>"(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*')"""
 )
 
 
@@ -70,6 +74,15 @@ def _mask_multiline_strings(text: str) -> str:
     return _TOML_STRINGS.sub(
         lambda match: re.sub(r"[^\r\n]", " ", match.group())
         if match.group("multi") is not None
+        else match.group(),
+        text,
+    )
+
+
+def _mask_inline_strings(text: str) -> str:
+    return _INLINE_TOKENS.sub(
+        lambda match: " " * len(match.group())
+        if match.group("str") is not None
         else match.group(),
         text,
     )
@@ -142,7 +155,7 @@ def _set_inline_updates_check_false(toml_text: str, match: re.Match) -> str:
     if brace == -1 or close == -1:
         return toml_text  # unparsable shape; leave the file untouched
     inner = toml_text[brace + 1 : close]
-    check = _CHECK_INLINE.search(inner)
+    check = _CHECK_INLINE.search(_mask_inline_strings(inner))
     if check:
         value_start = brace + 1 + check.start(2)
         value_end = brace + 1 + check.end(2)

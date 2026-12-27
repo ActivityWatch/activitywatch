@@ -68,9 +68,20 @@ def test_ps1_replaces_non_object_release_check_data(tmp_path: Path):
         pytest.skip("PowerShell is not installed")
     settings = tmp_path / opt_out.QT_SETTINGS_REL
     settings.parent.mkdir(parents=True)
-    settings.write_text('{"theme":"dark","newReleaseCheckData":"old"}', encoding="utf-8")
+    settings.write_text(
+        '{"theme":"dark","newReleaseCheckData":"old"}', encoding="utf-8"
+    )
     subprocess.run(
-        [powershell, "-NoProfile", "-File", PS1, "-Bundle", "qt", "-LocalAppData", tmp_path],
+        [
+            powershell,
+            "-NoProfile",
+            "-File",
+            PS1,
+            "-Bundle",
+            "qt",
+            "-LocalAppData",
+            tmp_path,
+        ],
         check=True,
     )
     data = json.loads(settings.read_text(encoding="utf-8"))
@@ -136,7 +147,11 @@ def test_tauri_replaces_indented_check_with_comment_without_duplicate(tmp_path: 
 @pytest.mark.parametrize("iss_path", ISS_FILES, ids=lambda p: p.name)
 def test_iss_wires_privacy_page_and_opt_out(iss_path: Path):
     text = iss_path.read_text(encoding="utf-8")
-    page = "privacy-before-install-tauri.txt" if iss_path.name == "aw-tauri.iss" else "privacy-before-install.txt"
+    page = (
+        "privacy-before-install-tauri.txt"
+        if iss_path.name == "aw-tauri.iss"
+        else "privacy-before-install.txt"
+    )
     assert f"InfoBeforeFile={page}\n" in text
     assert 'Name: "updatecheck"' in text
     assert "Check for updates automatically" in text
@@ -292,9 +307,7 @@ def test_tauri_crlf_header_with_comment_preserves_line_endings(tmp_path: Path):
     config = config_dir / "config.toml"
     config.write_bytes(b"[updates] # update settings\r\ncheck = true\r\n")
     opt_out.apply_tauri_opt_out(config_dir)
-    assert config.read_bytes() == (
-        b"[updates] # update settings\r\ncheck = false\r\n"
-    )
+    assert config.read_bytes() == (b"[updates] # update settings\r\ncheck = false\r\n")
 
 
 def test_tauri_non_header_bracket_line_does_not_end_the_section(tmp_path: Path):
@@ -305,9 +318,7 @@ def test_tauri_non_header_bracket_line_does_not_end_the_section(tmp_path: Path):
 
 
 def test_tauri_array_of_tables_ends_the_updates_section(tmp_path: Path):
-    text = _opt_out_config(
-        tmp_path, "[updates]\n\n[[updates.servers]]\ncheck = true\n"
-    )
+    text = _opt_out_config(tmp_path, "[updates]\n\n[[updates.servers]]\ncheck = true\n")
     assert text.startswith("[updates]\ncheck = false\n")
     assert "[[updates.servers]]\ncheck = true" in text
     assert text.count("check = false") == 1
@@ -380,7 +391,14 @@ def test_tauri_cli_patches_the_roaming_config_of_an_update(tmp_path: Path):
     folder = roaming / "activitywatch" / "aw-tauri"
     folder.mkdir(parents=True)
     (folder / "config.toml").write_text("[updates]\ncheck = true\n", encoding="utf-8")
-    args = ["--bundle", "tauri", "--localappdata", str(local), "--appdata", str(roaming)]
+    args = [
+        "--bundle",
+        "tauri",
+        "--localappdata",
+        str(local),
+        "--appdata",
+        str(roaming),
+    ]
     assert opt_out.main(args) == 0
     assert "check = false" in (folder / "config.toml").read_text(encoding="utf-8")
     assert (folder / "disable-update-check").is_file()
@@ -390,7 +408,14 @@ def test_tauri_cli_patches_the_roaming_config_of_an_update(tmp_path: Path):
 
 def test_tauri_cli_on_a_new_machine_writes_the_marker_under_local(tmp_path: Path):
     local, roaming = tmp_path / "local", tmp_path / "roaming"
-    args = ["--bundle", "tauri", "--localappdata", str(local), "--appdata", str(roaming)]
+    args = [
+        "--bundle",
+        "tauri",
+        "--localappdata",
+        str(local),
+        "--appdata",
+        str(roaming),
+    ]
     assert opt_out.main(args) == 0
     folder = local / "activitywatch" / "aw-tauri"
     assert (folder / "disable-update-check").is_file()
@@ -410,9 +435,7 @@ def test_ps1_chooses_the_tauri_folder_like_the_python_spec():
 # these tests run the real script on the same files and compare the results.
 # Windows PowerShell 5.1 (powershell.exe) is what Inno Setup starts.
 POWERSHELL = shutil.which("powershell.exe")
-needs_powershell = pytest.mark.skipif(
-    not POWERSHELL, reason="needs Windows PowerShell"
-)
+needs_powershell = pytest.mark.skipif(not POWERSHELL, reason="needs Windows PowerShell")
 
 
 def _run_ps1(bundle: str, local: Path, roaming: Path) -> None:
@@ -504,48 +527,64 @@ def test_ps1_writes_the_same_qt_settings(tmp_path: Path, before: bytes | None):
     assert results[1] == results[0]
 
 
-QUOTED_TAURI_CONFIGS = [
-    (
-        f"{updates}.{check} = true # notify\n",
-        f"{updates}.{check} = false # notify\n",
-    )
-    for updates in ("updates", '"updates"', "'updates'")
-    for check in ("check", '"check"', "'check'")
-] + [
-    (
-        f"[{table}]\nupdates.check = true\n",
-        f"[{table}]\nupdates.check = true\n\n[updates]\ncheck = false\n",
-    )
-    for table in ('"server"', "'server'", 'server."child"', '["server"]')
-] + [
-    (
-        '[updates]\n["server"]\ncheck = true\n',
-        '[updates]\ncheck = false\n["server"]\ncheck = true\n',
-    ),
-    (
-        '["server"]\nupdates = { check = true }\n',
-        '["server"]\nupdates = { check = true }\n\n[updates]\ncheck = false\n',
-    ),
-    ('"updates".interval = 5\n', 'updates.check = false\n"updates".interval = 5\n'),
-    ('["updates"]\n"check" = true\n', '["updates"]\n"check" = false\n'),
-    ("['updates']\n'check' = true\n", "['updates']\n'check' = false\n"),
-    ('updates = { "check" = true }\n', 'updates = { "check" = false }\n'),
-    *[
+QUOTED_TAURI_CONFIGS = (
+    [
         (
-            f'note = {quote}\n["updates"]\ncheck = true\n{quote}\n[updates]\ncheck = true\n',
-            f'note = {quote}\n["updates"]\ncheck = true\n{quote}\n[updates]\ncheck = false\n',
+            f"{updates}.{check} = true # notify\n",
+            f"{updates}.{check} = false # notify\n",
         )
-        for quote in ('"""', "'''")
-    ],
-    *[
-        (prefix + "updates.check = true\n", prefix + "updates.check = false\n")
-        for prefix in (
-            '# triple quotes in a comment: """ and \'\'\'\n',
-            'note = \'"""\'\n',
-            'note = """escaped \\""" and a newline\n["server"]\n"""\n',
+        for updates in ("updates", '"updates"', "'updates'")
+        for check in ("check", '"check"', "'check'")
+    ]
+    + [
+        (
+            f"[{table}]\nupdates.check = true\n",
+            f"[{table}]\nupdates.check = true\n\n[updates]\ncheck = false\n",
         )
-    ],
-]
+        for table in ('"server"', "'server'", 'server."child"', '["server"]')
+    ]
+    + [
+        (
+            '[updates]\n["server"]\ncheck = true\n',
+            '[updates]\ncheck = false\n["server"]\ncheck = true\n',
+        ),
+        (
+            '["server"]\nupdates = { check = true }\n',
+            '["server"]\nupdates = { check = true }\n\n[updates]\ncheck = false\n',
+        ),
+        ('"updates".interval = 5\n', 'updates.check = false\n"updates".interval = 5\n'),
+        ('["updates"]\n"check" = true\n', '["updates"]\n"check" = false\n'),
+        ("['updates']\n'check' = true\n", "['updates']\n'check' = false\n"),
+        ('updates = { "check" = true }\n', 'updates = { "check" = false }\n'),
+        *[
+            (
+                f'note = {quote}\n["updates"]\ncheck = true\n{quote}\n[updates]\ncheck = true\n',
+                f'note = {quote}\n["updates"]\ncheck = true\n{quote}\n[updates]\ncheck = false\n',
+            )
+            for quote in ('"""', "'''")
+        ],
+        *[
+            (prefix + "updates.check = true\n", prefix + "updates.check = false\n")
+            for prefix in (
+                "# triple quotes in a comment: \"\"\" and '''\n",
+                'note = \'"""\'\n',
+                'note = """escaped \\""" and a newline\n["server"]\n"""\n',
+            )
+        ],
+        (
+            "updates = { note = ', \"check\" = true', check = true }\n",
+            "updates = { note = ', \"check\" = true', check = false }\n",
+        ),
+        (
+            'note = """text"""" # " """\n[updates]\ncheck = true\nnote2 = """another"""\n',
+            'note = """text"""" # " """\n[updates]\ncheck = false\nnote2 = """another"""\n',
+        ),
+        (
+            "note = '''text'''' # ' '''\n[updates]\ncheck = true\nnote2 = '''another'''\n",
+            "note = '''text'''' # ' '''\n[updates]\ncheck = false\nnote2 = '''another'''\n",
+        ),
+    ]
+)
 
 
 @pytest.mark.parametrize("before,after", QUOTED_TAURI_CONFIGS)
@@ -619,7 +658,9 @@ def _set_listable(folder: Path, listable: bool) -> None:
     if os.name == "nt":
         everyone = "*S-1-1-0"
         change = ["/remove:d", everyone] if listable else ["/deny", f"{everyone}:(RD)"]
-        subprocess.run(["icacls", str(folder), *change], check=True, capture_output=True)
+        subprocess.run(
+            ["icacls", str(folder), *change], check=True, capture_output=True
+        )
     else:
         folder.chmod(0o700 if listable else 0)
 
