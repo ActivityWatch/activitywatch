@@ -39,17 +39,23 @@ NEW_RELEASE_CHECK = {
 DISABLE_MARKER_NAME = "disable-update-check"
 QT_SETTINGS_REL = Path("activitywatch") / "aw-server" / "settings.json"
 
+# Bare and quoted spellings name the same TOML key.
+_UPDATES_KEY = r'''(?:updates|"updates"|'updates')'''
+_CHECK_KEY = r'''(?:check|"check"|'check')'''
+_TABLE_KEY = r'''(?:[A-Za-z0-9_-]+|"(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*')'''
 _UPDATES_HEADER = re.compile(
-    r"(?im)^[ \t]*\[[ \t]*updates[ \t]*\][ \t]*(?:#[^\r\n]*)?\r?$"
+    rf"(?m)^[ \t]*\[[ \t]*{_UPDATES_KEY}[ \t]*\][ \t]*(?:#[^\r\n]*)?\r?$"
 )
-_UPDATES_INLINE = re.compile(r"(?im)^[ \t]*updates[ \t]*=[ \t]*\{")
-_UPDATES_DOTTED = re.compile(r"(?m)^[ \t]*updates[ \t]*\.")
+_UPDATES_INLINE = re.compile(rf"(?m)^[ \t]*{_UPDATES_KEY}[ \t]*=[ \t]*\{{")
+_UPDATES_DOTTED = re.compile(rf"(?m)^[ \t]*{_UPDATES_KEY}[ \t]*\.")
 _CHECK_DOTTED = re.compile(
-    r"(?m)^[ \t]*updates[ \t]*\.[ \t]*check[ \t]*=[ \t]*(true|false)\b"
+    rf"(?m)^[ \t]*{_UPDATES_KEY}[ \t]*\.[ \t]*{_CHECK_KEY}[ \t]*=[ \t]*(true|false)\b"
 )
-_CHECK_IN_SECTION = re.compile(r"(?im)^([ \t]*check\s*=\s*)(true|false)\b")
-_CHECK_INLINE = re.compile(r"\b(check[ \t]*=[ \t]*)(true|false)\b")
-_NEXT_TABLE = re.compile(r"(?im)^[ \t]*\[\[?[ \t]*[A-Za-z0-9_.-]+[ \t]*\]")
+_CHECK_IN_SECTION = re.compile(rf"(?m)^([ \t]*{_CHECK_KEY}[ \t]*=[ \t]*)(true|false)\b")
+_CHECK_INLINE = re.compile(rf"(?:^|,)([ \t]*{_CHECK_KEY}[ \t]*=[ \t]*)(true|false)\b")
+_NEXT_TABLE = re.compile(
+    rf"(?m)^[ \t]*\[\[?[ \t]*{_TABLE_KEY}(?:[ \t]*\.[ \t]*{_TABLE_KEY})*[ \t]*\]"
+)
 
 
 def apply_qt_settings(settings_path: Path) -> dict:
@@ -92,13 +98,13 @@ def _set_updates_check_false(toml_text: str) -> str:
             value_end = start + check.end(2)
             return toml_text[:value_start] + "false" + toml_text[value_end:]
         return toml_text[:start] + "\ncheck = false" + toml_text[start:]
-    inline = _UPDATES_INLINE.search(toml_text)
-    if inline:
-        return _set_inline_updates_check_false(toml_text, inline)
-    # Dotted keys (updates.check = true) define the table too, but only above the
-    # first table header: below one they belong to that table.
+    # Root inline and dotted keys belong to another table below its header.
     first_table = _NEXT_TABLE.search(toml_text)
     root = toml_text[: first_table.start()] if first_table else toml_text
+    inline = _UPDATES_INLINE.search(root)
+    if inline:
+        return _set_inline_updates_check_false(toml_text, inline)
+    # Dotted keys (updates.check = true) define the table too.
     check = _CHECK_DOTTED.search(root)
     if check:
         return toml_text[: check.start(1)] + "false" + toml_text[check.end(1) :]

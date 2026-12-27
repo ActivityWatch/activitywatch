@@ -89,6 +89,12 @@ function Get-TauriConfigDir([string]$Local, [string]$Roaming) {
     return $target
 }
 
+# Bare and quoted spellings name the same TOML key.
+$UpdatesKey = '(?:updates|"updates"|''updates'')'
+$CheckKey = '(?:check|"check"|''check'')'
+$TableKey = '(?:[A-Za-z0-9_-]+|"(?:[^"\\\r\n]|\\.)*"|''[^''\r\n]*'')'
+$NextTable = "(?m)^[ \t]*\[\[?[ \t]*$TableKey(?:[ \t]*\.[ \t]*$TableKey)*[ \t]*\]"
+
 function Apply-TauriOptOut([string]$Dir) {
     $dir = $Dir
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -99,13 +105,13 @@ function Apply-TauriOptOut([string]$Dir) {
         return
     }
     $text = Read-Utf8NoBom $configPath
-    $header = [regex]::Match($text, "(?im)^[ \t]*\[[ \t]*updates[ \t]*\][ \t]*(?:#[^\r\n]*)?\r?$")
+    $header = [regex]::Match($text, "(?m)^[ \t]*\[[ \t]*$UpdatesKey[ \t]*\][ \t]*(?:#[^\r\n]*)?\r?$")
     if ($header.Success) {
         $start = $header.Index + $header.Length
-        $nxt = [regex]::Match($text.Substring($start), "(?im)^[ \t]*\[\[?[ \t]*[A-Za-z0-9_.-]+[ \t]*\]")
+        $nxt = [regex]::Match($text.Substring($start), $NextTable)
         $end = if ($nxt.Success) { $start + $nxt.Index } else { $text.Length }
         $body = $text.Substring($start, $end - $start)
-        $check = [regex]::Match($body, "(?im)^([ \t]*check\s*=\s*)(true|false)\b")
+        $check = [regex]::Match($body, "(?m)^([ \t]*$CheckKey[ \t]*=[ \t]*)(true|false)\b")
         if ($check.Success) {
             $abs = $start + $check.Groups[2].Index
             $len = $check.Groups[2].Length
@@ -116,13 +122,15 @@ function Apply-TauriOptOut([string]$Dir) {
     } else {
         # An inline table (updates = { ... }) already defines the table; appending
         # [updates] would make the file invalid TOML. Patch it in place instead.
-        $inline = [regex]::Match($text, "(?im)^[ \t]*updates[ \t]*=[ \t]*\{")
+        $nxt = [regex]::Match($text, $NextTable)
+        $root = if ($nxt.Success) { $text.Substring(0, $nxt.Index) } else { $text }
+        $inline = [regex]::Match($root, "(?m)^[ \t]*$UpdatesKey[ \t]*=[ \t]*\{")
         if ($inline.Success) {
             $brace = $text.IndexOf("{", $inline.Index)
             $close = if ($brace -ge 0) { $text.IndexOf("}", $brace + 1) } else { -1 }
             if ($brace -ge 0 -and $close -gt $brace) {
                 $inner = $text.Substring($brace + 1, $close - $brace - 1)
-                $check = [regex]::Match($inner, "\b(check\s*=\s*)(true|false)\b")
+                $check = [regex]::Match($inner, "(?:^|,)([ \t]*$CheckKey[ \t]*=[ \t]*)(true|false)\b")
                 if ($check.Success) {
                     $abs = $brace + 1 + $check.Groups[2].Index
                     $text = $text.Substring(0, $abs) + "false" + $text.Substring($abs + $check.Groups[2].Length)
@@ -133,12 +141,9 @@ function Apply-TauriOptOut([string]$Dir) {
                 }
             }
         } else {
-            # Dotted keys (updates.check = true) define the table too, but only above
-            # the first table header: below one they belong to that table.
-            $nxt = [regex]::Match($text, "(?im)^[ \t]*\[\[?[ \t]*[A-Za-z0-9_.-]+[ \t]*\]")
-            $root = if ($nxt.Success) { $text.Substring(0, $nxt.Index) } else { $text }
-            $check = [regex]::Match($root, "(?m)^[ \t]*updates[ \t]*\.[ \t]*check[ \t]*=[ \t]*(true|false)\b")
-            $dotted = [regex]::Match($root, "(?m)^[ \t]*updates[ \t]*\.")
+            # Dotted keys define the table too, but only above the first header.
+            $check = [regex]::Match($root, "(?m)^[ \t]*$UpdatesKey[ \t]*\.[ \t]*$CheckKey[ \t]*=[ \t]*(true|false)\b")
+            $dotted = [regex]::Match($root, "(?m)^[ \t]*$UpdatesKey[ \t]*\.")
             if ($check.Success) {
                 $value = $check.Groups[1]
                 $text = $text.Substring(0, $value.Index) + "false" + $text.Substring($value.Index + $value.Length)

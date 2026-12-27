@@ -504,6 +504,54 @@ def test_ps1_writes_the_same_qt_settings(tmp_path: Path, before: bytes | None):
     assert results[1] == results[0]
 
 
+QUOTED_TAURI_CONFIGS = [
+    (
+        f"{updates}.{check} = true # notify\n",
+        f"{updates}.{check} = false # notify\n",
+    )
+    for updates in ("updates", '"updates"', "'updates'")
+    for check in ("check", '"check"', "'check'")
+] + [
+    (
+        f"[{table}]\nupdates.check = true\n",
+        f"[{table}]\nupdates.check = true\n\n[updates]\ncheck = false\n",
+    )
+    for table in ('"server"', "'server'", 'server."child"', '["server"]')
+] + [
+    (
+        '[updates]\n["server"]\ncheck = true\n',
+        '[updates]\ncheck = false\n["server"]\ncheck = true\n',
+    ),
+    (
+        '["server"]\nupdates = { check = true }\n',
+        '["server"]\nupdates = { check = true }\n\n[updates]\ncheck = false\n',
+    ),
+    ('"updates".interval = 5\n', 'updates.check = false\n"updates".interval = 5\n'),
+    ('["updates"]\n"check" = true\n', '["updates"]\n"check" = false\n'),
+    ("['updates']\n'check' = true\n", "['updates']\n'check' = false\n"),
+    ('updates = { "check" = true }\n', 'updates = { "check" = false }\n'),
+]
+
+
+@pytest.mark.parametrize("before,after", QUOTED_TAURI_CONFIGS)
+@pytest.mark.parametrize("backend", ("python", "powershell"))
+def test_tauri_quoted_keys_and_headers(
+    tmp_path: Path, before: str, after: str, backend: str
+):
+    if backend == "powershell" and not POWERSHELL:
+        pytest.skip("needs Windows PowerShell")
+    run = _run_python if backend == "python" else _run_ps1
+    local, roaming = tmp_path / "local", tmp_path / "roaming"
+    config = local / opt_out.TAURI_REL / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_bytes(before.encode("utf-8"))
+    run("tauri", local, roaming)
+    assert config.read_bytes().decode("utf-8") == after
+    # The installer may run again: never insert a duplicate key on the next run.
+    run("tauri", local, roaming)
+    assert config.read_bytes().decode("utf-8") == after
+
+
 TAURI_CONFIGS = {
     "missing": None,
     "empty": "",
@@ -528,6 +576,7 @@ TAURI_CONFIGS = {
     "broken-header": "[updates]\n[broken\ncheck = true\n",
     "array-of-tables": "[updates]\n\n[[updates.servers]]\ncheck = true\n",
     "non-ascii": "# Bj\u00e4reholt \u65e5\u672c\n[updates]\ncheck = true\n",
+    **{f"quoted-{i}": before for i, (before, _) in enumerate(QUOTED_TAURI_CONFIGS)},
 }
 
 
