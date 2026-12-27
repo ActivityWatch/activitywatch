@@ -86,13 +86,53 @@ fn configured_categories() -> Vec<String> {
     }
 }
 
-/// The watcher also reads files that aren't UTF-8: an editor on Windows may have
-/// saved the config in the system's encoding. Such a file is read as Latin-1, so
-/// that one accented letter, even in a comment, doesn't lose all names.
+/// Prefer UTF-8 (including Notepad's BOM), as aw_core does. For legacy Windows
+/// files use the system code page, not Latin-1: punctuation differs in CP1252,
+/// and other Windows installations may use a different code page altogether.
 fn decode_config(config: Vec<u8>) -> String {
-    let text = String::from_utf8(config)
-        .unwrap_or_else(|err| err.as_bytes().iter().map(|&byte| byte as char).collect());
+    let text = String::from_utf8(config).unwrap_or_else(|err| decode_system_config(err.as_bytes()));
     text.trim_start_matches('\u{feff}').to_string()
+}
+
+#[cfg(not(windows))]
+fn decode_system_config(_config: &[u8]) -> String {
+    // The Unix watcher expects UTF-8; don't invent names from invalid bytes.
+    String::new()
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn MultiByteToWideChar(
+        code_page: u32,
+        flags: u32,
+        input: *const u8,
+        input_len: i32,
+        output: *mut u16,
+        output_len: i32,
+    ) -> i32;
+    #[cfg(test)]
+    fn GetACP() -> u32;
+}
+
+#[cfg(windows)]
+fn decode_system_config(config: &[u8]) -> String {
+    let Ok(input_len) = i32::try_from(config.len()) else {
+        return String::new();
+    };
+    // CP_ACP = 0 selects the same system encoding as Python's legacy open().
+    // MB_ERR_INVALID_CHARS = 8 refuses malformed input rather than replacing it.
+    unsafe {
+        let len = MultiByteToWideChar(0, 8, config.as_ptr(), input_len, std::ptr::null_mut(), 0);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut wide = vec![0u16; len as usize];
+        if MultiByteToWideChar(0, 8, config.as_ptr(), input_len, wide.as_mut_ptr(), len) != len {
+            return String::new();
+        }
+        String::from_utf16(&wide).unwrap_or_default()
+    }
 }
 
 /// Where aw-watcher-window keeps its config. It is a Python module, and on
@@ -398,11 +438,52 @@ research_enabled = true
     }
 
     #[test]
+    fn legacy_windows_punctuation_matches_exported_titles() {
+        let text = "[aw-watcher-window.research_category_map]\n\"shop\" = \"Shopping – Goods\"\n\"tv\" = \"Kids’ TV\"\n";
+        let bytes = text
+            .replace('–', "\u{0096}")
+            .replace('’', "\u{0092}")
+            .chars()
+            .map(|c| c as u8)
+            .collect();
+        let configured = categories_from_config(&decode_config(bytes)).unwrap();
+        #[cfg(windows)]
+        {
+            // These bytes are CP1252; another system code page need not accept them.
+            if unsafe { GetACP() } == 1252 {
+                for title in ["Shopping – Goods", "Kids’ TV"] {
+                    assert!(
+                        sanitize_with_categories(browser_export(title), &configured).is_ok(),
+                        "{title}"
+                    );
+                }
+                assert!(sanitize_with_categories(
+                    browser_export("Private shopping receipt"),
+                    &configured
+                )
+                .is_err());
+            }
+        }
+        #[cfg(not(windows))]
+        assert!(
+            configured.is_empty(),
+            "the Unix watcher refuses non-UTF-8 config"
+        );
+    }
+
+    #[test]
     fn config_in_any_encoding_keeps_its_categories() {
         let text = "[aw-watcher-window.research_category_map]\n\"café\" = \"Économie\"\n\"vrt\" = \"News\"\n";
         let latin1: Vec<u8> = text.chars().map(|c| c as u8).collect();
         let with_bom = [b"\xef\xbb\xbf", text.as_bytes()].concat();
-        for bytes in [text.as_bytes().to_vec(), latin1, with_bom] {
+        #[cfg(windows)]
+        if unsafe { GetACP() } == 1252 {
+            let names = categories_from_config(&decode_config(latin1)).unwrap();
+            assert!(names.contains(&"Économie".to_string()));
+        }
+        #[cfg(not(windows))]
+        assert!(decode_config(latin1).is_empty());
+        for bytes in [text.as_bytes().to_vec(), with_bom] {
             let names = categories_from_config(&decode_config(bytes)).unwrap();
             assert!(names.contains(&"Économie".to_string()), "{names:?}");
             assert!(names.contains(&"News".to_string()), "{names:?}");
