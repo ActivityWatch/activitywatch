@@ -39,7 +39,7 @@ function Apply-QtSettings([string]$Root) {
     }
 
     $nrc = $obj.newReleaseCheckData
-    if ($null -eq $nrc) {
+    if ($null -eq $nrc -or $nrc -isnot [System.Management.Automation.PSCustomObject]) {
         $nrc = New-Object PSObject
         Add-Member -InputObject $nrc -NotePropertyName howOftenToCheck -NotePropertyValue 86400
         Add-Member -InputObject $nrc -NotePropertyName timesChecked -NotePropertyValue 0
