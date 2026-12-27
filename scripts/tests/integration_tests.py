@@ -2,7 +2,8 @@ import os
 import platform
 import subprocess
 import tempfile
-from time import sleep
+from time import monotonic, sleep
+from urllib.request import urlopen
 
 import pytest
 
@@ -14,6 +15,22 @@ def _windows_kill_process(pid):
     handle = ctypes.windll.kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
     ctypes.windll.kernel32.TerminateProcess(handle, -1)
     ctypes.windll.kernel32.CloseHandle(handle)
+
+
+def _wait_until_ready(server_proc, limit=120):
+    # Can take 35 s on GitHub's macOS runners: before it listens, Python's
+    # HTTPServer looks up the name of 127.0.0.1.
+    deadline = monotonic() + limit
+    while True:
+        if server_proc.poll() is not None:
+            pytest.fail(f"Server exited with {server_proc.returncode} at startup")
+        try:
+            with urlopen("http://127.0.0.1:5666/api/0/info", timeout=5):
+                return
+        except OSError as e:
+            if monotonic() > deadline:
+                pytest.fail(f"Server not ready after {limit} s: {e!r}")
+        sleep(0.5)
 
 
 # NOTE: to run tests with a specific server binary,
@@ -35,9 +52,11 @@ def server_process():
         ["aw-server", "--testing"], stdout=logfile_stdout, stderr=logfile_stderr
     )
 
-    # Wait for server to start up properly
-    # TODO: Ping the server until it's alive to remove this sleep
-    sleep(5)
+    try:
+        _wait_until_ready(server_proc)
+    except BaseException:
+        server_proc.kill()
+        raise
 
     yield server_proc
 
