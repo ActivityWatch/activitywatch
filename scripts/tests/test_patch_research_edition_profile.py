@@ -903,3 +903,59 @@ def test_profile_none_branch_in_neither_form_fails_closed(tmp_path: Path):
     )
     with pytest.raises(patcher.PatchError, match="resolve_profile"):
         patcher.apply_patches(tmp_path, _aw_server_patches(), check=True)
+
+
+# ActivityWatch/aw-tauri#412: the port default moved into a function that also
+# fills in a config file without `port`.
+_TAURI_DEFAULT_PORT_FN = """fn default_port() -> u16 {
+    5600
+}
+
+impl Default for UserConfig {
+    fn default() -> Self {
+        UserConfig {
+            port: default_port(),
+        }
+    }
+}
+"""
+
+
+def _tauri_port_patch():
+    return [
+        p
+        for p in patcher.TARGETS["tauri"]
+        if p.why == "aw-tauri UserConfig::default port"
+    ]
+
+
+def test_tauri_port_is_patched_in_its_default_function(tmp_path: Path):
+    dest = tmp_path / "aw-tauri" / "src-tauri" / "src" / "lib.rs"
+    dest.parent.mkdir(parents=True)
+    dest.write_text(_TAURI_DEFAULT_PORT_FN, encoding="utf-8")
+    patches = _tauri_port_patch()
+    assert len(patches) == 1
+
+    patcher.apply_patches(tmp_path, patches, check=False)
+    text = dest.read_text(encoding="utf-8")
+    assert "fn default_port() -> u16 {\n    5667\n}\n" in text
+    assert "5600" not in text
+
+    with pytest.raises(patcher.PatchError, match="already applied"):
+        patcher.apply_patches(tmp_path, patches, check=False)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        _TAURI_DEFAULT_PORT_FN.replace("5600", "DEFAULT_PORT"),
+        _TAURI_DEFAULT_PORT_FN * 2,
+    ],
+    ids=["renamed", "duplicated"],
+)
+def test_tauri_port_in_neither_form_fails_closed(tmp_path: Path, source: str):
+    dest = tmp_path / "aw-tauri" / "src-tauri" / "src" / "lib.rs"
+    dest.parent.mkdir(parents=True)
+    dest.write_text(source, encoding="utf-8")
+    with pytest.raises(patcher.PatchError, match="default port"):
+        patcher.apply_patches(tmp_path, _tauri_port_patch(), check=True)
