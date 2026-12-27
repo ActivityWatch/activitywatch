@@ -530,6 +530,21 @@ QUOTED_TAURI_CONFIGS = [
     ('["updates"]\n"check" = true\n', '["updates"]\n"check" = false\n'),
     ("['updates']\n'check' = true\n", "['updates']\n'check' = false\n"),
     ('updates = { "check" = true }\n', 'updates = { "check" = false }\n'),
+    *[
+        (
+            f'note = {quote}\n["updates"]\ncheck = true\n{quote}\n[updates]\ncheck = true\n',
+            f'note = {quote}\n["updates"]\ncheck = true\n{quote}\n[updates]\ncheck = false\n',
+        )
+        for quote in ('"""', "'''")
+    ],
+    *[
+        (prefix + "updates.check = true\n", prefix + "updates.check = false\n")
+        for prefix in (
+            '# triple quotes in a comment: """ and \'\'\'\n',
+            'note = \'"""\'\n',
+            'note = """escaped \\""" and a newline\n["server"]\n"""\n',
+        )
+    ],
 ]
 
 

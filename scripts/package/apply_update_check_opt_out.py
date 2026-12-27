@@ -56,6 +56,23 @@ _CHECK_INLINE = re.compile(rf"(?:^|,)([ \t]*{_CHECK_KEY}[ \t]*=[ \t]*)(true|fals
 _NEXT_TABLE = re.compile(
     rf"(?m)^[ \t]*\[\[?[ \t]*{_TABLE_KEY}(?:[ \t]*\.[ \t]*{_TABLE_KEY})*[ \t]*\]"
 )
+# Consume comments and ordinary strings too, so triple quotes inside them do not
+# start a multiline string. Mask only multiline strings, preserving all offsets.
+_TOML_STRINGS = re.compile(
+    r'''#[^\r\n]*|(?P<multi>"""(?:[^"\\]|\\.|"(?!""))*"""|'''
+    r"'''[\s\S]*?''')"
+    r"|\"(?:[^\"\\\r\n]|\\.)*\"|'[^'\r\n]*'",
+    re.DOTALL,
+)
+
+
+def _mask_multiline_strings(text: str) -> str:
+    return _TOML_STRINGS.sub(
+        lambda match: re.sub(r"[^\r\n]", " ", match.group())
+        if match.group("multi") is not None
+        else match.group(),
+        text,
+    )
 
 
 def apply_qt_settings(settings_path: Path) -> dict:
@@ -86,12 +103,13 @@ def _set_updates_check_false(toml_text: str) -> str:
     Only the ``[updates]`` table is edited. Indented keys and trailing comments
     are kept; a missing ``check`` is inserted under the header.
     """
-    header = _UPDATES_HEADER.search(toml_text)
+    searchable = _mask_multiline_strings(toml_text)
+    header = _UPDATES_HEADER.search(searchable)
     if header:
         start = header.end()
-        nxt = _NEXT_TABLE.search(toml_text, start)
+        nxt = _NEXT_TABLE.search(searchable, start)
         end = nxt.start() if nxt else len(toml_text)
-        body = toml_text[start:end]
+        body = searchable[start:end]
         check = _CHECK_IN_SECTION.search(body)
         if check:
             value_start = start + check.start(2)
@@ -99,8 +117,8 @@ def _set_updates_check_false(toml_text: str) -> str:
             return toml_text[:value_start] + "false" + toml_text[value_end:]
         return toml_text[:start] + "\ncheck = false" + toml_text[start:]
     # Root inline and dotted keys belong to another table below its header.
-    first_table = _NEXT_TABLE.search(toml_text)
-    root = toml_text[: first_table.start()] if first_table else toml_text
+    first_table = _NEXT_TABLE.search(searchable)
+    root = searchable[: first_table.start()] if first_table else searchable
     inline = _UPDATES_INLINE.search(root)
     if inline:
         return _set_inline_updates_check_false(toml_text, inline)

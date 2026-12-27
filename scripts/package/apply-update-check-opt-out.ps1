@@ -94,6 +94,19 @@ $UpdatesKey = '(?:updates|"updates"|''updates'')'
 $CheckKey = '(?:check|"check"|''check'')'
 $TableKey = '(?:[A-Za-z0-9_-]+|"(?:[^"\\\r\n]|\\.)*"|''[^''\r\n]*'')'
 $NextTable = "(?m)^[ \t]*\[\[?[ \t]*$TableKey(?:[ \t]*\.[ \t]*$TableKey)*[ \t]*\]"
+# Consume comments and ordinary strings too, so embedded triple quotes do not
+# start a multiline string. Mask only multiline strings, preserving all offsets.
+$TomlStrings = '(?s)#[^\r\n]*|(?<multi>"""(?:[^"\\]|\\.|"(?!""))*"""|''''''[\s\S]*?'''''')|"(?:[^"\\\r\n]|\\.)*"|''[^''\r\n]*'''
+
+function Get-SearchableToml([string]$Text) {
+    return [regex]::Replace($Text, $TomlStrings, [System.Text.RegularExpressions.MatchEvaluator]{
+        param($Match)
+        if ($Match.Groups['multi'].Success) {
+            return [regex]::Replace($Match.Value, '[^\r\n]', ' ')
+        }
+        return $Match.Value
+    })
+}
 
 function Apply-TauriOptOut([string]$Dir) {
     $dir = $Dir
@@ -105,12 +118,13 @@ function Apply-TauriOptOut([string]$Dir) {
         return
     }
     $text = Read-Utf8NoBom $configPath
-    $header = [regex]::Match($text, "(?m)^[ \t]*\[[ \t]*$UpdatesKey[ \t]*\][ \t]*(?:#[^\r\n]*)?\r?$")
+    $searchable = Get-SearchableToml $text
+    $header = [regex]::Match($searchable, "(?m)^[ \t]*\[[ \t]*$UpdatesKey[ \t]*\][ \t]*(?:#[^\r\n]*)?\r?$")
     if ($header.Success) {
         $start = $header.Index + $header.Length
-        $nxt = [regex]::Match($text.Substring($start), $NextTable)
+        $nxt = [regex]::Match($searchable.Substring($start), $NextTable)
         $end = if ($nxt.Success) { $start + $nxt.Index } else { $text.Length }
-        $body = $text.Substring($start, $end - $start)
+        $body = $searchable.Substring($start, $end - $start)
         $check = [regex]::Match($body, "(?m)^([ \t]*$CheckKey[ \t]*=[ \t]*)(true|false)\b")
         if ($check.Success) {
             $abs = $start + $check.Groups[2].Index
@@ -122,8 +136,8 @@ function Apply-TauriOptOut([string]$Dir) {
     } else {
         # An inline table (updates = { ... }) already defines the table; appending
         # [updates] would make the file invalid TOML. Patch it in place instead.
-        $nxt = [regex]::Match($text, $NextTable)
-        $root = if ($nxt.Success) { $text.Substring(0, $nxt.Index) } else { $text }
+        $nxt = [regex]::Match($searchable, $NextTable)
+        $root = if ($nxt.Success) { $searchable.Substring(0, $nxt.Index) } else { $searchable }
         $inline = [regex]::Match($root, "(?m)^[ \t]*$UpdatesKey[ \t]*=[ \t]*\{")
         if ($inline.Success) {
             $brace = $text.IndexOf("{", $inline.Index)
