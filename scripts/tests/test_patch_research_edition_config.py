@@ -1,10 +1,13 @@
 import ast
 import importlib.util
-import tomllib
 from pathlib import Path
 
 import pytest
 
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11
+    import tomli as tomllib
 
 SCRIPT = Path(__file__).parents[1] / "patch_research_edition_config.py"
 SPEC = importlib.util.spec_from_file_location("patch_research_edition_config", SCRIPT)
