@@ -365,6 +365,11 @@ endif
 #   aw-qt: symbol lookup error: /opt/activitywatch/libQt5XcbQpa.so.5: undefined symbol: FT_Get_Font_Format
 	rm -f dist/activitywatch/libfontconfig.so.1
 	rm -f dist/activitywatch/libfreetype.so.6
+# The manylinux Python needs the legacy libcrypt SONAME which newer distros
+# do not install by default. Opt in only on that build host, before zipping.
+ifneq ($(BUNDLE_LIBCRYPT),)
+	bash scripts/package/bundle-libcrypt.sh "$(BUNDLE_LIBCRYPT)" dist/activitywatch
+endif
 # Remove unnecessary files
 	rm -rf dist/activitywatch/pytz
 # Builds zips and setups
