@@ -1483,7 +1483,8 @@ jobs:
       !cancelled()
       && needs.build-webui.result == 'success'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    # Intel Mac builds have taken 96 minutes; leave room for one hung 60-minute attempt.
+    timeout-minutes: 180
     continue-on-error: ${{ matrix.experimental }}
     env:
       AW_EXTRAS: true
