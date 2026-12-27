@@ -61,9 +61,10 @@ jobs:
         # aw-server pins aw-core by Git URL. Resolve its dependencies first,
         # then replace that copy with the bundle's pinned aw-core, as make build
         # does. Passing both sources to one resolver invocation is a conflict.
+        # Keep its dependencies: the pinned one can need more than aw-server's.
         run: |
           pip install ./aw-client ./aw-server pytest requests
-          pip install --no-deps ./aw-core
+          pip install ./aw-core
           pip check
 
       - name: Run query parity tests
