@@ -48,6 +48,8 @@ on:
       - v*
   pull_request:
     branches: [master]
+    # `ready_for_review` starts the bundle builds that a draft skips.
+    types: [opened, synchronize, reopened, ready_for_review]
 
 # A new push to a pull request cancels the runs of the version before. On master
 # a running build finishes and only the newest waiting one is kept. Tags,
@@ -453,72 +455,40 @@ jobs:
       - name: Verify Tauri patch targets (--check)
         run: python3 scripts/patch_research_edition_profile.py tauri --check
 
-      # Fixture-based unit tests: patchers apply correctly on synthetic trees,
-      # fail closed on missing/ambiguous tokens, and leave ordinary defaults
-      # untouched on the unpatched tree. Also exercise the Windows installer
-      # collection step with fixture .exe files named by the real patched .iss
-      # sources; this catches naming drift without Inno Setup or signing.
-      - name: Run profile patcher and installer collection tests
-        run: python3 -m pytest scripts/tests/test_patch_research_edition_profile.py -q
+      # The whole directory, so that a new test file runs without a new step here.
+      # Left out are the tests with their own workflow: changelog-tests,
+      # research-feed-publisher-tests, query-parity and bundle-e2e-tests.
+      #
+      # Many of these guard this checkout and not only fixtures: the research
+      # patchers run against the pinned submodules, so a bump that moves an anchor
+      # fails here instead of in a research release. Python 3.9 on purpose: the
+      # release job runs some of these scripts before it installs anything.
+      - name: Test build, packaging and release scripts
+        run: >-
+          python3 -m pytest scripts/tests -q
+          --ignore=scripts/tests/query_parity
+          --ignore=scripts/tests/test_build_changelog.py
+          --ignore=scripts/tests/test_bundle_e2e.py
+          --ignore=scripts/tests/test_bundle_faults.py
+          --ignore=scripts/tests/test_publish_research_feed.py
 
-      # The aw-qt patcher makes the research build start aw-server-rust (the
-      # only server with the export sanitizer). Unit tests cover section
-      # scoping and refusals; the copy run checks the pinned aw-qt defaults
-      # still match, without touching the submodule.
-      - name: Test research aw-qt patcher
+      # The pinned aw-qt defaults still match, without touching the submodule.
+      - name: Patch a copy of the pinned aw-qt config
         run: |
-          python3 -m pytest scripts/tests/test_patch_research_edition_awqt.py -q
           cp aw-qt/aw_qt/config.py "$RUNNER_TEMP/aw_qt_config.py"
           python3 scripts/patch_research_edition_awqt.py "$RUNNER_TEMP/aw_qt_config.py"
-
-      # Both patchers also run against the pinned submodules, so a bump that
-      # moves an anchor fails here instead of in a research release.
-      - name: Test research export and awatcher patchers
-        run: python3 -m pytest scripts/tests/test_patch_research_edition_export.py scripts/tests/test_patch_research_edition_awatcher.py -q
-
-      # Research bundles ship only aw-server-rust (the sanitized server): a
-      # bundled Python aw-server would be startable from aw-qt's tray menu.
-      - name: Test research bundles leave out the Python aw-server
-        run: python3 -m pytest scripts/tests/test_makefile_research_packageables.py scripts/tests/test_aw_spec_research.py -q
-
-      # The web-UI preset emitter is stdlib-only and must stay 3.9-compatible:
-      # the release job runs it before any dependency is installed. It also
-      # guards the study-facing geography-free TOML against drift.
-      - name: Test research edition category preset emitter
-        run: python3 -m pytest scripts/tests/test_emit_research_category_preset.py -q
-
-      - name: Test updater channel isolation and release versions
-        run: python3 -m pytest scripts/tests/test_generate_latest_json.py scripts/tests/test_configure_tauri_release.py scripts/tests/test_tauri_bundle_version.py scripts/tests/test_release_assets.py -q
-
-      - name: Test host-ABI and glibc-floor gates
-        run: python3 -m pytest scripts/tests/test_host_abi_gate.py scripts/tests/test_abi_gate.py scripts/tests/test_bundle_libcrypt.py -q
-
-      - name: Test Windows arch detection and PE zip assertion
-        run: python3 -m pytest scripts/tests/test_get_arch.py scripts/tests/test_assert_windows_pe_arch.py -q
-
-      - name: Test Windows AW_VERSION export for Rust PE resources
-        run: python3 -m pytest scripts/tests/test_makefile_aw_version.py -q
-
-      - name: Test submodule bump prompt
-        run: python3 -m pytest scripts/tests/test_bump_submodules.py -q
-
-      - name: Test macOS bundle version, notarization and systemd symlink scripts
-        run: python3 -m pytest scripts/tests/test_bundle_version.py scripts/tests/test_notarize.py scripts/tests/test_symlink_systemd.py -q
-
-      - name: Test Debian package version and staging
-        run: python3 -m pytest scripts/tests/test_package_deb.py -q
-
-      - name: Test AppImage packaging script
-        run: python3 -m pytest scripts/tests/test_package_appimage.py -q
 
   build-qt:
     name: Build Qt artifacts (${{ matrix.os }}${{ (matrix.research || (github.event_name == 'workflow_dispatch' && inputs.edition == 'research') || endsWith(github.ref_name, '-research')) && ', research' || '' }})${{ needs.nightly-submodules.outputs.latest == 'true' && ' [latest submodules]' || '' }}
     needs: nightly-submodules
     # Normal triggers as before; additionally the nightly cron, but only when
     # a submodule actually moved off its committed pointer.
+    # Drafts skip the bundle builds, and with them the bundle E2E, until they are
+    # marked ready. The `ci:full` label builds a draft too.
     if: >-
       !cancelled()
       && contains(fromJSON('["success", "skipped"]'), needs.nightly-submodules.result)
+      && !(github.event_name == 'pull_request' && github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'ci:full'))
       && (github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
       || (needs.nightly-submodules.outputs.latest == 'true' && needs.nightly-submodules.outputs.moved == 'true'))
     runs-on: ${{ matrix.os }}
@@ -539,14 +509,14 @@ jobs:
       matrix:
         # Build Linux Qt/AppImage artifacts on the oldest supported runner to
         # keep the bundled glibc baseline compatible with older distributions.
-        # macOS runners are the org-wide CI bottleneck, so PRs skip the Intel
-        # macOS leg (macos-latest still covers macOS packaging/signing).
-        # Push to master, tags, dispatch and cron keep the full matrix. For the
+        # macOS runners are the org-wide CI bottleneck, so PRs and pushes to
+        # master skip the Intel macOS leg (macos-latest still covers macOS
+        # packaging/signing). Tags, dispatch and the nightly build it. For the
         # full matrix on a PR, add the `ci:full` label and push (labelling alone
         # doesn't re-run: a `labeled` trigger would re-run this whole workflow on
         # every label; and don't use workflow_dispatch for this, since preflight
         # can then cut a dev prerelease tag).
-        os: ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')) && fromJSON('["ubuntu-22.04","windows-latest","macos-latest"]') || fromJSON('["ubuntu-22.04","windows-latest","macos-latest","macos-15-intel"]') }}
+        os: ${{ ((github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')) || (github.event_name == 'push' && github.ref == 'refs/heads/master')) && fromJSON('["ubuntu-22.04","windows-latest","macos-latest"]') || fromJSON('["ubuntu-22.04","windows-latest","macos-latest","macos-15-intel"]') }}
         python_version: [3.9]
         node_version: [22]
         skip_rust: [false]
@@ -1256,9 +1226,12 @@ jobs:
     needs: nightly-submodules
     # Normal triggers as before; additionally the nightly cron, but only when
     # a submodule actually moved off its committed pointer.
+    # Drafts skip the bundle builds, and with them the bundle E2E, until they are
+    # marked ready. The `ci:full` label builds a draft too.
     if: >-
       !cancelled()
       && contains(fromJSON('["success", "skipped"]'), needs.nightly-submodules.result)
+      && !(github.event_name == 'pull_request' && github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'ci:full'))
       && (github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
       || (needs.nightly-submodules.outputs.latest == 'true' && needs.nightly-submodules.outputs.moved == 'true'))
     runs-on: ${{ matrix.os }}
@@ -1278,14 +1251,14 @@ jobs:
       fail-fast: false
       max-parallel: 5
       matrix:
-        # macOS runners are the org-wide CI bottleneck, so PRs skip the Intel
-        # macOS leg (macos-latest still covers macOS packaging/signing).
-        # Push to master, tags, dispatch and cron keep the full matrix. For the
+        # macOS runners are the org-wide CI bottleneck, so PRs and pushes to
+        # master skip the Intel macOS leg (macos-latest still covers macOS
+        # packaging/signing). Tags, dispatch and the nightly build it. For the
         # full matrix on a PR, add the `ci:full` label and push (labelling alone
         # doesn't re-run: a `labeled` trigger would re-run this whole workflow on
         # every label; and don't use workflow_dispatch for this, since preflight
         # can then cut a dev prerelease tag).
-        os: ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')) && fromJSON('["ubuntu-24.04","windows-latest","macos-latest"]') || fromJSON('["ubuntu-24.04","ubuntu-24.04-arm","windows-latest","macos-latest","macos-15-intel"]') }}
+        os: ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')) && fromJSON('["ubuntu-24.04","windows-latest","macos-latest"]') || (github.event_name == 'push' && github.ref == 'refs/heads/master') && fromJSON('["ubuntu-24.04","ubuntu-24.04-arm","windows-latest","macos-latest"]') || fromJSON('["ubuntu-24.04","ubuntu-24.04-arm","windows-latest","macos-latest","macos-15-intel"]') }}
         python_version: [3.9]
         node_version: [22]
         skip_rust: [false]
@@ -1853,12 +1826,13 @@ jobs:
       matrix:
         # `artifacts` matches the standard and (when built) research upload
         # of the same build leg; every bundle found is booted in turn. The
-        # Intel macOS, Linux ARM Tauri and manylinux legs are built only on the
-        # full matrix (not on PRs without `ci:full`), so they are booted only
-        # then. manylinux is `optional`: the nightly builds it only when a
-        # submodule moved, so off a tag a missing artifact is not a failure.
+        # Linux ARM Tauri and manylinux legs are not built on PRs without
+        # `ci:full`, and Intel macOS not on pushes to master either, so they are
+        # booted only where they are built. manylinux is `optional`: the nightly
+        # builds it only when a submodule moved, so off a tag a missing artifact
+        # is not a failure.
         # windows-11-arm Tauri is experimental and not gated.
-        include: ${{ fromJSON((github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')) && '[{"os":"ubuntu-22.04","app":"qt","artifacts":"builds-ubuntu-22.04-py*"},{"os":"windows-latest","app":"qt","artifacts":"builds-windows-latest-py*"},{"os":"macos-latest","app":"qt","artifacts":"builds-macos-latest-py*"},{"os":"ubuntu-24.04","app":"tauri","artifacts":"builds-tauri-ubuntu-24.04-py*"},{"os":"windows-latest","app":"tauri","artifacts":"builds-tauri-windows-latest-py*"},{"os":"macos-latest","app":"tauri","artifacts":"builds-tauri-macos-latest-py*"}]' || '[{"os":"ubuntu-22.04","app":"qt","artifacts":"builds-ubuntu-22.04-py*"},{"os":"windows-latest","app":"qt","artifacts":"builds-windows-latest-py*"},{"os":"macos-latest","app":"qt","artifacts":"builds-macos-latest-py*"},{"os":"ubuntu-24.04","app":"tauri","artifacts":"builds-tauri-ubuntu-24.04-py*"},{"os":"windows-latest","app":"tauri","artifacts":"builds-tauri-windows-latest-py*"},{"os":"macos-latest","app":"tauri","artifacts":"builds-tauri-macos-latest-py*"},{"os":"macos-15-intel","app":"qt","artifacts":"builds-macos-15-intel-py*"},{"os":"ubuntu-22.04","app":"qt","artifacts":"builds-manylinux_2_28-qt-py*","optional":true,"leg":"manylinux_2_28"},{"os":"ubuntu-24.04-arm","app":"tauri","artifacts":"builds-tauri-ubuntu-24.04-arm-py*"},{"os":"macos-15-intel","app":"tauri","artifacts":"builds-tauri-macos-15-intel-py*"}]') }}
+        include: ${{ fromJSON((github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')) && '[{"os":"ubuntu-22.04","app":"qt","artifacts":"builds-ubuntu-22.04-py*"},{"os":"windows-latest","app":"qt","artifacts":"builds-windows-latest-py*"},{"os":"macos-latest","app":"qt","artifacts":"builds-macos-latest-py*"},{"os":"ubuntu-24.04","app":"tauri","artifacts":"builds-tauri-ubuntu-24.04-py*"},{"os":"windows-latest","app":"tauri","artifacts":"builds-tauri-windows-latest-py*"},{"os":"macos-latest","app":"tauri","artifacts":"builds-tauri-macos-latest-py*"}]' || (github.event_name == 'push' && github.ref == 'refs/heads/master') && '[{"os":"ubuntu-22.04","app":"qt","artifacts":"builds-ubuntu-22.04-py*"},{"os":"windows-latest","app":"qt","artifacts":"builds-windows-latest-py*"},{"os":"macos-latest","app":"qt","artifacts":"builds-macos-latest-py*"},{"os":"ubuntu-24.04","app":"tauri","artifacts":"builds-tauri-ubuntu-24.04-py*"},{"os":"windows-latest","app":"tauri","artifacts":"builds-tauri-windows-latest-py*"},{"os":"macos-latest","app":"tauri","artifacts":"builds-tauri-macos-latest-py*"},{"os":"ubuntu-22.04","app":"qt","artifacts":"builds-manylinux_2_28-qt-py*","optional":true,"leg":"manylinux_2_28"},{"os":"ubuntu-24.04-arm","app":"tauri","artifacts":"builds-tauri-ubuntu-24.04-arm-py*"}]' || '[{"os":"ubuntu-22.04","app":"qt","artifacts":"builds-ubuntu-22.04-py*"},{"os":"windows-latest","app":"qt","artifacts":"builds-windows-latest-py*"},{"os":"macos-latest","app":"qt","artifacts":"builds-macos-latest-py*"},{"os":"ubuntu-24.04","app":"tauri","artifacts":"builds-tauri-ubuntu-24.04-py*"},{"os":"windows-latest","app":"tauri","artifacts":"builds-tauri-windows-latest-py*"},{"os":"macos-latest","app":"tauri","artifacts":"builds-tauri-macos-latest-py*"},{"os":"macos-15-intel","app":"qt","artifacts":"builds-macos-15-intel-py*"},{"os":"ubuntu-22.04","app":"qt","artifacts":"builds-manylinux_2_28-qt-py*","optional":true,"leg":"manylinux_2_28"},{"os":"ubuntu-24.04-arm","app":"tauri","artifacts":"builds-tauri-ubuntu-24.04-arm-py*"},{"os":"macos-15-intel","app":"tauri","artifacts":"builds-tauri-macos-15-intel-py*"}]') }}
     steps:
       - uses: actions/checkout@v7
 
