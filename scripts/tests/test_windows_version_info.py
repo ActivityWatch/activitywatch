@@ -49,10 +49,11 @@ def test_invalid_version_fails(version):
         load_module().numeric_version(version)
 
 
-def test_targets_only_python_entrypoints(tmp_path):
+def test_targets_only_our_own_entrypoints(tmp_path):
     module = load_module()
     for filename in [
         "aw-qt.exe",
+        "aw-tauri.exe",
         "aw-watcher-afk/aw-watcher-afk.exe",
         "aw-server-rust/aw-sync.exe",
         "QtWebEngineProcess.exe",
@@ -60,10 +61,19 @@ def test_targets_only_python_entrypoints(tmp_path):
         path = tmp_path / filename
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
-    assert {p.name for p in module.python_executables(tmp_path)} == {
+    assert {p.name for p in module.executables_to_stamp(tmp_path)} == {
         "aw-qt.exe",
+        "aw-tauri.exe",
         "aw-watcher-afk.exe",
     }
+
+
+def test_both_apps_are_recognizable_and_distinct():
+    descriptions = load_module().DESCRIPTIONS
+    # Not the exact names: the Research Edition changes them.
+    assert descriptions["aw-qt"].startswith("ActivityWatch")
+    assert descriptions["aw-tauri"].startswith("ActivityWatch")
+    assert descriptions["aw-qt"] != descriptions["aw-tauri"]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PE resource APIs")
@@ -87,12 +97,51 @@ def test_cli_writes_and_reads_real_pe_resource_preserving_overlay(tmp_path):
     info = read_version_info_from_executable(str(exe))
     strings = {s.name: s.val for s in info.kids[0].kids[0].kids}
     assert strings["ProductName"] == "ActivityWatch"
+    assert strings["FileDescription"] == load_module().DESCRIPTIONS["aw-qt"]
     assert strings["FileVersion"] == "0.14.0b5"
     assert strings["OriginalFilename"] == "aw-qt.exe"
     assert info.ffi.fileVersionMS == 14
     assert info.ffi.fileVersionLS == 0
     with pefile.PE(str(exe), fast_load=True) as pe:
         assert pe.get_overlay().endswith(marker)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PE resource APIs")
+def test_aw_tauri_keeps_a_single_version_resource(tmp_path):
+    import pefile
+    from PyInstaller.utils.win32.versioninfo import read_version_info_from_executable
+
+    module = load_module()
+    exe = tmp_path / "aw-tauri.exe"
+    shutil.copy2(sys.executable, exe)
+    # Stand-in for what Tauri's own build writes.
+    expected = module.DESCRIPTIONS["aw-tauri"]
+    module.DESCRIPTIONS["aw-tauri"] = "aw-tauri"
+    module.replace_tauri_version_info(
+        str(exe), module.windows_version_info("aw-tauri", "0.1.0")
+    )
+
+    def languages():
+        with pefile.PE(str(exe), fast_load=True) as pe:
+            pe.parse_data_directories(
+                [pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]]
+            )
+            return [
+                language.id
+                for kind in pe.DIRECTORY_ENTRY_RESOURCE.entries
+                if kind.id == pefile.RESOURCE_TYPE["RT_VERSION"]
+                for resource in kind.directory.entries
+                for language in resource.directory.entries
+            ]
+
+    before = languages()
+    assert 0x0409 in before
+    subprocess.run([sys.executable, str(SCRIPT), str(tmp_path), "0.14.7"], check=True)
+    assert languages() == before
+    info = read_version_info_from_executable(str(exe))
+    strings = {s.name: s.val for s in info.kids[0].kids[0].kids}
+    assert strings["FileDescription"] == expected
+    assert strings["ProductVersion"] == "0.14.7"
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PE resource APIs")
@@ -103,4 +152,4 @@ def test_empty_bundle_fails(tmp_path):
         text=True,
     )
     assert result.returncode != 0
-    assert "No Python executables" in result.stderr
+    assert "No ActivityWatch executables" in result.stderr
