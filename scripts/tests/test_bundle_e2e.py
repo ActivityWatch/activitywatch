@@ -505,9 +505,11 @@ def test_setup_exe_timeout_reports_install_log_in_json_report(tmp_path, monkeypa
 
     def fake_run(cmd, **kw):
         log_arg = next(a for a in cmd if a.startswith("/LOG=")).removeprefix("/LOG=")
-        Path(log_arg).write_text(
-            "line1\nline2\nline3\nline4\nline5\nWaiting on locked file.\n",
-            encoding="utf-8",
+        # Inno Setup 6 writes UTF-8 with BOM; trailing blank lines must not hide the tail.
+        Path(log_arg).write_bytes(
+            "\ufeffline1\r\nline2\r\nline3\r\nline4\r\nline5\r\nWaiting on locked file.\r\n\r\n\r\n".encode(
+                "utf-8"
+            )
         )
         raise subprocess.TimeoutExpired(cmd, 300)
 
@@ -530,6 +532,37 @@ def test_setup_exe_timeout_reports_install_log_in_json_report(tmp_path, monkeypa
     assert "Waiting on locked file." in data["setup_error"]
     assert "line2" in data["setup_error"]
     assert "line1" not in data["setup_error"]
+    assert "\ufeff" not in data["setup_error"]
+
+
+def test_setup_exe_timeout_strips_utf8_bom_and_handles_blank_log(tmp_path, monkeypatch):
+    f = tmp_path / "activitywatch-v0.14.3-windows-x86_64-setup.exe"
+    f.write_bytes(b"")
+
+    def run_bom(cmd, **kw):
+        log_arg = next(a for a in cmd if a.startswith("/LOG=")).removeprefix("/LOG=")
+        Path(log_arg).write_bytes("\ufeffLog opened.\r\nStuck here.\r\n".encode("utf-8"))
+        raise subprocess.TimeoutExpired(cmd, 300)
+
+    _fake_windows(monkeypatch, run_bom)
+    with pytest.raises(e2e.SetupError) as exc_info:
+        try:
+            e2e.unpack(f, tmp_path / "work1" / "unpacked")
+        finally:
+            monkeypatch.setattr(e2e.os, "name", REAL_OS_NAME)
+    assert str(exc_info.value).endswith("installer timed out after 300s; Log opened. | Stuck here.")
+
+    def run_blank(cmd, **kw):
+        log_arg = next(a for a in cmd if a.startswith("/LOG=")).removeprefix("/LOG=")
+        Path(log_arg).write_bytes(b"\xef\xbb\xbf\r\n  \r\n\r\n")
+        raise subprocess.TimeoutExpired(cmd, 300)
+
+    _fake_windows(monkeypatch, run_blank)
+    with pytest.raises(e2e.SetupError, match="installer timed out after 300s; no install log$"):
+        try:
+            e2e.unpack(f, tmp_path / "work2" / "unpacked")
+        finally:
+            monkeypatch.setattr(e2e.os, "name", REAL_OS_NAME)
 
 
 def test_setup_exe_timeout_without_log_reports_fallback(tmp_path, monkeypatch):
@@ -617,7 +650,9 @@ def test_deb_install_failure_reports_apt_output(tmp_path, monkeypatch):
     "stderr,expected_tail",
     [
         (b"W: lock held\nE: dpkg was interrupted\n", "W: lock held | E: dpkg was interrupted"),
+        (b"W: lock held\nE: dpkg was interrupted\n\n\n\n\n", "W: lock held | E: dpkg was interrupted"),
         ("E: Waiting for cache lock\n", "E: Waiting for cache lock"),
+        (b"\n  \n\n", "no stderr"),
         (None, "no stderr"),
     ],
 )

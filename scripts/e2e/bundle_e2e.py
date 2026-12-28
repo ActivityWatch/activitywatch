@@ -200,10 +200,11 @@ def _install_inno(installer: Path, dest: Path) -> None:
 
     def _log_tail() -> str:
         try:
-            tail = " | ".join(log.read_text(errors="replace").splitlines()[-5:])
+            text = log.read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
             return ""  # no install log (it never started): report the failure alone
-        return tail if tail.strip() else ""
+        lines = [line for line in text.splitlines() if line.strip()]
+        return " | ".join(lines[-5:])
 
     try:
         proc = subprocess.run(
@@ -257,10 +258,11 @@ def _install_deb(package: Path, dest: Path) -> None:
             timeout=600,
         )
     except subprocess.TimeoutExpired as exc:
-        err = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-        tail = " | ".join(err.splitlines()[-4:])
+        err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        lines = [line for line in err.splitlines() if line.strip()]
+        tail = " | ".join(lines[-4:])
         raise SetupError(
-            f"{package.name}: apt-get timed out after {exc.timeout:g}s; {tail if tail.strip() else 'no stderr'}"
+            f"{package.name}: apt-get timed out after {exc.timeout:g}s; {tail or 'no stderr'}"
         ) from exc
     if proc.returncode != 0:
         raise SetupError(f"{package.name}: apt-get exited {proc.returncode}; {' | '.join(proc.stderr.splitlines()[-4:])}")
