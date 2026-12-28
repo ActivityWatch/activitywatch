@@ -16,10 +16,11 @@ module is the tested spec for the same file shapes:
   disables the check on that first run (ActivityWatch/aw-tauri#314 plus the
   installer marker).
 
-Only the desktop app's own check is switched off. The web interface keeps its
-setting in aw-server-rust's database (``settings.newReleaseCheckData``), which
-an installer cannot write while the server is not running; the Tauri privacy
-page says so instead.
+The web interface keeps its own setting in aw-server-rust's database
+(``settings.newReleaseCheckData``), which an installer cannot write while the
+server is not running. aw-tauri writes it from the marker at its next start,
+before the server listens, so the marker is needed even when ``config.toml``
+could be edited here.
 """
 
 from __future__ import annotations
