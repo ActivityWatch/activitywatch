@@ -60,6 +60,32 @@ def test_dev_version_is_based_on_latest_release_tag_not_research_tag(repo):
     assert release_version(cwd=repo).startswith("0.14.1.dev-")
 
 
+def _commit(repo, text):
+    (repo / "f").write_text(text)
+    _git(repo, "commit", "-qam", text)
+
+
+@pytest.mark.parametrize(
+    "master_tag,side_tag,expected",
+    [
+        ("v0.14.5", "v0.14.6", "0.14.6"),  # patch release cut on a side branch
+        ("v0.14.9", "v0.14.10", "0.14.10"),
+        ("v0.14.6b1", "v0.14.6", "0.14.6"),
+        ("v0.15.0b1", "v0.14.6", "0.15.0b1"),  # master is already past it
+        ("v0.14.5", "v0.14.6b1", "0.14.5"),  # only final releases count
+        ("v0.14.5", "v0.14.6-research", "0.14.5"),
+    ],
+)
+def test_dev_version_counts_releases_made_on_a_side_branch(repo, master_tag, side_tag, expected):
+    _git(repo, "tag", master_tag)
+    _git(repo, "checkout", "-qb", "side")
+    _commit(repo, "release")
+    _git(repo, "tag", side_tag)
+    _git(repo, "checkout", "-q", "-")
+    _commit(repo, "after")
+    assert release_version(cwd=repo).startswith(f"{expected}.dev-")
+
+
 @pytest.mark.parametrize("ci_tag", [False, True])
 def test_research_release_tag_uses_base_version(repo, monkeypatch, ci_tag):
     _git(repo, "tag", "v0.14.0b5-research")

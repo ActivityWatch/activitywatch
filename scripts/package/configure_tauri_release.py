@@ -23,7 +23,7 @@ def msi_rejects(version: str) -> bool:
 
     The msi target requires the optional pre-release identifier to be
     numeric-only (e.g. "0.14.0-5"), unlike nsis or the other bundle formats.
-    AW's own pre-release scheme ("0.14.0-beta.5", "0.14.0-dev.gabc1234")
+    AW's own pre-release scheme ("0.14.0-beta.5", "0.14.1-0.dev.gabc1234")
     fails that check every time.
     """
     if "-" not in version:
