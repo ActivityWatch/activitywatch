@@ -690,6 +690,27 @@ def test_apt_that_keeps_stalling_reports_where_it_stopped(tmp_path, monkeypatch)
 
 
 @linux_only
+def test_apt_that_ignores_the_stop_signal_is_killed_and_retried(tmp_path, monkeypatch):
+    monkeypatch.setattr(e2e, "APT_KILL_AFTER_S", 1)
+    package, log = _fake_apt(tmp_path, monkeypatch, f"trap '' TERM\necho $$ >> '{tmp_path}/pids'\nexec sleep 60")
+    with pytest.raises(e2e.SetupError, match=r"timed out after 1s \(attempt 2 of 2\)"):
+        e2e._apt_install(package, limit=1, attempts=2)
+    pids = [int(pid) for pid in (tmp_path / "pids").read_text().split()]
+    assert len(pids) == 2
+    for pid in pids:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+@linux_only
+def test_apt_killed_by_something_else_is_not_called_a_stall(tmp_path, monkeypatch):
+    package, log = _fake_apt(tmp_path, monkeypatch, "echo Unpacking\nkill -9 $$")
+    with pytest.raises(e2e.SetupError, match=r"exited (137|-9); Unpacking"):
+        e2e._apt_install(package, limit=60, attempts=3)
+    assert len(log.read_text().splitlines()) == 1
+
+
+@linux_only
 def test_failed_deb_install_is_not_retried_and_lands_in_the_json_report(tmp_path, monkeypatch):
     import json
 

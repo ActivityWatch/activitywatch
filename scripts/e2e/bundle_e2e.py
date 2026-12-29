@@ -234,13 +234,17 @@ def _install_inno(installer: Path, dest: Path) -> None:
         raise SetupError(f"{installer.name}: installer exited {proc.returncode}; {tail or 'no install log'}")
 
 
+APT_KILL_AFTER_S = 10  # an apt that ignores TERM for this long gets KILL
+
+
 def _apt_install(package: Path, *options: str, limit: int, attempts: int = 1) -> None:
     """Run `apt-get install` on `package`; start over after a stall until `attempts` are used up."""
     sudo = [] if os.geteuid() == 0 else ["sudo", "-n"]
     # `timeout` runs under sudo: a timeout here could only kill sudo, and apt
     # would live on and keep the package lock.
-    cmd = [*sudo, "timeout", "--kill-after=10", str(limit), "apt-get", "install", *options, "-y", str(package.resolve())]
+    cmd = [*sudo, "timeout", f"--kill-after={APT_KILL_AFTER_S}", str(limit), "apt-get", "install", *options, "-y", str(package.resolve())]
     for attempt in range(1, attempts + 1):
+        started = time.monotonic()
         # One stream, in order: on a stall, stdout has the line apt stopped at.
         proc = subprocess.run(
             cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"
@@ -249,7 +253,10 @@ def _apt_install(package: Path, *options: str, limit: int, attempts: int = 1) ->
             return
         step = " ".join(["apt-get install", *options])
         tail = " | ".join([line for line in proc.stdout.splitlines() if line.strip()][-6:]) or "no output"
-        if proc.returncode not in (124, 137):  # what `timeout` exits with after TERM and after KILL
+        # 124: stopped with TERM. Killed (-9, or 137 through a shell or sudo): either
+        # `timeout` did it, whose KILL also hits itself, or the OOM killer did, sooner.
+        killed = proc.returncode in (137, -9)
+        if proc.returncode != 124 and not (killed and time.monotonic() - started >= limit):
             raise SetupError(f"{package.name}: {step} exited {proc.returncode}; {tail}")
         stalled = f"{package.name}: {step} timed out after {limit}s (attempt {attempt} of {attempts}); {tail}"
         print(stalled, file=sys.stderr, flush=True)
