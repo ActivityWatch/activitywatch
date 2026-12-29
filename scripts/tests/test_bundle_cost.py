@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import socket
 import threading
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -159,9 +160,20 @@ def test_exit_codes(monkeypatch, tmp_path):
     # The workflow lets a tag pass on 2, but not on 1.
     code, report, _ = report_of(monkeypatch, tmp_path, cost.e2e.SetupError("did not start"))
     assert code == 2 and report["setup_error"] == "did not start"
-    # A crash would exit 1 by itself.
+    # A server that dies under the load is a fault of the bundle, not of the measurement.
+    code, report, _ = report_of(monkeypatch, tmp_path, cost.ServerFailed("the server failed"))
+    assert code == 1 and report["failures"] == ["the server failed"]
+    # A crash of the script would exit 1 by itself.
     code, report, _ = report_of(monkeypatch, tmp_path, KeyError())
     assert code == 2 and report["setup_error"] == "KeyError"
+
+
+def test_a_server_that_is_gone_is_a_failure():
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        url = f"http://127.0.0.1:{free.getsockname()[1]}/api/0"
+    with pytest.raises(cost.ServerFailed, match="/query/"):
+        cost.ask_for_days(url, cost.past_days(1))
 
 
 def test_a_slow_run_gives_up_before_the_job_does():
@@ -178,6 +190,9 @@ def test_the_last_release_is_shown_but_cannot_fail(monkeypatch, tmp_path):
     code, _, summary = report_of(monkeypatch, tmp_path, result(50), result(559, ["the server takes 559 MB"]))
     assert code == 0 and "| server memory, pass 3 (MB) | 50 | 559 |" in summary
     assert "| processor time while idle, all (s) | 0.75 | 0.75 |" in summary
+    # The run of the last release itself adds no table.
+    assert cost.main(["old.zip", "--workdir", str(tmp_path)]) == 0
+    assert (tmp_path / "summary.md").read_text() == summary
     # Not there, or not measured: the new numbers still show.
     (tmp_path / "last.json").unlink()
     for last in (None, {"setup_error": "did not start"}):

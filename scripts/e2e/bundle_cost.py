@@ -41,14 +41,16 @@ of aw-tauri, so there "server" is that process, without its web views.
 On Windows the app ignores the redirected home and uses the real profile: remove
 its data before each run.
 
-Exit codes: 0 pass, 1 memory grew or is over the limit, 2 not measured: a setup
-error, a crash of this script, or no result within --max-minutes.
+Exit codes: 0 pass; 1 memory grew or is over the limit, or the server stopped
+answering; 2 not measured: a setup error, a crash of this script, or no result
+within --max-minutes.
 """
 
 from __future__ import annotations
 
 import argparse
 import ctypes
+import http.client
 import json
 import math
 import os
@@ -90,10 +92,18 @@ RETURN = {{"events": events, "title_events": title_events, "app_events": app_eve
 # --- data --------------------------------------------------------------------
 
 
-def request(url: str, payload: object, timeout: float = 60) -> bytes:
-    req = urllib.request.Request(url, json.dumps(payload).encode(), {"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as response:
-        return response.read()
+class ServerFailed(Exception):
+    """The server ran, then refused, dropped or did not answer a request."""
+
+
+def request(url: str, payload: object = None, timeout: float = 60) -> bytes:
+    data = None if payload is None else json.dumps(payload).encode()
+    req = urllib.request.Request(url, data, {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            return response.read()
+    except (OSError, http.client.HTTPException) as e:  # OSError: URLError, timeouts and lost connections
+        raise ServerFailed(f"the server failed on {url}: {e or type(e).__name__}") from e
 
 
 def past_days(count: int, today: Optional[datetime] = None) -> List[datetime]:
@@ -322,6 +332,7 @@ def measure(base: str, root: int, app: str, home: Path, args: argparse.Namespace
     report: Dict[str, object] = {"processes": steps, "seconds_per_day": passes}
 
     def record(step: str) -> None:
+        request(f"{base}/info")  # still there?
         steps[step] = usage(root)
         print(f"{step}: server {server_mb(steps[step], app)} MB", file=sys.stderr, flush=True)
 
@@ -398,11 +409,11 @@ def run(args: argparse.Namespace) -> Dict[str, object]:
     other = None
     if args.compare_to and Path(args.compare_to).exists():
         other = json.loads(Path(args.compare_to).read_text(encoding="utf-8"))
-        if "setup_error" in other:
-            other = None  # it has no numbers
+        if "server_mb" not in other:
+            other = None  # it was not measured
     text = table(report, other)
     print(text, file=sys.stderr)
-    if os.environ.get("GITHUB_STEP_SUMMARY"):
+    if args.compare_to and os.environ.get("GITHUB_STEP_SUMMARY"):  # not for the last release itself
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
             summary.write(text + "\n")
     return report
@@ -432,6 +443,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         report = run(args)
         code = 0 if report["passed"] else 1
+    except ServerFailed as e:
+        report = {"artifact": args.artifact, "passed": False, "failures": [str(e)]}
+        code = 1
     except Exception as e:  # Python's own exit code for a crash is 1, which means "too much memory" here
         if not isinstance(e, e2e.SetupError):
             traceback.print_exc()
