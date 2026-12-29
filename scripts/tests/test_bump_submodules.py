@@ -151,9 +151,7 @@ def test_relock_prompt_leaves_clean_tree(
             + "LOCK=aw-tauri/src-tauri/Cargo.lock\n"
             + "cargo() { echo 'aw-server-rust.git?branch=master#new' > Cargo.lock; }\n"
             # Do not push; the relock branch must clear cleanup before this prompt.
-            + 'push_master() { confirm "push?"; }\n'
-            + edit_prompt
-            + relock,
+            + 'push_master() { confirm "push?"; }\n' + edit_prompt + relock,
         ],
         cwd=tmp_path,
         input=answer,
@@ -280,7 +278,8 @@ def _run_step_4(
     helpers = text.split(f"{rule}helpers\n")[1].split(f"{rule}preflight")[0]
     step_4 = text.split(f"{rule}4. bundle")[1].split('if [ -z "$CHANGED" ]')[0]
     for name in SERVERS:
-        _git(bundle / name, "update-ref", "refs/remotes/origin/master", "HEAD")
+        if (bundle / name / ".git").exists():
+            _git(bundle / name, "update-ref", "refs/remotes/origin/master", "HEAD")
     result = subprocess.run(
         [
             "bash",
@@ -288,9 +287,9 @@ def _run_step_4(
             f"set -euo pipefail\nSKIP={skip} DRY={dry} YES=1 PUSH=1\n{helpers}\n"
             f"DRY_NESTED='{nested}' DIRECT='{' '.join(SERVERS)}'\n"
             "LOCK_ALIGNED=1 PAIR_FIXED=0 SERVER_SHA=none\n"
-            "case \",$SKIP,\" in *,aw-tauri,*|*,aw-server-rust,*) PAIR_FIXED=1 ;; esac\n"
+            'case ",$SKIP," in *,aw-tauri,*|*,aw-server-rust,*) PAIR_FIXED=1 ;; esac\n'
             "python3() { echo CHECKER RAN; }\n"
-            f"{step_4}\necho \"COMMIT:$CHANGED\"",
+            f'{step_4}\necho "COMMIT:$CHANGED"',
         ],
         cwd=bundle,
         capture_output=True,
@@ -337,3 +336,22 @@ def test_dry_run_leaves_out_the_same_pointers(tmp_path, dry):
 def test_dry_run_says_when_it_cannot_compare_yet(tmp_path):
     output, _ = _run_step_4(_bundle(tmp_path, ()), dry=1, nested=" aw-server")
     assert "after the nested bumps" in output
+
+
+@pytest.mark.parametrize("dry", [0, 1])
+@pytest.mark.parametrize(
+    "webui, expected", [(OLD, ["aw-server-rust", "aw-tauri"]), (NEW, [])]
+)
+def test_a_skipped_aw_server_without_a_checkout(tmp_path, webui, expected, dry):
+    # As in a fresh clone. The other two may move, but not to another aw-webui.
+    bundle = _bundle(tmp_path, ())
+    for name in ("aw-server-rust", "aw-tauri"):
+        if webui != OLD:
+            _pin(bundle / name, "aw-webui", webui)
+        _git(bundle / name, "commit", "--allow-empty", "-m", "another change")
+    (bundle / "aw-server").rename(tmp_path / "elsewhere")
+    (bundle / "aw-server").mkdir()
+    output, commit = _run_step_4(bundle, skip="aw-server", dry=dry)
+    assert "aw-server: no checkout" in output
+    assert "CHECKER RAN" not in output
+    assert commit == expected

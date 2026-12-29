@@ -153,18 +153,26 @@ webui_unknown() {
 # same_webui: 0 if aw-server, aw-server-rust and aw-tauri have the same aw-webui
 # at the pointers the bundle commit will contain. Each builds its own copy, and a
 # skipped, held or declined one stays behind while the others move.
+# One that is skipped in a fresh clone has no checkout to read. Its pointer stays, so
+# the others then have to keep the aw-webui they have in the bundle now.
 same_webui() {
-    local m at webui first="" same=0
+    local m at webui now first="" same=0 unread=""
     for m in aw-server aw-server-rust aw-tauri; do
+        [ -e "$m/.git" ] || unread="$unread $m"
+    done
+    for m in aw-server aw-server-rust aw-tauri; do
+        case " $unread " in *" $m "*) echo "  $m: no checkout, keeps its aw-webui"; continue ;; esac
         # Without an aligned lock step 4 leaves the server and Tauri pointers alone.
         if [ "$LOCK_ALIGNED" != 1 ] && [ "$m" != aw-server ]; then at=$(git rev-parse "HEAD:$m")
-        elif [ -e "$m/.git" ]; then at=$(pointer_to_commit "$m")
-        else at=none; fi
-        webui=none
-        if [ -e "$m/.git" ]; then webui=$(git -C "$m" rev-parse -q --verify "$at:aw-webui") || webui=none; fi
+        else at=$(pointer_to_commit "$m"); fi
+        webui=$(git -C "$m" rev-parse -q --verify "$at:aw-webui") || webui=none
         echo "  $m: aw-webui @ ${webui:0:7}"
         [ -n "$first" ] || first=$webui
         if [ "$webui" = none ] || [ "$webui" != "$first" ]; then same=1; fi
+        if [ -n "$unread" ]; then
+            now=$(git -C "$m" rev-parse -q --verify "$(git rev-parse "HEAD:$m"):aw-webui") || now=none
+            [ "$webui" = "$now" ] || same=1
+        fi
     done
     return "$same"
 }
