@@ -90,6 +90,9 @@ def make_git_repo(path: Path) -> tuple[str, str]:
     subprocess.run(
         ["git", "-C", str(path), "config", "user.name", "Test"], check=True
     )
+    # Nothing from the developer's own Git settings: no signing, no hooks.
+    for setting, value in (("commit.gpgsign", "false"), ("core.hooksPath", "/dev/null")):
+        subprocess.run(["git", "-C", str(path), "config", setting, value], check=True)
     tracked = path / "tracked.txt"
     tracked.write_text("first\n")
     subprocess.run(["git", "-C", str(path), "add", "tracked.txt"], check=True)

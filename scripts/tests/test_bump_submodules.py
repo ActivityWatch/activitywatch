@@ -315,6 +315,18 @@ def test_the_checkouts_are_checked_when_nothing_is_skipped(tmp_path):
     assert commit == list(SERVERS)
 
 
+def test_an_aw_webui_checkout_left_behind_is_not_checked(tmp_path):
+    # `--skip aw-tauri/aw-webui`: aw-tauri has the new pointer, its checkout does not.
+    bundle = _bundle(tmp_path, SERVERS)
+    webui = bundle / "aw-tauri" / "aw-webui"
+    webui.mkdir()
+    _git(webui, "init")
+    _git(webui, "commit", "--allow-empty", "-m", "old")
+    output, commit = _run_step_4(bundle, skip="aw-tauri/aw-webui")
+    assert "CHECKER RAN" not in output
+    assert commit == list(SERVERS)
+
+
 @pytest.mark.parametrize("dry", [0, 1])
 def test_dry_run_leaves_out_the_same_pointers(tmp_path, dry):
     bundle = _bundle(tmp_path, ("aw-server", "aw-server-rust"))

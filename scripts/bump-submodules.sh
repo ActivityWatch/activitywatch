@@ -169,6 +169,18 @@ same_webui() {
     return "$same"
 }
 
+# webui_elsewhere: 0 if the aw-webui checkout in one of the three is not at the
+# pointer its parent has: --skip aw-tauri/aw-webui, or local changes in it, leave
+# it behind when the parent moves.
+webui_elsewhere() {
+    local m
+    for m in aw-server aw-server-rust aw-tauri; do
+        [ -e "$m/aw-webui/.git" ] || continue
+        [ "$(git -C "$m/aw-webui" rev-parse HEAD)" = "$(git -C "$m" rev-parse HEAD:aw-webui)" ] || return 0
+    done
+    return 1
+}
+
 # Repos that would have received a pointer commit earlier in a --dry-run.
 # origin/master has not moved for them, but the preview must carry the
 # hypothetical commit upwards (media -> aw-webui -> aw-server -> bundle).
@@ -545,6 +557,8 @@ elif [ "$LOCK_ALIGNED" = 1 ] && { [ "$PAIR_FIXED" = 1 ] || in_skip aw-server || 
     # The checker reads (and --sync moves) the checkouts, which are not the
     # pointers being committed here; the lock and aw-webui were compared at those above.
     echo "  check_tauri_server.py skipped: verified at the gitlinks instead (aw-server-rust $VERSION @ ${SERVER_SHA:0:7})"
+elif [ "$LOCK_ALIGNED" = 1 ] && [ "$DRY" != 1 ] && webui_elsewhere; then
+    echo "  check_tauri_server.py skipped: an aw-webui checkout is not at its parent's pointer, and the pointers were compared above"
 elif [ "$LOCK_ALIGNED" = 1 ]; then
     if [ "$DRY" = 1 ]; then
         echo "  [dry-run] would run: check_tauri_server.py --sync && check_tauri_server.py $VERSION"
