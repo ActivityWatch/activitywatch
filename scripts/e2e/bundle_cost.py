@@ -363,7 +363,7 @@ def check(server: Dict[str, float], limited: Dict[str, float], limit_mb: float) 
             "which asked for nothing new"
         )
     for step in (f"pass {PASSES}", WHOLE):
-        if limited[step] > limit_mb:
+        if step in limited and limited[step] > limit_mb:
             failures.append(f"{limited[step]:.0f} MB in use after {step}, more than {limit_mb:.0f} MB")
     return failures
 
@@ -391,11 +391,20 @@ def measure(base: str, root: int, app: str, home: Path, args: argparse.Namespace
             # Before the second pass, so that its memory is not taken for growth.
             report["activity_page"] = open_activity_page(base, days[-1], home / "browser")
         record(f"pass {n}")
-    report["whole_period_s"] = [ask_for_all(base, days, deadline) for _ in range(2)]
-    time.sleep(WHOLE_SETTLE)
-    record(WHOLE)
-    time.sleep(args.idle)
-    record("idle")
+    limit_mb = LIMITS_MB[app] if args.limit_mb is None else args.limit_mb
+    try:
+        report["whole_period_s"] = [ask_for_all(base, days, deadline) for _ in range(2)]
+        time.sleep(WHOLE_SETTLE)
+        record(WHOLE)
+        time.sleep(args.idle)
+        record("idle")
+    except Exception:
+        server = {step: server_mb(processes, app) for step, processes in steps.items()}
+        limited = {step: limited_mb(processes, app) for step, processes in steps.items()}
+        failures = check(server, limited, limit_mb)
+        if failures:
+            raise ServerFailed("; ".join(failures)) from None
+        raise
     report["idle_s"] = args.idle
     report["idle_cpu_s"] = cpu_between(steps[WHOLE], steps["idle"])
     # The first pass also has the Activity page in it.
@@ -406,8 +415,8 @@ def measure(base: str, root: int, app: str, home: Path, args: argparse.Namespace
     limited = {step: limited_mb(processes, app) for step, processes in steps.items()}
     report["limited_mb"] = limited
     report["server_peak_mb"] = server_mb(steps["idle"], app, "peak_mb")
-    report["limit_mb"] = LIMITS_MB[app] if args.limit_mb is None else args.limit_mb
-    report["failures"] = check(server, limited, report["limit_mb"])
+    report["limit_mb"] = limit_mb
+    report["failures"] = check(server, limited, limit_mb)
     return report
 
 

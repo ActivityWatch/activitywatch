@@ -225,6 +225,26 @@ def test_a_whole_period_that_takes_too_long_is_not_measured(monkeypatch):
             cost.ask_for_all(f"http://127.0.0.1:{silent.getsockname()[1]}", cost.past_days(1))
 
 
+def test_a_late_timeout_preserves_measured_memory_failures(monkeypatch, tmp_path):
+    monkeypatch.setattr(cost, "request", lambda url, *a, **kw: b"{}")
+    monkeypatch.setattr(cost, "load", lambda *a: 1.0)
+    monkeypatch.setattr(cost, "database_mb", lambda *a: 10.0)
+    monkeypatch.setattr(cost, "ask_for_days", lambda *a: {"median_s": 0.1})
+    monkeypatch.setattr(cost, "open_activity_page", lambda *a: "ok")
+    monkeypatch.setattr(cost, "ask_for_all", lambda *a: (_ for _ in ()).throw(cost.e2e.SetupError("timed out")))
+    args = cost.parse_args(["app.zip", "--limit-mb", "100", "--idle", "0"])
+
+    # Pass 3 already exceeded the limit -> ServerFailed (exit 1), not SetupError (exit 2).
+    monkeypatch.setattr(cost, "usage", lambda root: {"aw-server": {"mb": 200.0, "peak_mb": 200.0, "cpu_s": 1.0}})
+    with pytest.raises(cost.ServerFailed, match="200 MB in use after pass 3, more than 100 MB"):
+        cost.measure("http://unused", 1, "qt", tmp_path, args)
+
+    # Pass 3 was within limits -> SetupError (exit 2) is preserved.
+    monkeypatch.setattr(cost, "usage", lambda root: {"aw-server": {"mb": 50.0, "peak_mb": 50.0, "cpu_s": 1.0}})
+    with pytest.raises(cost.e2e.SetupError, match="timed out"):
+        cost.measure("http://unused", 1, "qt", tmp_path, args)
+
+
 def test_a_slow_run_gives_up_before_the_job_does():
     days = cost.past_days(1)
     for step in (cost.ask_for_days, cost.ask_for_all, lambda *args: cost.load(*args[:2], 1, args[2])):
