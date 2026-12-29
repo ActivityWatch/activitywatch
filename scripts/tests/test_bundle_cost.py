@@ -216,6 +216,15 @@ def test_a_server_that_is_gone_is_a_failure():
         cost.ask_for_days(url, cost.past_days(1))
 
 
+def test_a_whole_period_that_takes_too_long_is_not_measured(monkeypatch):
+    with socket.socket() as silent:  # accepts, never answers
+        silent.bind(("127.0.0.1", 0))
+        silent.listen()
+        monkeypatch.setattr(cost, "WHOLE_TIMEOUT", 0.2)
+        with pytest.raises(cost.e2e.SetupError, match="whole period took more than"):
+            cost.ask_for_all(f"http://127.0.0.1:{silent.getsockname()[1]}", cost.past_days(1))
+
+
 def test_a_slow_run_gives_up_before_the_job_does():
     days = cost.past_days(1)
     for step in (cost.ask_for_days, cost.ask_for_all, lambda *args: cost.load(*args[:2], 1, args[2])):

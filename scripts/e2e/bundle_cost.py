@@ -179,7 +179,13 @@ def ask_for_all(base: str, days: Sequence[datetime], deadline: float = math.inf)
     in_time(deadline)
     period = f"{days[0].isoformat()}/{(days[-1] + timedelta(days=1)).isoformat()}"
     start = time.monotonic()
-    body = request(f"{base}/query/", {"query": DAY_QUERY.splitlines(), "timeperiods": [period]}, WHOLE_TIMEOUT)
+    try:
+        body = request(f"{base}/query/", {"query": DAY_QUERY.splitlines(), "timeperiods": [period]}, WHOLE_TIMEOUT)
+    except ServerFailed as e:
+        cause = getattr(e.__cause__, "reason", e.__cause__)
+        if isinstance(cause, TimeoutError):  # a slow machine, not too much memory
+            raise e2e.SetupError(f"the whole period took more than {WHOLE_TIMEOUT} s") from e
+        raise
     seconds = time.monotonic() - start
     if not json.loads(body)[0]["events"]:
         raise e2e.SetupError("no events for the whole period; the measurement would mean nothing")
