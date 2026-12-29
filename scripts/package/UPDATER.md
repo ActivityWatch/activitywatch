@@ -7,8 +7,8 @@ Tauri embeds as its package version. `generate_latest_json.py` uses the same
 `0.14.0-beta.5`. Original AW spellings remain in asset filenames and tag URLs.
 Development builds also receive a SemVer version, with a `dev.g<hash>` suffix.
 After a final release they count towards the next patch version: a build made
-after `v0.14.6` is `0.14.7-dev.g<hash>`, so the updater doesn't replace it with
-0.14.6, and 0.14.7 does replace it.
+after `v0.14.6` is `0.14.7-0.dev.g<hash>`, so the updater doesn't replace it with
+0.14.6, and 0.14.7 or its first beta does replace it.
 
 The standard build keeps its checked-in updater endpoint and public key.
 An opt-in `[updates] channel = "beta"` setting in aw-tauri (after v0.14.4

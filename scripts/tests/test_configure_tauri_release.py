@@ -66,7 +66,7 @@ def run_configure(config, *args, public="", private="", version="v0.14.0b5-resea
         ("0.14.0", False),
         ("0.14.0-5", False),
         ("0.14.0-beta.5", True),
-        ("0.14.0-dev.gabc1234", True),
+        ("0.14.1-0.dev.gabc1234", True),
         ("0.14.0-rc.1", True),
     ],
 )

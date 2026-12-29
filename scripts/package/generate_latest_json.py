@@ -39,9 +39,10 @@ def tauri_version(version: str) -> str:
 
     Asset filenames and GitHub tags keep their original AW version spelling.
 
-    A dev build made after final 0.14.6 becomes 0.14.7-dev.g<hash>. SemVer sorts
-    0.14.6-dev below 0.14.6, so the updater would replace the build with the
-    release it was made after.
+    A dev build made after final 0.14.6 becomes 0.14.7-0.dev.g<hash>. SemVer
+    sorts 0.14.6-dev below 0.14.6, so the updater would replace the build with
+    the release it was made after. The 0 keeps it below 0.14.7-alpha.1 and
+    0.14.7-beta.1, which "dev" alone would be above.
     """
     version = normalize_version(version)
     number = r"(?:0|[1-9][0-9]*)"
@@ -65,6 +66,7 @@ def tauri_version(version: str) -> str:
     if match["dev"] and not match["pre"]:
         major, minor, patch = base.split(".")
         base = f"{major}.{minor}.{int(patch) + 1}"
+        suffix.insert(0, "0")
     return base + ("-" + ".".join(suffix) if suffix else "")
 
 
