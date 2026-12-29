@@ -18,20 +18,52 @@ cost = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(cost)
 
 
-def passes(second, third):
-    return {"pass 2": second, "pass 3": third}
+def check(second, third, whole=0, limit=100, web_views=0):
+    server = {"pass 2": second, "pass 3": third, cost.WHOLE: whole}
+    return cost.check(server, {step: mb + web_views for step, mb in server.items()}, limit)
 
 
 def test_the_measured_leak_fails_and_the_fix_passes():
     # aw-server d296054 and ActivityWatch/aw-server#304, measured with this script.
-    assert "more than 300 MB" in cost.check(passes(449.8, 449.8), 300)[0]
-    assert cost.check(passes(52.0, 52.0), 300) == []
+    assert "more than 100 MB" in check(449.8, 449.8)[0]
+    assert check(52.0, 52.0) == []
 
 
 def test_growth_fails_below_the_limit():
-    failures = cost.check(passes(100, 111), 300)
+    failures = check(80, 89)
     assert len(failures) == 1 and "keeps growing" in failures[0]
-    assert cost.check(passes(100, 109), 300) == []
+    assert check(80, 87) == []
+
+
+def test_memory_kept_after_the_whole_period_fails():
+    # aw-server-rust 2ba7b6be: fine day by day, 889 MB after one query over all days.
+    assert check(159, 159, 889, limit=450) == ["889 MB in use after whole period, more than 450 MB"]
+    # Asking for it the first time may add to the cache; that is not growth.
+    assert check(26, 26, 33) == []
+
+
+def test_web_views_count_for_the_limit_but_not_as_growth():
+    assert len(check(90, 90, 90, limit=200, web_views=185)) == 2
+    assert check(100, 111, limit=450, web_views=185)[0].startswith("the server keeps growing: 100 MB")
+
+
+def test_what_the_limit_counts():
+    row = {"mb": 50.0, "peak_mb": 70.0}
+    linux = {name: row for name in ("aw-tauri", "WebKitWebProcess", "WebKitNetworkProcess", "aw-awatcher", "AppRun")}
+    assert cost.limited_mb(linux, "tauri") == 150
+    assert cost.limited_mb({"aw-tauri": row, "msedgewebview2": row}, "tauri") == 100
+    assert cost.limited_mb({"aw-qt": row, "aw-server": row, "aw-watcher-afk": row}, "qt") == 50
+    assert cost.server_mb(linux, "tauri", "peak_mb") == 70
+
+
+def test_the_whole_period_is_one_query_over_all_days(monkeypatch):
+    asked = []
+    monkeypatch.setattr(cost, "request", lambda url, payload, timeout: asked.append(payload) or b'[{"events": [1]}]')
+    cost.ask_for_all("http://unused", cost.past_days(3, datetime(2025, 3, 10, tzinfo=timezone.utc)))
+    assert [p["timeperiods"] for p in asked] == [["2025-03-06T00:00:00+00:00/2025-03-09T00:00:00+00:00"]]
+    monkeypatch.setattr(cost, "request", lambda url, payload, timeout: b'[{"events": []}]')
+    with pytest.raises(cost.e2e.SetupError, match="no events"):
+        cost.ask_for_all("http://unused", cost.past_days(1))
 
 
 def test_days_are_whole_and_over_long_enough_to_be_cached():
@@ -129,9 +161,10 @@ def test_processes_below_the_app_on_windows():
     assert [name for name, _ in cost.parse_windows(output, 0)] == ["System Idle Process"]
 
 
-def result(server, failures=()):
+def result(server, failures=(), web_views=0):
     return {
-        "app": "qt", "version": "v1", "server_mb": {"pass 3": server}, "seconds_per_day": {"pass 3": {"median_s": 0.1}},
+        "app": "qt", "version": "v1", "server_mb": {"pass 3": server}, "limited_mb": {"pass 3": server + web_views},
+        "server_peak_mb": 600.0, "whole_period_s": [3.5, 0.5], "seconds_per_day": {"pass 3": {"median_s": 0.1}},
         "idle_cpu_s": {"aw-qt": 0.25, "aw-server": 0.5}, "database_mb": 74.0, "failures": list(failures),
     }
 
@@ -178,7 +211,7 @@ def test_a_server_that_is_gone_is_a_failure():
 
 def test_a_slow_run_gives_up_before_the_job_does():
     days = cost.past_days(1)
-    for step in (cost.ask_for_days, lambda *args: cost.load(*args[:2], 1, args[2])):
+    for step in (cost.ask_for_days, cost.ask_for_all, lambda *args: cost.load(*args[:2], 1, args[2])):
         with pytest.raises(cost.e2e.SetupError, match="--max-minutes"):
             # The bucket requests of load() are the only ones made.
             with pytest.MonkeyPatch.context() as patch:
@@ -189,7 +222,10 @@ def test_a_slow_run_gives_up_before_the_job_does():
 def test_the_last_release_is_shown_but_cannot_fail(monkeypatch, tmp_path):
     code, _, summary = report_of(monkeypatch, tmp_path, result(50), result(559, ["the server takes 559 MB"]))
     assert code == 0 and "| server memory, pass 3 (MB) | 50 | 559 |" in summary
+    assert "| highest server memory (MB) | 600.0 | 600.0 |" in summary and "with web views" not in summary
     assert "| processor time while idle, all (s) | 0.75 | 0.75 |" in summary
+    summary = report_of(monkeypatch, tmp_path, result(50, web_views=20), result(60, web_views=30))[2]
+    assert "| with web views, pass 3 (MB) | 70 | 90 |" in summary
     # The run of the last release itself adds no table.
     assert cost.main(["old.zip", "--workdir", str(tmp_path)]) == 0
     assert (tmp_path / "summary.md").read_text() == summary

@@ -12,17 +12,20 @@ data:
 1. load --days days of made-up window events through the API;
 2. ask for every day once, open the Activity page for one of them, then ask for
    the same days twice more;
-3. leave it alone for --idle seconds with the watchers running.
+3. ask for the whole period in one query, twice, like the Year view does;
+4. leave it alone for --idle seconds with the watchers running.
 
 Two things fail:
 
-- limit: the server takes more than --limit-mb after the third pass. This is the
-  check that finds the leak above: that cache fills up in the first pass;
+- limit: the app takes more than --limit-mb after the third pass or after the
+  whole period (see LIMITS_MB for what counts). This is the check that finds the
+  leak above: that cache fills up in the first pass. Day by day is not enough:
+  aw-server-rust took 159 MB after the days and 889 MB after the whole period;
 - growth: the server takes more than 10% more memory after the third pass than
   after the second. The third pass asks nothing new, so nothing should be kept.
   This finds what grows with every request.
 
-Everything else is only reported. --compare-to takes the report of another
+Everything else is only reported, also the highest memory. --compare-to takes the report of another
 bundle (the last release), measured before on the same machine, and prints both
 next to each other; that never fails.
 
@@ -36,7 +39,9 @@ Memory is what each system calls a process's own share:
 - Windows: private bytes.
 
 So compare numbers only within one system. In the Tauri app the server is part
-of aw-tauri, so there "server" is that process, without its web views.
+of aw-tauri, so there "server" is that process, without its web views. The web
+views count for the limit: the app starts them for a dashboard nobody has opened.
+The runtime of the AppImage and the watchers don't count.
 
 On Windows the app ignores the redirected home and uses the real profile: remove
 its data before each run.
@@ -71,6 +76,15 @@ import bundle_faults as faults  # noqa: E402
 
 GROWTH = 1.10
 PASSES = 3
+WHOLE = "whole period"
+WHOLE_TIMEOUT = 120  # seconds for one query over all days
+# Most the server and the app's web views may take, with the dashboard closed.
+# The goal for Tauri is 200: 100 for the server and 100 for the app around it.
+# TEMPORARY: v0.14.6 takes about 420 before the whole period. Lower this to 200
+# when aw-tauri has the compressed query cache (ActivityWatch/aw-server-rust#1041)
+# and starts no web view before somebody opens the dashboard
+# (ActivityWatch/aw-tauri#434).
+LIMITS_MB = {"qt": 100, "tauri": 450}
 HOST = "cost-e2e"
 WINDOW_BUCKET, AFK_BUCKET = f"aw-watcher-window_{HOST}", f"aw-watcher-afk_{HOST}"
 APPS = ("Editor", "Browser", "Terminal", "Mail", "Chat", "Music", "Files", "Calendar")
@@ -157,6 +171,18 @@ def ask_for_days(base: str, days: Sequence[datetime], deadline: float = math.inf
         if not json.loads(body)[0]["events"]:
             raise e2e.SetupError(f"no events for {day:%Y-%m-%d}; the measurement would mean nothing")
     return {"median_s": round(statistics.median(seconds), 3), "slowest_s": round(max(seconds), 3)}
+
+
+def ask_for_all(base: str, days: Sequence[datetime], deadline: float = math.inf) -> float:
+    """Seconds for one query over the whole period."""
+    in_time(deadline)
+    period = f"{days[0].isoformat()}/{(days[-1] + timedelta(days=1)).isoformat()}"
+    start = time.monotonic()
+    body = request(f"{base}/query/", {"query": DAY_QUERY.splitlines(), "timeperiods": [period]}, WHOLE_TIMEOUT)
+    seconds = time.monotonic() - start
+    if not json.loads(body)[0]["events"]:
+        raise e2e.SetupError("no events for the whole period; the measurement would mean nothing")
+    return round(seconds, 3)
 
 
 def open_activity_page(base: str, day: datetime, profile: Path) -> str:
@@ -284,12 +310,18 @@ def usage(root: int) -> Dict[str, Dict[str, float]]:
     return {name: {key: round(value, 2) for key, value in row.items()} for name, row in sorted(found.items())}
 
 
-def server_mb(processes: Dict[str, Dict[str, float]], app: str) -> float:
+def server_mb(processes: Dict[str, Dict[str, float]], app: str, key: str = "mb") -> float:
     names = ("aw-tauri",) if app == "tauri" else faults.SERVERS
-    rows = [row["mb"] for name, row in processes.items() if name in names]
+    rows = [row[key] for name, row in processes.items() if name in names]
     if not rows:
         raise e2e.SetupError(f"no server among the processes: {sorted(processes)}")
     return round(sum(rows), 1)
+
+
+def limited_mb(processes: Dict[str, Dict[str, float]], app: str) -> float:
+    """What the limit is for: the server and the web views of the app."""
+    views = [row["mb"] for name, row in processes.items() if name.startswith(("WebKit", "msedgewebview2"))]
+    return round(server_mb(processes, app) + sum(views), 1)
 
 
 def data_roots(home: Path) -> List[Path]:
@@ -310,7 +342,7 @@ def database_mb(home: Path) -> float:
 # --- measuring ---------------------------------------------------------------
 
 
-def check(server: Dict[str, float], limit_mb: float) -> List[str]:
+def check(server: Dict[str, float], limited: Dict[str, float], limit_mb: float) -> List[str]:
     before, last = server[f"pass {PASSES - 1}"], server[f"pass {PASSES}"]
     failures = []
     if last > before * GROWTH:
@@ -318,8 +350,9 @@ def check(server: Dict[str, float], limit_mb: float) -> List[str]:
             f"the server keeps growing: {before:.0f} MB after pass {PASSES - 1}, {last:.0f} MB after pass {PASSES}, "
             "which asked for nothing new"
         )
-    if last > limit_mb:
-        failures.append(f"the server takes {last:.0f} MB after pass {PASSES}, more than {limit_mb:.0f} MB")
+    for step in (f"pass {PASSES}", WHOLE):
+        if limited[step] > limit_mb:
+            failures.append(f"{limited[step]:.0f} MB in use after {step}, more than {limit_mb:.0f} MB")
     return failures
 
 
@@ -346,17 +379,23 @@ def measure(base: str, root: int, app: str, home: Path, args: argparse.Namespace
             # Before the second pass, so that its memory is not taken for growth.
             report["activity_page"] = open_activity_page(base, days[-1], home / "browser")
         record(f"pass {n}")
+    report["whole_period_s"] = [ask_for_all(base, days, deadline) for _ in range(2)]
+    record(WHOLE)
     time.sleep(args.idle)
     record("idle")
     report["idle_s"] = args.idle
     report["idle_cpu_s"] = {
-        name: round(row["cpu_s"] - steps[f"pass {PASSES}"][name]["cpu_s"], 2)
+        name: round(row["cpu_s"] - steps[WHOLE][name]["cpu_s"], 2)
         for name, row in steps["idle"].items()
-        if name in steps[f"pass {PASSES}"]
+        if name in steps[WHOLE]
     }
     server = {step: server_mb(processes, app) for step, processes in steps.items()}
     report["server_mb"] = server
-    report["failures"] = check(server, args.limit_mb)
+    limited = {step: limited_mb(processes, app) for step, processes in steps.items()}
+    report["limited_mb"] = limited
+    report["server_peak_mb"] = server_mb(steps["idle"], app, "peak_mb")
+    report["limit_mb"] = LIMITS_MB[app] if args.limit_mb is None else args.limit_mb
+    report["failures"] = check(server, limited, report["limit_mb"])
     return report
 
 
@@ -391,7 +430,11 @@ def table(report: Dict[str, Any], other: Optional[Dict[str, Any]]) -> str:
 
     def rows(r: Dict[str, Any]) -> Dict[str, object]:
         out = {f"server memory, {step} (MB)": mb for step, mb in r["server_mb"].items()}
+        if r["limited_mb"] != r["server_mb"]:
+            out.update({f"with web views, {step} (MB)": mb for step, mb in r["limited_mb"].items()})
+        out["highest server memory (MB)"] = r["server_peak_mb"]
         out.update({f"median per day, {n} (s)": t["median_s"] for n, t in r["seconds_per_day"].items()})
+        out["whole period, first and second time (s)"] = " / ".join(map(str, r["whole_period_s"]))
         out["processor time while idle, all (s)"] = round(sum(r["idle_cpu_s"].values()), 2)
         out["database (MB)"] = r["database_mb"]
         return out
@@ -427,7 +470,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--days", type=int, default=150)
     p.add_argument("--events", type=int, default=2500, help="window events per day")
     p.add_argument("--idle", type=float, default=120, help="seconds to leave it alone at the end")
-    p.add_argument("--limit-mb", type=float, default=300, help="most the server may take after the last pass")
+    p.add_argument("--limit-mb", type=float, help="most the app may take, see LIMITS_MB (default: by app)")
     p.add_argument("--max-minutes", type=float, default=10, help="give up after this long; it normally takes 3 to 5")
     p.add_argument("--port", type=int, default=e2e.STANDARD_PORT)
     p.add_argument("--settle", type=float, default=10, help="seconds for the watchers to start")

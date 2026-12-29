@@ -2059,7 +2059,7 @@ jobs:
       !cancelled()
       && (needs.build-qt.result == 'success' || needs.build-tauri.result == 'success')
     runs-on: ${{ matrix.os }}
-    # At worst 18 minutes for the boots and 2 x 14 for the two measured bundles,
+    # At worst 18 minutes for the boots and 2 x 16 for the two measured bundles,
     # which give up by themselves (--max-minutes) before this cancels a release.
     timeout-minutes: 60
     defaults:
@@ -2334,12 +2334,13 @@ jobs:
           exit "$status"
 
       - name: Measure memory and speed (nightly and tags)
-        # 150 days of made-up data, asked for three times. Fails when the
-        # server takes more than 300 MB or keeps growing; the rest is only
-        # reported, next to the same numbers of the last release. A tag fails
-        # on a measured result only: when the measurement itself breaks, the
-        # nightly turns red and a release gets a warning. macOS and Windows run
-        # in the nightly only, until it has shown what is normal there.
+        # 150 days of made-up data, asked for three times day by day, then all
+        # at once. Fails when the app takes more than its limit (LIMITS_MB in
+        # the script) or the server keeps growing; the rest is only reported,
+        # next to the same numbers of the last release. A tag fails on a
+        # measured result only: when the measurement itself breaks, the nightly
+        # turns red and a release gets a warning. macOS and Windows run in the
+        # nightly only, until it has shown what is normal there.
         if: >-
           ${{ !cancelled()
           && (github.event_name == 'schedule' || (startsWith(github.ref, 'refs/tags/') && runner.os == 'Linux')) }}
