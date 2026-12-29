@@ -56,10 +56,19 @@ Source: "apply-update-check-opt-out.ps1"; Flags: dontcopy
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
-Name: "{userstartup}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: StartMenuEntry;
+Name: "{code:StartupFolder}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: StartMenuEntry;
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 #include "update-check-opt-out.iss"
+#include "system-account.iss"
+
+function StartupFolder(Param: String): String;
+begin
+  if RunsAsSystem then
+    Result := ExpandConstant('{autostartup}')  // everybody's, with /ALLUSERS
+  else
+    Result := ExpandConstant('{userstartup}');
+end;

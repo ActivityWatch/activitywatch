@@ -347,7 +347,7 @@ def test_windows_installer_is_a_separate_product(tmp_path: Path, target: str):
     # shortcut and uninstall entry indistinguishable from a standard install.
     shortcuts = ["{autoprograms}", "{autodesktop}"]
     if target == "qt":
-        shortcuts.append("{userstartup}")  # the Tauri app owns its own login item
+        shortcuts.append("{code:StartupFolder}")  # the Tauri app owns its own login item
     for line in shortcuts:
         assert f'Name: "{line}\\{{#MyAppName}}"' in text
     assert "UninstallDisplayName={#MyAppName}\n" in text
@@ -462,6 +462,17 @@ def test_windows_research_installers_do_not_collide_with_each_other(tmp_path: Pa
     assert "DefaultDirName={autopf}\\ActivityWatch-Tauri\n" not in tauri
 
 
+@pytest.mark.parametrize("target", ["qt", "tauri"])
+def test_windows_installer_keeps_out_of_the_startup_folder_of_system(target: str):
+    """Deployed as SYSTEM, a shortcut there starts nothing, or Setup stops at an error box."""
+    text = (_repo_root() / WINDOWS_REAL_FILES[target]).read_text(encoding="utf-8")
+    sections, code = text.split("\n[Code]\n", 1)
+    assert '#include "system-account.iss"\n' in code
+    for line in sections.splitlines():
+        if "{userstartup}" in line and not line.startswith(";"):
+            assert line.endswith("Check: not RunsAsSystem")
+
+
 def test_tauri_installer_leaves_autostart_to_the_app(tmp_path: Path):
     """aw-tauri registers its own login item; a shortcut would outlive its toggle."""
     text = _patch_real_file(tmp_path, WINDOWS_REAL_FILES["tauri"], patcher.WINDOWS_PATCHES_TAURI)
@@ -471,8 +482,10 @@ def test_tauri_installer_leaves_autostart_to_the_app(tmp_path: Path):
         if "{userstartup}" in line or "{commonstartup}" in line or "{autostartup}" in line
     ]
     # Only the cleanup of the shortcut older installers created.
-    assert entries == ['Type: files; Name: "{userstartup}\\{#MyAppName}.lnk"']
-    assert entries[0] in text.split("\n[InstallDelete]\n", 1)[1].split("\n[", 1)[0]
+    cleanup = 'Type: files; Name: "{userstartup}\\{#MyAppName}.lnk"; Check: not RunsAsSystem'
+    assert [line for line in entries if line.startswith("Type:")] == [cleanup]
+    assert not [line for line in entries if line.startswith("Name:")]
+    assert cleanup in text.split("\n[InstallDelete]\n", 1)[1].split("\n[", 1)[0]
     assert "StartMenuEntry" not in text
 
 
