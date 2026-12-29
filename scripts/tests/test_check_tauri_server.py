@@ -268,3 +268,18 @@ def test_webui_errors_whichever_is_different(odd_one: str):
 
     revisions[odd_one] = "b" * 40
     assert len(webui_errors(revisions)) == 1
+
+
+def test_sync_takes_any_existing_checkout_of_aw_server(tmp_path: Path, monkeypatch):
+    # aw-server is only read, so a clone of one's own there must not stop the sync.
+    bundle = make_bundle(tmp_path, tauri_webui=REVISION)
+    initialized = []
+    monkeypatch.setattr(
+        checker, "initialize_submodule", lambda root, name: initialized.append(name)
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["check_tauri_server.py", "--sync", "--repo-root", str(bundle)]
+    )
+
+    assert checker.main() == 0
+    assert initialized == ["aw-tauri", "aw-server-rust"]

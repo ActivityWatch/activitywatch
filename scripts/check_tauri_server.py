@@ -243,7 +243,7 @@ def main() -> int:
     server_root = root / "aw-server-rust"
     try:
         if args.sync:
-            for name in WEBUI_PARENTS:
+            for name in ("aw-tauri", "aw-server-rust"):
                 initialize_submodule(root, name)
         tauri_version, tauri_revision = read_locked_server(
             root / "aw-tauri/src-tauri/Cargo.lock"
@@ -254,6 +254,9 @@ def main() -> int:
                 print(f"Synced aw-server-rust to Tauri lock {tauri_revision[:12]}")
             else:
                 print(f"aw-server-rust already matches Tauri lock {tauri_revision[:12]}")
+            # Only read below, so any existing checkout of it will do.
+            if not is_git_checkout(root / "aw-server"):
+                initialize_submodule(root, "aw-server")
         submodule_version = read_package_version(server_root / "aw-server/Cargo.toml")
         submodule_revision = subprocess.check_output(
             ["git", "-C", str(server_root), "rev-parse", "HEAD"], text=True

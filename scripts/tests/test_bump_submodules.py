@@ -194,9 +194,16 @@ def _functions(*names: str) -> str:
 
 
 def _git(repo: Path, *args: str) -> None:
-    identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"]
+    # Nothing from the developer's own Git settings: no signing, no hooks.
+    settings = [
+        "user.name=Test",
+        "user.email=test@example.com",
+        "commit.gpgsign=false",
+        "core.hooksPath=/dev/null",
+    ]
+    options = [part for setting in settings for part in ("-c", setting)]
     subprocess.run(
-        ["git", "-C", str(repo), *identity, *args], check=True, capture_output=True
+        ["git", "-C", str(repo), *options, *args], check=True, capture_output=True
     )
 
 
@@ -262,3 +269,59 @@ def test_same_webui_judges_the_pointers_to_be_committed(
         text=True,
     )
     assert result.returncode == (0 if same else 9), result.stdout + result.stderr
+
+
+def _run_step_4(
+    bundle: Path, *, skip: str = "", dry: int = 0, nested: str = ""
+) -> "tuple[str, list[str]]":
+    """Run step 4 up to its commit: its output, and the pointers it would commit."""
+    text = SCRIPT.read_text()
+    rule = "# " + "-" * 64 + " "
+    helpers = text.split(f"{rule}helpers\n")[1].split(f"{rule}preflight")[0]
+    step_4 = text.split(f"{rule}4. bundle")[1].split('if [ -z "$CHANGED" ]')[0]
+    for name in SERVERS:
+        _git(bundle / name, "update-ref", "refs/remotes/origin/master", "HEAD")
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f"set -euo pipefail\nSKIP={skip} DRY={dry} YES=1 PUSH=1\n{helpers}\n"
+            f"DRY_NESTED='{nested}' DIRECT='{' '.join(SERVERS)}'\n"
+            "LOCK_ALIGNED=1 PAIR_FIXED=0 SERVER_SHA=none\n"
+            "case \",$SKIP,\" in *,aw-tauri,*|*,aw-server-rust,*) PAIR_FIXED=1 ;; esac\n"
+            "python3() { echo CHECKER RAN; }\n"
+            f"{step_4}\necho \"COMMIT:$CHANGED\"",
+        ],
+        cwd=bundle,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    output, _, commit = result.stdout.rpartition("COMMIT:")
+    return output, commit.split()
+
+
+def test_a_skipped_aw_server_checkout_is_not_checked(tmp_path):
+    # Its checkout has another aw-webui, but the bundle keeps the old pointer.
+    bundle = _bundle(tmp_path, ("aw-server",))
+    output, commit = _run_step_4(bundle, skip="aw-server")
+    assert "CHECKER RAN" not in output
+    assert commit == []
+
+
+def test_the_checkouts_are_checked_when_nothing_is_skipped(tmp_path):
+    output, commit = _run_step_4(_bundle(tmp_path, SERVERS))
+    assert "CHECKER RAN" in output
+    assert commit == list(SERVERS)
+
+
+@pytest.mark.parametrize("dry", [0, 1])
+def test_dry_run_leaves_out_the_same_pointers(tmp_path, dry):
+    bundle = _bundle(tmp_path, ("aw-server", "aw-server-rust"))
+    _, commit = _run_step_4(bundle, skip="aw-tauri", dry=dry)
+    assert commit == []
+
+
+def test_dry_run_says_when_it_cannot_compare_yet(tmp_path):
+    output, _ = _run_step_4(_bundle(tmp_path, ()), dry=1, nested=" aw-server")
+    assert "after the nested bumps" in output
