@@ -78,6 +78,7 @@ GROWTH = 1.10
 PASSES = 3
 WHOLE = "whole period"
 WHOLE_TIMEOUT = 120  # seconds for one query over all days
+WHOLE_SETTLE = 5  # seconds; the servers give memory back shortly after a slow answer
 # Most the server and the app's web views may take, with the dashboard closed.
 # The goal for Tauri is 200: 100 for the server and 100 for the app around it.
 # TEMPORARY: v0.14.6 takes about 420 before the whole period. Lower this to 200
@@ -380,6 +381,7 @@ def measure(base: str, root: int, app: str, home: Path, args: argparse.Namespace
             report["activity_page"] = open_activity_page(base, days[-1], home / "browser")
         record(f"pass {n}")
     report["whole_period_s"] = [ask_for_all(base, days, deadline) for _ in range(2)]
+    time.sleep(WHOLE_SETTLE)
     record(WHOLE)
     time.sleep(args.idle)
     record("idle")
