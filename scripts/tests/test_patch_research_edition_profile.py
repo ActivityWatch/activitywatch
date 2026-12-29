@@ -473,6 +473,14 @@ def test_windows_installer_keeps_out_of_the_startup_folder_of_system(target: str
             assert line.endswith("Check: not RunsAsSystem")
 
 
+def test_qt_installer_removes_the_login_entry_with_the_mistyped_name():
+    """Up to v0.12.0 the shortcut was called "(#MyAppName)"; that is no typo here."""
+    text = (_repo_root() / WINDOWS_REAL_FILES["qt"]).read_text(encoding="utf-8")
+    assert "OldShortcut = '(#MyAppName).lnk';" in text
+    # The research edition is another program and leaves the entries of this one alone.
+    assert "('{#MyAppName}' <> 'ActivityWatch')" in text
+
+
 def test_tauri_installer_leaves_autostart_to_the_app(tmp_path: Path):
     """aw-tauri registers its own login item; a shortcut would outlive its toggle."""
     text = _patch_real_file(tmp_path, WINDOWS_REAL_FILES["tauri"], patcher.WINDOWS_PATCHES_TAURI)
