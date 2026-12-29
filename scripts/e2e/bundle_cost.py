@@ -41,7 +41,8 @@ of aw-tauri, so there "server" is that process, without its web views.
 On Windows the app ignores the redirected home and uses the real profile: remove
 its data before each run.
 
-Exit codes: 0 pass, 1 memory grew or is over the limit, 2 setup error.
+Exit codes: 0 pass, 1 memory grew or is over the limit, 2 not measured: a setup
+error, a crash of this script, or no result within --max-minutes.
 """
 
 from __future__ import annotations
@@ -49,12 +50,14 @@ from __future__ import annotations
 import argparse
 import ctypes
 import json
+import math
 import os
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -112,7 +115,12 @@ def window_events(day: datetime, count: int) -> List[dict]:
     return events
 
 
-def load(base: str, days: Sequence[datetime], per_day: int) -> float:
+def in_time(deadline: float) -> None:
+    if time.monotonic() > deadline:
+        raise e2e.SetupError("not finished within --max-minutes")
+
+
+def load(base: str, days: Sequence[datetime], per_day: int, deadline: float = math.inf) -> float:
     """Seconds it took to store the made-up history."""
     start = time.monotonic()
     for bucket, client, kind in (
@@ -120,16 +128,18 @@ def load(base: str, days: Sequence[datetime], per_day: int) -> float:
     ):
         request(f"{base}/buckets/{bucket}", {"client": client, "type": kind, "hostname": HOST})
     for day in days:
+        in_time(deadline)
         active = {"timestamp": (day + timedelta(hours=6)).isoformat(), "duration": 16 * 3600, "data": {"status": "not-afk"}}
         request(f"{base}/buckets/{AFK_BUCKET}/events", [active])
         request(f"{base}/buckets/{WINDOW_BUCKET}/events", window_events(day, per_day))
     return time.monotonic() - start
 
 
-def ask_for_days(base: str, days: Sequence[datetime]) -> Dict[str, float]:
+def ask_for_days(base: str, days: Sequence[datetime], deadline: float = math.inf) -> Dict[str, float]:
     """One pass over all days, one request each. Every day must have its events."""
     seconds = []
     for day in days:
+        in_time(deadline)
         period = f"{day.isoformat()}/{(day + timedelta(days=1)).isoformat()}"
         start = time.monotonic()
         body = request(f"{base}/query/", {"query": DAY_QUERY.splitlines(), "timeperiods": [period]})
@@ -306,6 +316,7 @@ def check(server: Dict[str, float], limit_mb: float) -> List[str]:
 def measure(base: str, root: int, app: str, home: Path, args: argparse.Namespace) -> Dict[str, object]:
     """Load, ask and wait on a running app. `root` is its first process."""
     days = past_days(args.days)
+    deadline = time.monotonic() + args.max_minutes * 60 - args.idle
     steps: Dict[str, Dict[str, Dict[str, float]]] = {}
     passes: Dict[str, Dict[str, float]] = {}
     report: Dict[str, object] = {"processes": steps, "seconds_per_day": passes}
@@ -315,11 +326,11 @@ def measure(base: str, root: int, app: str, home: Path, args: argparse.Namespace
         print(f"{step}: server {server_mb(steps[step], app)} MB", file=sys.stderr, flush=True)
 
     record("start")
-    report["load_s"] = round(load(base, days, args.events), 1)
+    report["load_s"] = round(load(base, days, args.events, deadline), 1)
     report["database_mb"] = database_mb(home)
     record("loaded")
     for n in range(1, PASSES + 1):
-        passes[f"pass {n}"] = ask_for_days(base, days)
+        passes[f"pass {n}"] = ask_for_days(base, days, deadline)
         if n == 1:
             # Before the second pass, so that its memory is not taken for growth.
             report["activity_page"] = open_activity_page(base, days[-1], home / "browser")
@@ -406,6 +417,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--events", type=int, default=2500, help="window events per day")
     p.add_argument("--idle", type=float, default=120, help="seconds to leave it alone at the end")
     p.add_argument("--limit-mb", type=float, default=300, help="most the server may take after the last pass")
+    p.add_argument("--max-minutes", type=float, default=10, help="give up after this long; it normally takes 3 to 5")
     p.add_argument("--port", type=int, default=e2e.STANDARD_PORT)
     p.add_argument("--settle", type=float, default=10, help="seconds for the watchers to start")
     p.add_argument("--startup-timeout", type=float, default=60)
@@ -420,8 +432,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         report = run(args)
         code = 0 if report["passed"] else 1
-    except (e2e.SetupError, *faults.READ_ERRORS, subprocess.SubprocessError) as e:
-        report = {"artifact": args.artifact, "passed": False, "setup_error": str(e)}
+    except Exception as e:  # Python's own exit code for a crash is 1, which means "too much memory" here
+        if not isinstance(e, e2e.SetupError):
+            traceback.print_exc()
+        report = {"artifact": args.artifact, "passed": False, "setup_error": str(e) or type(e).__name__}
         code = 2
     text = json.dumps(report, indent=2)
     if args.report:

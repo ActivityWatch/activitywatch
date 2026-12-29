@@ -159,6 +159,19 @@ def test_exit_codes(monkeypatch, tmp_path):
     # The workflow lets a tag pass on 2, but not on 1.
     code, report, _ = report_of(monkeypatch, tmp_path, cost.e2e.SetupError("did not start"))
     assert code == 2 and report["setup_error"] == "did not start"
+    # A crash would exit 1 by itself.
+    code, report, _ = report_of(monkeypatch, tmp_path, KeyError())
+    assert code == 2 and report["setup_error"] == "KeyError"
+
+
+def test_a_slow_run_gives_up_before_the_job_does():
+    days = cost.past_days(1)
+    for step in (cost.ask_for_days, lambda *args: cost.load(*args[:2], 1, args[2])):
+        with pytest.raises(cost.e2e.SetupError, match="--max-minutes"):
+            # The bucket requests of load() are the only ones made.
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(cost, "request", lambda url, payload: b"")
+                step("http://unused", days, cost.time.monotonic() - 1)
 
 
 def test_the_last_release_is_shown_but_cannot_fail(monkeypatch, tmp_path):
