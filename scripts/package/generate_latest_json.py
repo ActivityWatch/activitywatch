@@ -38,6 +38,10 @@ def tauri_version(version: str) -> str:
     """Convert AW release/dev labels to the SemVer embedded by Tauri.
 
     Asset filenames and GitHub tags keep their original AW version spelling.
+
+    A dev build made after final 0.14.6 becomes 0.14.7-dev.g<hash>. SemVer sorts
+    0.14.6-dev below 0.14.6, so the updater would replace the build with the
+    release it was made after.
     """
     version = normalize_version(version)
     number = r"(?:0|[1-9][0-9]*)"
@@ -57,7 +61,11 @@ def tauri_version(version: str) -> str:
     if match["dev"]:
         # Prefix hashes so an all-digit hash with a leading zero stays valid.
         suffix.extend(("dev", "g" + match["dev"]))
-    return match["base"] + ("-" + ".".join(suffix) if suffix else "")
+    base = match["base"]
+    if match["dev"] and not match["pre"]:
+        major, minor, patch = base.split(".")
+        base = f"{major}.{minor}.{int(patch) + 1}"
+    return base + ("-" + ".".join(suffix) if suffix else "")
 
 
 def infer_edition(tag: str, edition=None) -> str:

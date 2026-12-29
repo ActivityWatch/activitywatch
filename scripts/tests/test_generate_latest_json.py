@@ -40,7 +40,7 @@ def test_normalize_version_strips_v_and_research_suffix():
         ("v0.14.0b5-research", "0.14.0-beta.5"),
         ("0.14.0a1", "0.14.0-alpha.1"),
         ("0.14.0rc2", "0.14.0-rc.2"),
-        ("v0.14.0.dev-0123456", "0.14.0-dev.g0123456"),
+        ("v0.14.0.dev-0123456", "0.14.1-dev.g0123456"),
         ("v0.14.0b5.dev-abcdef0", "0.14.0-beta.5.dev.gabcdef0"),
     ],
 )
@@ -282,3 +282,24 @@ def test_main_writes_manifest_and_refuses_empty(tmp_path):
                 str(tmp_path / "latest.json"),
             ]
         )
+
+
+def _semver_key(version):
+    core, _, pre = version.partition("-")
+    ids = [(0, int(p), "") if p.isdigit() else (1, 0, p) for p in pre.split(".") if pre]
+    return [int(p) for p in core.split(".")], not pre, ids
+
+
+def test_a_dev_build_sorts_between_its_base_and_the_next_release():
+    order = [
+        "v0.14.6",
+        "v0.14.6.dev-0123456",
+        "v0.14.7",
+        "v0.15.0b1",
+        "v0.15.0b1.dev-0123456",
+        "v0.15.0b2",
+        "v0.15.0",
+    ]
+    keys = [_semver_key(gen.tauri_version(v)) for v in order]
+    assert keys == sorted(keys)
+    assert len({str(k) for k in keys}) == len(keys)
