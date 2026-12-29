@@ -33,7 +33,10 @@ def test_clean_bundle_passes(tmp_path: Path):
     assert run_gate(make_bundle(tmp_path)) == 0
 
 
-@pytest.mark.parametrize("lib", ["libglib-2.0.so.0", "libgio-2.0.so.0", "libwayland-client.so.0"])
+@pytest.mark.parametrize(
+    "lib",
+    ["libglib-2.0.so.0", "libgio-2.0.so.0", "libwayland-client.so.0", "libstdc++.so.6"],
+)
 def test_default_list_rejects_host_abi_libs(tmp_path: Path, lib: str):
     assert run_gate(make_bundle(tmp_path, lib)) == 1
 

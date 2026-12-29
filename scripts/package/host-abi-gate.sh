@@ -9,6 +9,8 @@
 #     (#1105, #1116).
 #   - libgio/libglib/libgobject: a bundled libgio cannot read the host's
 #     GSettings schemas (#710, #1077).
+#   - libstdc++: the host's graphics drivers can't load next to an older one
+#     (#764).
 #
 # Keep this list in sync with the "Remove problem-causing binaries" block in
 # the top-level Makefile.
@@ -25,6 +27,7 @@ HOST_ABI_LIBS=(
     libgio-2.0
     libglib-2.0
     libgobject-2.0
+    libstdc++
 )
 # HOST_ABI_LIBS_LIST (space-separated) replaces the list, e.g. for a bundle that
 # must keep glib (the Tauri AppImage's GTK/WebKitGTK needs the glib it was built
