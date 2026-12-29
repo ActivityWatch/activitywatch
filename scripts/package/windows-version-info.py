@@ -83,14 +83,12 @@ def windows_version_info(name, version):
 def replace_tauri_version_info(exe, info):
     """Overwrite the resource Tauri wrote, under the language Tauri gave it.
 
-    PyInstaller's writer always uses the neutral language, which would leave two.
+    PyInstaller's version writer always uses the neutral language, which would leave two.
     """
-    from PyInstaller.compat import win32api
+    from PyInstaller.utils.win32.winresource import add_or_update_resource
 
-    rt_version, resource_id, english_us = 16, 1, 0x0409
-    handle = win32api.BeginUpdateResource(exe, 0)
-    win32api.UpdateResource(handle, rt_version, resource_id, info.toRaw(), english_us)
-    win32api.EndUpdateResource(handle, 0)
+    rt_version = 16
+    add_or_update_resource(exe, info.toRaw(), rt_version)
 
 
 def main():

@@ -107,40 +107,34 @@ def test_cli_writes_and_reads_real_pe_resource_preserving_overlay(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires Windows PE resource APIs")
-def test_aw_tauri_keeps_a_single_version_resource(tmp_path):
-    import pefile
+@pytest.mark.parametrize("language", [0x0409, 0], ids=["en-US", "neutral"])
+def test_aw_tauri_keeps_a_single_version_resource(tmp_path, language):
+    from PyInstaller.compat import win32api
+    from PyInstaller.utils.win32 import winresource
     from PyInstaller.utils.win32.versioninfo import read_version_info_from_executable
 
     module = load_module()
     exe = tmp_path / "aw-tauri.exe"
     shutil.copy2(sys.executable, exe)
-    # Stand-in for what Tauri's own build writes.
-    expected = module.DESCRIPTIONS["aw-tauri"]
-    module.DESCRIPTIONS["aw-tauri"] = "aw-tauri"
-    module.replace_tauri_version_info(
-        str(exe), module.windows_version_info("aw-tauri", "0.1.0")
-    )
+    rt_version = 16
 
     def languages():
-        with pefile.PE(str(exe), fast_load=True) as pe:
-            pe.parse_data_directories(
-                [pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]]
-            )
-            return [
-                language.id
-                for kind in pe.DIRECTORY_ENTRY_RESOURCE.entries
-                if kind.id == pefile.RESOURCE_TYPE["RT_VERSION"]
-                for resource in kind.directory.entries
-                for language in resource.directory.entries
-            ]
+        resources = winresource.get_resources(str(exe), [rt_version])
+        return [lang for name in resources[rt_version].values() for lang in name]
 
-    before = languages()
-    assert 0x0409 in before
+    # Like Tauri's own build: one version resource, written without the code under test.
+    winresource.remove_all_resources(str(exe))
+    seed = module.windows_version_info("aw-tauri", "0.1.0").toRaw()
+    handle = win32api.BeginUpdateResource(str(exe), 0)
+    win32api.UpdateResource(handle, rt_version, 1, seed, language)
+    win32api.EndUpdateResource(handle, 0)
+    assert languages() == [language]
+
     subprocess.run([sys.executable, str(SCRIPT), str(tmp_path), "0.14.7"], check=True)
-    assert languages() == before
+    assert languages() == [language]
     info = read_version_info_from_executable(str(exe))
     strings = {s.name: s.val for s in info.kids[0].kids[0].kids}
-    assert strings["FileDescription"] == expected
+    assert strings["FileDescription"] == module.DESCRIPTIONS["aw-tauri"]
     assert strings["ProductVersion"] == "0.14.7"
 
 
