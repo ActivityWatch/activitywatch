@@ -1609,10 +1609,11 @@ jobs:
           (cd aw-tauri/src-tauri && cargo update -p aw-server --precise "$sha")
           git -C aw-tauri diff --stat -- src-tauri/Cargo.lock
 
-      - name: Verify Tauri and Qt embed the same aw-server-rust revision
+      - name: Verify Tauri and Qt embed the same aw-server-rust and aw-webui revisions
         # Tauri embeds the Git revision in its Cargo.lock, independently of
         # the top-level submodule used by Qt. Check the actual build inputs;
         # checking only the submodule allowed v0.14.0b4 Tauri to ship 0.13.1.
+        # aw-webui is a submodule of aw-server, aw-server-rust and aw-tauri each.
         run: python3 scripts/check_tauri_server.py "$VERSION_NO_V"
 
       - name: Set up Node

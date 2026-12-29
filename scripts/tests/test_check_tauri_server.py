@@ -1,5 +1,6 @@
 import importlib.util
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,8 @@ validation_errors = checker.validation_errors
 is_git_checkout = checker.is_git_checkout
 initialize_submodule = checker.initialize_submodule
 sync_submodule = checker.sync_submodule
+read_webui_revision = checker.read_webui_revision
+webui_errors = checker.webui_errors
 
 
 REVISION = "a" * 40
@@ -173,3 +176,95 @@ def test_initialize_submodule_rejects_old_form_checkout_with_migration_hint(
 
     with pytest.raises(ValueError, match="git submodule absorbgitdirs aw-server-rust"):
         initialize_submodule(parent, "aw-server-rust")
+
+
+def add_webui(parent: Path, revision: str) -> None:
+    """Commit an aw-webui pointer in parent without checking the submodule out."""
+    git(parent, "update-index", "--add", "--cacheinfo", f"160000,{revision},aw-webui")
+    git(parent, "commit", "-m", "add aw-webui")
+    (parent / "aw-webui").mkdir()
+
+
+def test_webui_revision_is_the_pointer_without_a_checkout(tmp_path: Path):
+    parent = tmp_path / "aw-tauri"
+    make_git_repo(parent)
+    add_webui(parent, REVISION)
+
+    assert read_webui_revision(parent) == REVISION
+
+
+def test_webui_revision_is_the_checkout_when_there_is_one(tmp_path: Path):
+    # A nightly moves the checkout and leaves the committed pointer behind.
+    parent = tmp_path / "aw-tauri"
+    make_git_repo(parent)
+    add_webui(parent, REVISION)
+    (parent / "aw-webui").rmdir()
+    _, checked_out = make_git_repo(parent / "aw-webui")
+
+    assert read_webui_revision(parent) == checked_out
+
+
+def test_webui_revision_rejects_an_uninitialized_parent(tmp_path: Path):
+    bundle = tmp_path / "activitywatch"
+    make_git_repo(bundle)
+    (bundle / "aw-server").mkdir()
+
+    with pytest.raises(ValueError, match="aw-server is not initialized"):
+        read_webui_revision(bundle / "aw-server")
+
+
+def make_bundle(tmp_path: Path, tauri_webui: str) -> Path:
+    bundle = tmp_path / "activitywatch"
+    make_git_repo(bundle)
+    server_rust = bundle / "aw-server-rust"
+    make_git_repo(server_rust)
+    (server_rust / "aw-server").mkdir()
+    (server_rust / "aw-server/Cargo.toml").write_text(
+        '[package]\nname = "aw-server"\nversion = "0.14.0"\n'
+    )
+    add_webui(server_rust, REVISION)
+    make_git_repo(bundle / "aw-server")
+    add_webui(bundle / "aw-server", REVISION)
+    tauri = bundle / "aw-tauri"
+    make_git_repo(tauri)
+    add_webui(tauri, tauri_webui)
+    (tauri / "src-tauri").mkdir()
+    (tauri / "src-tauri/Cargo.lock").write_text(
+        '[[package]]\nname = "aw-server"\nversion = "0.14.0"\n'
+        'source = "git+https://github.com/ActivityWatch/aw-server-rust.git?branch=master#'
+        f'{git(server_rust, "rev-parse", "HEAD")}"\n'
+    )
+    return bundle
+
+
+def run_check(bundle: Path) -> "subprocess.CompletedProcess[str]":
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), "0.14.7", "--repo-root", str(bundle)],
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_check_passes_with_one_webui(tmp_path: Path):
+    result = run_check(make_bundle(tmp_path, tauri_webui=REVISION))
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_check_fails_and_names_all_three_when_tauri_has_an_older_webui(tmp_path: Path):
+    result = run_check(make_bundle(tmp_path, tauri_webui="b" * 40))
+
+    assert result.returncode == 1
+    assert (
+        "aw-server has aaaaaaaaaaaa, aw-server-rust has aaaaaaaaaaaa, "
+        "aw-tauri has bbbbbbbbbbbb"
+    ) in result.stderr
+
+
+@pytest.mark.parametrize("odd_one", checker.WEBUI_PARENTS)
+def test_webui_errors_whichever_is_different(odd_one: str):
+    revisions = {name: REVISION for name in checker.WEBUI_PARENTS}
+    assert webui_errors(revisions) == []
+
+    revisions[odd_one] = "b" * 40
+    assert len(webui_errors(revisions)) == 1

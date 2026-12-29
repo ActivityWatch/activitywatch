@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify that Qt and Tauri bundle the same aw-server-rust revision."""
+"""Verify that Qt and Tauri bundle the same aw-server-rust and aw-webui revisions."""
 
 from __future__ import annotations
 
@@ -8,12 +8,14 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 
 FIELD_RE = re.compile(r'^\s*([a-zA-Z0-9_-]+)\s*=\s*"([^"]+)"\s*$', re.MULTILINE)
 VERSION_RE = re.compile(r"^(\d+)\.(\d+)(?:\.|-|$)")
 REVISION_RE = re.compile(r"#([0-9a-f]{40})$")
+# Each of these carries its own aw-webui submodule and builds its web interface from it.
+WEBUI_PARENTS = ("aw-server", "aw-server-rust", "aw-tauri")
 
 
 def major_minor(version: str) -> str:
@@ -104,6 +106,29 @@ def is_git_checkout(path: Path) -> bool:
     except subprocess.CalledProcessError:
         return False
     return git_root == path.resolve()
+
+
+def read_webui_revision(parent: Path) -> str:
+    """Return the aw-webui commit that a build of parent would use.
+
+    That is the checkout, which a nightly moves past the committed pointer. Without
+    a checkout it is the pointer, since that is what would be checked out.
+    """
+    webui = parent / "aw-webui"
+    if is_git_checkout(webui):
+        command = ["git", "-C", str(webui), "rev-parse", "HEAD"]
+    elif is_git_checkout(parent):
+        command = ["git", "-C", str(parent), "rev-parse", "--verify", "HEAD:aw-webui"]
+    else:
+        raise ValueError(f"{parent.name} is not initialized as a Git submodule")
+    return subprocess.check_output(command, text=True).strip()
+
+
+def webui_errors(revisions: Dict[str, str]) -> List[str]:
+    if len(set(revisions.values())) == 1:
+        return []
+    pins = ", ".join(f"{name} has {rev[:12]}" for name, rev in revisions.items())
+    return [f"aw-webui is not the same commit everywhere: {pins}"]
 
 
 def initialize_submodule(root: Path, name: str) -> bool:
@@ -218,8 +243,8 @@ def main() -> int:
     server_root = root / "aw-server-rust"
     try:
         if args.sync:
-            initialize_submodule(root, "aw-tauri")
-            initialize_submodule(root, "aw-server-rust")
+            for name in WEBUI_PARENTS:
+                initialize_submodule(root, name)
         tauri_version, tauri_revision = read_locked_server(
             root / "aw-tauri/src-tauri/Cargo.lock"
         )
@@ -240,9 +265,13 @@ def main() -> int:
             tauri_version,
             tauri_revision,
         )
+        webui_revisions = {
+            name: read_webui_revision(root / name) for name in WEBUI_PARENTS
+        }
+        webui_mismatch = webui_errors(webui_revisions)
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:
         print(
-            f"ERROR: could not inspect bundled aw-server versions: {exc}",
+            f"ERROR: could not inspect the bundled versions: {exc}",
             file=sys.stderr,
         )
         return 1
@@ -251,6 +280,8 @@ def main() -> int:
         print(f"ActivityWatch release: {args.release_version}")
     print(f"aw-server-rust:       {submodule_version} @ {submodule_revision[:12]}")
     print(f"Tauri Cargo.lock:     {tauri_version} @ {tauri_revision[:12]}")
+    for name, revision in webui_revisions.items():
+        print(f"{name + '/aw-webui:':<25}{revision[:12]}")
     if errors:
         print("\nERROR: inconsistent aw-server build inputs:", file=sys.stderr)
         for error in errors:
@@ -270,9 +301,19 @@ def main() -> int:
                 "follow aw-tauri's Cargo.lock.",
                 file=sys.stderr,
             )
+    if webui_mismatch:
+        print("\nERROR: inconsistent web interfaces:", file=sys.stderr)
+        for error in webui_mismatch:
+            print(f"  - {error}", file=sys.stderr)
+        print(
+            "\nPoint aw-webui to the same commit in all three repositories, then "
+            "update them here. `scripts/bump-submodules.sh` does both.",
+            file=sys.stderr,
+        )
+    if errors or webui_mismatch:
         return 1
 
-    print("OK: Qt and Tauri will bundle the same aw-server-rust revision")
+    print("OK: Qt and Tauri will bundle the same aw-server-rust and aw-webui revisions")
     return 0
 
 
