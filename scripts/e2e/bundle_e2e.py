@@ -197,29 +197,40 @@ def _install_inno(installer: Path, dest: Path) -> None:
         raise SetupError(f"{installer.name}: Inno Setup installers can only run on Windows")
     log = dest.parent / f"{installer.stem}-install.log"
     app_dir = dest / "installed"
-    proc = subprocess.run(
-        [
-            str(installer),
-            "/VERYSILENT",
-            "/SUPPRESSMSGBOXES",
-            "/NORESTART",
-            "/SP-",
-            "/CURRENTUSER",
-            "/NOICONS",
-            f"/DIR={app_dir}",
-            f"/LOG={log}",
-        ],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-    if proc.returncode != 0 or not app_dir.is_dir():
-        tail = ""
+
+    def _log_tail() -> str:
         try:
-            tail = " | ".join(log.read_text(errors="replace").splitlines()[-5:])
+            text = log.read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
-            tail = ""  # no install log (it never started): report the exit code alone
+            return ""  # no install log (it never started): report the failure alone
+        lines = [line for line in text.splitlines() if line.strip()]
+        return " | ".join(lines[-5:])
+
+    try:
+        proc = subprocess.run(
+            [
+                str(installer),
+                "/VERYSILENT",
+                "/SUPPRESSMSGBOXES",
+                "/NORESTART",
+                "/SP-",
+                "/CURRENTUSER",
+                "/NOICONS",
+                f"/DIR={app_dir}",
+                f"/LOG={log}",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+    except subprocess.TimeoutExpired as exc:
+        tail = _log_tail()
+        raise SetupError(
+            f"{installer.name}: installer timed out after {exc.timeout:g}s; {tail or 'no install log'}"
+        ) from exc
+    if proc.returncode != 0 or not app_dir.is_dir():
+        tail = _log_tail()
         raise SetupError(f"{installer.name}: installer exited {proc.returncode}; {tail or 'no install log'}")
 
 
@@ -238,13 +249,21 @@ def _install_deb(package: Path, dest: Path) -> None:
     name = subprocess.run(
         ["dpkg-deb", "-f", str(package), "Package"], capture_output=True, text=True, check=True
     ).stdout.strip()
-    proc = subprocess.run(
-        [*sudo, "apt-get", "install", "-y", str(package.resolve())],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=600,
-    )
+    try:
+        proc = subprocess.run(
+            [*sudo, "apt-get", "install", "-y", str(package.resolve())],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+    except subprocess.TimeoutExpired as exc:
+        err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        lines = [line for line in err.splitlines() if line.strip()]
+        tail = " | ".join(lines[-4:])
+        raise SetupError(
+            f"{package.name}: apt-get timed out after {exc.timeout:g}s; {tail or 'no stderr'}"
+        ) from exc
     if proc.returncode != 0:
         raise SetupError(f"{package.name}: apt-get exited {proc.returncode}; {' | '.join(proc.stderr.splitlines()[-4:])}")
     # Keep a payload copy for static checks (notably the research web UI

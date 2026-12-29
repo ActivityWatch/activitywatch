@@ -495,6 +495,92 @@ def test_setup_exe_failure_reports_the_install_log(tmp_path, monkeypatch):
             monkeypatch.setattr(e2e.os, "name", REAL_OS_NAME)
 
 
+def test_setup_exe_timeout_reports_install_log_in_json_report(tmp_path, monkeypatch):
+    import json
+
+    f = tmp_path / "activitywatch-v0.14.3-windows-x86_64-setup.exe"
+    f.write_bytes(b"")
+    workdir = tmp_path / "work"
+    report = tmp_path / "report.json"
+
+    def fake_run(cmd, **kw):
+        log_arg = next(a for a in cmd if a.startswith("/LOG=")).removeprefix("/LOG=")
+        # Inno Setup 6 writes UTF-8 with BOM; trailing blank lines must not hide the tail.
+        Path(log_arg).write_bytes(
+            "\ufeffline1\r\nline2\r\nline3\r\nline4\r\nline5\r\nWaiting on locked file.\r\n\r\n\r\n".encode(
+                "utf-8"
+            )
+        )
+        raise subprocess.TimeoutExpired(cmd, 300)
+
+    real_install_inno = e2e._install_inno
+
+    def fake_install_inno(installer, dest):
+        _fake_windows(monkeypatch, fake_run)
+        try:
+            return real_install_inno(installer, dest)
+        finally:
+            monkeypatch.setattr(e2e.os, "name", REAL_OS_NAME)
+
+    monkeypatch.setattr(e2e, "port_in_use", lambda p: False)
+    monkeypatch.setattr(e2e, "_install_inno", fake_install_inno)
+    code = e2e.main([str(f), "--workdir", str(workdir), "--report", str(report), "--port", "5999"])
+    assert code == 2
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert data["passed"] is False
+    assert "installer timed out after 300s" in data["setup_error"]
+    assert "Waiting on locked file." in data["setup_error"]
+    assert "line2" in data["setup_error"]
+    assert "line1" not in data["setup_error"]
+    assert "\ufeff" not in data["setup_error"]
+
+
+def test_setup_exe_timeout_strips_utf8_bom_and_handles_blank_log(tmp_path, monkeypatch):
+    f = tmp_path / "activitywatch-v0.14.3-windows-x86_64-setup.exe"
+    f.write_bytes(b"")
+
+    def run_bom(cmd, **kw):
+        log_arg = next(a for a in cmd if a.startswith("/LOG=")).removeprefix("/LOG=")
+        Path(log_arg).write_bytes("\ufeffLog opened.\r\nStuck here.\r\n".encode("utf-8"))
+        raise subprocess.TimeoutExpired(cmd, 300)
+
+    _fake_windows(monkeypatch, run_bom)
+    with pytest.raises(e2e.SetupError) as exc_info:
+        try:
+            e2e.unpack(f, tmp_path / "work1" / "unpacked")
+        finally:
+            monkeypatch.setattr(e2e.os, "name", REAL_OS_NAME)
+    assert str(exc_info.value).endswith("installer timed out after 300s; Log opened. | Stuck here.")
+
+    def run_blank(cmd, **kw):
+        log_arg = next(a for a in cmd if a.startswith("/LOG=")).removeprefix("/LOG=")
+        Path(log_arg).write_bytes(b"\xef\xbb\xbf\r\n  \r\n\r\n")
+        raise subprocess.TimeoutExpired(cmd, 300)
+
+    _fake_windows(monkeypatch, run_blank)
+    with pytest.raises(e2e.SetupError, match="installer timed out after 300s; no install log$"):
+        try:
+            e2e.unpack(f, tmp_path / "work2" / "unpacked")
+        finally:
+            monkeypatch.setattr(e2e.os, "name", REAL_OS_NAME)
+
+
+def test_setup_exe_timeout_without_log_reports_fallback(tmp_path, monkeypatch):
+    f = tmp_path / "activitywatch-v0.14.3-windows-x86_64-setup.exe"
+    f.write_bytes(b"")
+    out = tmp_path / "work" / "unpacked"
+
+    def fake_run(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd, 300)
+
+    _fake_windows(monkeypatch, fake_run)
+    with pytest.raises(e2e.SetupError, match="installer timed out after 300s; no install log"):
+        try:
+            e2e.unpack(f, out)
+        finally:
+            monkeypatch.setattr(e2e.os, "name", REAL_OS_NAME)
+
+
 def test_deb_refuses_a_system_install_without_the_opt_in(tmp_path, monkeypatch):
     f = tmp_path / "activitywatch-tauri-v0.14.3-linux-x86_64.deb"
     f.write_bytes(b"")
@@ -557,6 +643,43 @@ def test_deb_install_failure_reports_apt_output(tmp_path, monkeypatch):
     monkeypatch.setattr(e2e.subprocess, "run", run)
     with pytest.raises(e2e.SetupError, match="apt-get exited 100.*Unable to locate"):
         e2e.unpack(f, tmp_path / "out")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX geteuid")
+@pytest.mark.parametrize(
+    "stderr,expected_tail",
+    [
+        (b"W: lock held\nE: dpkg was interrupted\n", "W: lock held | E: dpkg was interrupted"),
+        (b"W: lock held\nE: dpkg was interrupted\n\n\n\n\n", "W: lock held | E: dpkg was interrupted"),
+        ("E: Waiting for cache lock\n", "E: Waiting for cache lock"),
+        (b"\n  \n\n", "no stderr"),
+        (None, "no stderr"),
+    ],
+)
+def test_deb_install_timeout_reports_apt_stderr_in_json_report(tmp_path, monkeypatch, stderr, expected_tail):
+    import json
+
+    f = tmp_path / "activitywatch-v0.14.3-linux-x86_64.deb"
+    f.write_bytes(b"")
+    workdir = tmp_path / "work"
+    report = tmp_path / "report.json"
+
+    def run(cmd, **kw):
+        if "apt-get" in cmd:
+            raise subprocess.TimeoutExpired(cmd, 600, stderr=stderr)
+        return subprocess.CompletedProcess(cmd, 0, "activitywatch\n", "")
+
+    monkeypatch.setattr(e2e, "port_in_use", lambda p: False)
+    monkeypatch.setattr(e2e.sys, "platform", "linux")
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setenv("AW_E2E_ALLOW_SYSTEM_INSTALL", "1")
+    monkeypatch.setattr(e2e.subprocess, "run", run)
+    code = e2e.main([str(f), "--workdir", str(workdir), "--report", str(report), "--port", "5999"])
+    assert code == 2
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert data["passed"] is False
+    assert "apt-get timed out after 600s" in data["setup_error"]
+    assert expected_tail in data["setup_error"]
 
 
 @pytest.mark.parametrize(
