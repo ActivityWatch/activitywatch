@@ -56,10 +56,68 @@ Source: "apply-update-check-opt-out.ps1"; Flags: dontcopy
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
-Name: "{userstartup}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: StartMenuEntry;
+Name: "{code:StartupFolder}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: StartMenuEntry;
+
+[UninstallDelete]
+; Setup may have renamed this one, see RenameOldStartupShortcut, which the uninstaller doesn't know
+Type: files; Name: "{userstartup}\{#MyAppName}.lnk"; Check: not RunsAsSystem
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 #include "update-check-opt-out.iss"
+#include "system-account.iss"
+
+function StartupFolder(Param: String): String;
+begin
+  if RunsAsSystem then
+    Result := ExpandConstant('{autostartup}')  // everybody's, with /ALLUSERS
+  else
+    Result := ExpandConstant('{userstartup}');
+end;
+
+// By a typo, installers up to v0.12.0 named the shortcut "(#MyAppName)". Later ones left it
+// beside their own, so ActivityWatch started twice at login, and "Start at login" in the tray
+// menu could not turn the old one off.
+const
+  OldShortcut = '(#MyAppName).lnk';
+  Shortcut = '{#MyAppName}.lnk';
+  ApprovedKey = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder';
+
+// Settings and Task Manager note here which shortcuts somebody turned off: an odd first byte.
+function TurnedOff(Name: String; var Flag: AnsiString): Boolean;
+begin
+  Result := RegQueryBinaryValue(HKCU, ApprovedKey, Name, Flag) and
+            (Length(Flag) > 0) and (Ord(Flag[1]) mod 2 = 1);
+end;
+
+// Leaves one shortcut with the right name. It is on if one of them was, off if none was.
+<event('CurStepChanged')>
+procedure RenameOldStartupShortcut(CurStep: TSetupStep);
+var
+  Folder: String;
+  Flag, Other: AnsiString;
+  Both, Off: Boolean;
+begin
+  if (CurStep <> ssInstall) or RunsAsSystem or ('{#MyAppName}' <> 'ActivityWatch') then
+    Exit;
+  Folder := ExpandConstant('{userstartup}\');
+  if not FileExists(Folder + OldShortcut) then
+    Exit;
+  Both := FileExists(Folder + Shortcut);
+  Off := TurnedOff(OldShortcut, Flag) and (not Both or TurnedOff(Shortcut, Other));
+  if Both then
+  begin
+    if not DeleteFile(Folder + OldShortcut) then
+      Exit;
+  end
+  else if not RenameFile(Folder + OldShortcut, Folder + Shortcut) then
+    Exit;
+  Log('Startup shortcut of an old version renamed or removed');
+  if Off then
+    RegWriteBinaryValue(HKCU, ApprovedKey, Shortcut, Flag)
+  else
+    RegDeleteValue(HKCU, ApprovedKey, Shortcut);
+  RegDeleteValue(HKCU, ApprovedKey, OldShortcut);
+end;

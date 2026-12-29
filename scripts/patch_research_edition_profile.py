@@ -481,7 +481,7 @@ BUNDLE_PATCHES_TAURI: List[Patch] = [
 
 # --- Windows install identity -------------------------------------------------
 # Both .iss files derive AppName, DefaultDirName (Qt), the Start-Menu / desktop /
-# {userstartup} shortcut names and UninstallDisplayName from `#define MyAppName`,
+# startup shortcut names and UninstallDisplayName from `#define MyAppName`,
 # so patching that one token cascades to every user-visible identity. AppId and
 # OutputBaseFilename do not cascade and are patched explicitly.
 #

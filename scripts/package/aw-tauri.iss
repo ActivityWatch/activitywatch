@@ -62,7 +62,7 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 [InstallDelete]
 ; aw-tauri registers its own login item (HKCU Run value, "Start at login" in the tray).
 ; Installers up to v0.14.4 also added this shortcut, which the tray toggle cannot remove.
-Type: files; Name: "{userstartup}\{#MyAppName}.lnk"
+Type: files; Name: "{userstartup}\{#MyAppName}.lnk"; Check: not RunsAsSystem
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
@@ -106,3 +106,4 @@ begin
 end;
 
 #include "update-check-opt-out.iss"
+#include "system-account.iss"
