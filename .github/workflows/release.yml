@@ -2059,7 +2059,9 @@ jobs:
       !cancelled()
       && (needs.build-qt.result == 'success' || needs.build-tauri.result == 'success')
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    # At worst 18 minutes for the boots and 2 x 14 for the two measured bundles,
+    # which give up by themselves (--max-minutes) before this cancels a release.
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
