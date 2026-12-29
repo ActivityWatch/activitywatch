@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure what a packaged Linux bundle costs to run, and fail when memory grows.
+"""Measure what a packaged bundle costs to run, and fail when memory grows.
 
 bundle_e2e.py checks that ActivityWatch records and shows the right thing. This
 checks memory, processor time and speed. aw-server v0.14.4 reached 926 MB on a
@@ -16,16 +16,30 @@ data:
 
 Two things fail:
 
+- limit: the server takes more than --limit-mb after the third pass. This is the
+  check that finds the leak above: that cache fills up in the first pass;
 - growth: the server takes more than 10% more memory after the third pass than
-  after the second. The third pass asks nothing new, so nothing should be kept;
-- limit: the server takes more than --limit-mb after the third pass.
+  after the second. The third pass asks nothing new, so nothing should be kept.
+  This finds what grows with every request.
 
-Everything else is only reported. With --compare-to, the same is measured for
-another bundle (the last release) on the same machine; that never fails.
+Everything else is only reported. --compare-to takes the report of another
+bundle (the last release), measured before on the same machine, and prints both
+next to each other; that never fails.
 
-Memory is PSS from /proc/PID/smaps_rollup: shared pages count once, split
-between the processes that share them. In the Tauri app the server is part of
-aw-tauri, so there "server" is that process, without its web views.
+Memory is what each system calls a process's own share:
+
+- Linux: PSS from /proc/PID/smaps_rollup. Shared pages count once, split between
+  the processes that share them;
+- macOS: the physical footprint, as `footprint` and Activity Monitor show it.
+  Unlike RSS it includes compressed and swapped memory. The web views of the
+  Tauri app are not its children there, so they are missing;
+- Windows: private bytes.
+
+So compare numbers only within one system. In the Tauri app the server is part
+of aw-tauri, so there "server" is that process, without its web views.
+
+On Windows the app ignores the redirected home and uses the real profile: remove
+its data before each run.
 
 Exit codes: 0 pass, 1 memory grew or is over the limit, 2 setup error.
 """
@@ -33,6 +47,7 @@ Exit codes: 0 pass, 1 memory grew or is over the limit, 2 setup error.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import statistics
@@ -43,7 +58,7 @@ import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bundle_e2e as e2e  # noqa: E402
@@ -144,6 +159,12 @@ def open_activity_page(base: str, day: datetime, profile: Path) -> str:
 # --- processes ---------------------------------------------------------------
 
 
+class Sample(NamedTuple):
+    memory: int  # bytes
+    peak: int  # bytes
+    cpu: float  # seconds, user and system
+
+
 def parse_pss(rollup: str) -> int:
     """Bytes from smaps_rollup's `Pss:` line (not Pss_Anon and the like)."""
     for line in rollup.splitlines():
@@ -158,23 +179,88 @@ def parse_cpu(stat: str, ticks: int) -> float:
     return (int(fields[11]) + int(fields[12])) / ticks
 
 
-def usage(root: int) -> Dict[str, Dict[str, float]]:
-    """{module: memory, highest memory so far and processor time} below `root`."""
-    ticks = os.sysconf("SC_CLK_TCK")
-    found: Dict[str, Dict[str, float]] = {}
-    for pid, name in faults.descendants(root).items():
-        proc = Path(f"/proc/{pid}")
+def sample_linux(pid: int) -> Sample:
+    proc = Path(f"/proc/{pid}")
+    status = (proc / "status").read_text()
+    # The kernel keeps no highest PSS, so the peak is that of RSS.
+    peak = next((int(line.split()[1]) * 1024 for line in status.splitlines() if line.startswith("VmHWM:")), 0)
+    cpu = parse_cpu((proc / "stat").read_text(errors="replace"), os.sysconf("SC_CLK_TCK"))
+    return Sample(parse_pss((proc / "smaps_rollup").read_text()), peak, cpu)
+
+
+def sample_macos(pid: int) -> Sample:
+    """struct rusage_info_v4 of <sys/resource.h>: a 16-byte UUID, then 64-bit numbers."""
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    info = (ctypes.c_uint64 * 64)()  # more than v4 needs
+    if lib.proc_pid_rusage(pid, 4, ctypes.byref(info)) != 0:
+        raise OSError(ctypes.get_errno(), f"proc_pid_rusage({pid})")
+    timebase = (ctypes.c_uint32 * 2)()  # times are in ticks of numer/denom nanoseconds
+    lib.mach_timebase_info(ctypes.byref(timebase))
+    fields = info[2:]  # user_time, system_time, ..., [7] phys_footprint, ..., [28] lifetime_max_phys_footprint
+    return Sample(fields[7], fields[28], (fields[0] + fields[1]) * timebase[0] / timebase[1] / 1e9)
+
+
+def below(root: int, parents: Dict[int, int]) -> List[int]:
+    """`root` and every process that descends from it."""
+    found = [root]
+    for pid in found:
+        found += [child for child, parent in parents.items() if parent == pid and child not in found]
+    return found
+
+
+def parse_ps(output: str, root: int) -> Dict[int, str]:
+    """{pid: name} below `root` from `ps -axo pid=,ppid=,comm=`."""
+    rows = [line.split(None, 2) for line in output.splitlines()]
+    table = {int(row[0]): (int(row[1]), Path(row[2]).name) for row in rows if len(row) == 3}
+    return {pid: table[pid][1] for pid in below(root, {pid: row[0] for pid, row in table.items()}) if pid in table}
+
+
+WINDOWS_PROCESSES = (
+    "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,"
+    "PrivatePageCount,PeakPageFileUsage,KernelModeTime,UserModeTime | ConvertTo-Json -Compress"
+)
+
+
+def parse_windows(output: str, root: int) -> List[Tuple[str, Sample]]:
+    """Private bytes, their peak (in KB) and 100 ns processor times from Win32_Process."""
+    table = {row["ProcessId"]: row for row in json.loads(output)}
+    rows = [table[pid] for pid in below(root, {pid: row["ParentProcessId"] for pid, row in table.items()}) if pid in table]
+    return [
+        (
+            row["Name"].removesuffix(".exe"),
+            Sample(row["PrivatePageCount"], row["PeakPageFileUsage"] * 1024, (row["KernelModeTime"] + row["UserModeTime"]) / 1e7),
+        )
+        for row in rows
+    ]
+
+
+def samples(root: int) -> List[Tuple[str, Sample]]:
+    """(module, sample) of every process below `root`."""
+    if sys.platform == "win32":
+        cmd = ["powershell", "-NoProfile", "-Command", WINDOWS_PROCESSES]
+        return parse_windows(subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=60).stdout, root)
+    if sys.platform == "darwin":
+        ps = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], capture_output=True, text=True, check=True, timeout=60)
+        names, sample = parse_ps(ps.stdout, root), sample_macos
+    else:
+        names, sample = faults.descendants(root), sample_linux
+    found = []
+    for pid, name in names.items():
         try:
-            pss = parse_pss((proc / "smaps_rollup").read_text())
-            status = (proc / "status").read_text()
-            cpu = parse_cpu((proc / "stat").read_text(errors="replace"), ticks)
+            found.append((name, sample(pid)))
         except (OSError, ValueError, IndexError):
             continue  # exited while we were reading
-        peak = next((int(line.split()[1]) * 1024 for line in status.splitlines() if line.startswith("VmHWM:")), 0)
-        row = found.setdefault(name, {"mb": 0.0, "peak_rss_mb": 0.0, "cpu_s": 0.0})
-        row["mb"] += pss / MB
-        row["peak_rss_mb"] += peak / MB
-        row["cpu_s"] += cpu
+    return found
+
+
+def usage(root: int) -> Dict[str, Dict[str, float]]:
+    """{module: memory, highest memory so far and processor time} below `root`."""
+    found: Dict[str, Dict[str, float]] = {}
+    for name, sample in samples(root):
+        row = found.setdefault(name, {"mb": 0.0, "peak_mb": 0.0, "cpu_s": 0.0})
+        row["mb"] += sample.memory / MB
+        row["peak_mb"] += sample.peak / MB
+        row["cpu_s"] += sample.cpu
     return {name: {key: round(value, 2) for key, value in row.items()} for name, row in sorted(found.items())}
 
 
@@ -186,9 +272,19 @@ def server_mb(processes: Dict[str, Dict[str, float]], app: str) -> float:
     return round(sum(rows), 1)
 
 
+def data_roots(home: Path) -> List[Path]:
+    """Where the app keeps its files: `home`, or the real profile on Windows."""
+    if sys.platform != "win32":
+        return [home]
+    return [Path(os.environ[key]) / "activitywatch" for key in ("LOCALAPPDATA", "APPDATA") if key in os.environ]
+
+
 def database_mb(home: Path) -> float:
     """All SQLite files, with what still sits in the write-ahead log."""
-    return round(sum(f.stat().st_size for f in home.rglob("*.db*") if f.is_file()) / MB, 1)
+    files = [f for root in data_roots(home) for f in root.rglob("*.db*") if f.is_file()]
+    if not files:
+        raise e2e.SetupError(f"no database below {data_roots(home)}")
+    return round(sum(f.stat().st_size for f in files) / MB, 1)
 
 
 # --- measuring ---------------------------------------------------------------
@@ -247,9 +343,9 @@ def run_bundle(artifact: Path, workdir: Path, args: argparse.Namespace) -> Dict[
         raise e2e.SetupError(f"artifact not found: {artifact}")
     if e2e.port_in_use(args.port):
         raise e2e.SetupError(f"port {args.port} is already in use; a result would measure the wrong server")
-    if workdir.exists():
-        raise e2e.SetupError(f"{workdir} already exists; use a fresh workdir")
-    workdir.mkdir(parents=True)
+    if workdir.exists() and any(workdir.iterdir()):
+        raise e2e.SetupError(f"{workdir} is not empty; use a fresh workdir")
+    workdir.mkdir(parents=True, exist_ok=True)
     app = args.app or e2e.detect_app(artifact.name)
     entry = e2e.find_entrypoint(e2e.unpack(artifact, workdir / "unpacked"), app)
     home = workdir / "home"
@@ -268,25 +364,44 @@ def run_bundle(artifact: Path, workdir: Path, args: argparse.Namespace) -> Dict[
     return {"artifact": artifact.name, "app": app, "version": info.get("version"), **report}
 
 
+def table(report: Dict[str, Any], other: Optional[Dict[str, Any]]) -> str:
+    """The main numbers in Markdown, `other` (the last release) in the last column."""
+
+    def rows(r: Dict[str, Any]) -> Dict[str, object]:
+        out = {f"server memory, {step} (MB)": mb for step, mb in r["server_mb"].items()}
+        out.update({f"median per day, {n} (s)": t["median_s"] for n, t in r["seconds_per_day"].items()})
+        out["processor time while idle, all (s)"] = round(sum(r["idle_cpu_s"].values()), 2)
+        out["database (MB)"] = r["database_mb"]
+        return out
+
+    new, old = rows(report), rows(other) if other else {}
+    lines = [f"| {report['app']} on {sys.platform} | {report['version']} | {other['version'] if other else 'last release'} |"]
+    lines += ["|---|---|---|", *(f"| {name} | {value} | {old.get(name, '')} |" for name, value in new.items())]
+    return "\n".join(lines) + "\n"
+
+
 def run(args: argparse.Namespace) -> Dict[str, object]:
-    if sys.platform != "linux":
-        raise e2e.SetupError("Linux only so far: memory comes from /proc")
     workdir = Path(args.workdir or tempfile.mkdtemp(prefix="aw-bundle-cost-")).resolve()
-    report = run_bundle(Path(args.artifact).resolve(), workdir / "bundle", args)
-    if args.compare_to:
-        try:
-            report["compared_to"] = run_bundle(Path(args.compare_to).resolve(), workdir / "compared-to", args)
-        except (e2e.SetupError, *faults.READ_ERRORS, subprocess.SubprocessError) as e:
-            report["compared_to"] = {"error": str(e)}  # only there for comparison
+    report = run_bundle(Path(args.artifact).resolve(), workdir, args)
     report["passed"] = not report["failures"]
+    other = None
+    if args.compare_to and Path(args.compare_to).exists():
+        other = json.loads(Path(args.compare_to).read_text(encoding="utf-8"))
+        if "setup_error" in other:
+            other = None  # it has no numbers
+    text = table(report, other)
+    print(text, file=sys.stderr)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+            summary.write(text + "\n")
     return report
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("artifact", help="Linux release zip or .AppImage, or an unpacked bundle directory")
+    p.add_argument("artifact", help="release zip, .dmg or .AppImage, or an unpacked bundle directory")
     p.add_argument("--app", choices=sorted(e2e.ENTRYPOINTS), help="default: from the file name")
-    p.add_argument("--compare-to", help="another bundle of the same app to measure and report next to it")
+    p.add_argument("--compare-to", metavar="REPORT", help="JSON report of the last release, to show next to this one")
     p.add_argument("--days", type=int, default=150)
     p.add_argument("--events", type=int, default=2500, help="window events per day")
     p.add_argument("--idle", type=float, default=120, help="seconds to leave it alone at the end")

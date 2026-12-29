@@ -2333,42 +2333,58 @@ jobs:
 
       - name: Measure memory and speed (nightly and tags)
         # 150 days of made-up data, asked for three times. Fails when the
-        # server keeps growing or takes more than 300 MB; the rest is only
-        # reported, next to the same numbers of the last release.
+        # server takes more than 300 MB or keeps growing; the rest is only
+        # reported, next to the same numbers of the last release. A tag fails
+        # on a measured result only: when the measurement itself breaks, the
+        # nightly turns red and a release gets a warning. macOS and Windows run
+        # in the nightly only, until it has shown what is normal there.
         if: >-
-          ${{ !cancelled() && runner.os == 'Linux'
-          && (github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/')) }}
+          ${{ !cancelled()
+          && (github.event_name == 'schedule' || (startsWith(github.ref, 'refs/tags/') && runner.os == 'Linux')) }}
         env:
           APP: ${{ matrix.app }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Standard edition only, one format per app, as for the faults above.
-          if [[ "$APP" == tauri ]]; then
-            pattern='activitywatch-tauri-v*-linux-x86_64.AppImage'
-          else
-            pattern='activitywatch-v*-linux-x86_64.zip'
-          fi
-          find dist -path '*/updater/*' -prune -o -type f -name "$pattern" ! -name '*research*' -print | sort > cost-artifacts.txt
-          if [[ ! -s cost-artifacts.txt ]]; then
-            echo "::notice::no $APP artifact matching $pattern under dist/; this leg was not built on this run"
+          # Standard edition only, one format per app and system, as for the
+          # faults above. ARM Linux and Intel macOS match nothing here.
+          prefix='activitywatch-v*'
+          if [[ "$APP" == tauri ]]; then prefix='activitywatch-tauri-v*'; fi
+          case "$RUNNER_OS-$APP" in
+            Linux-tauri) pattern="$prefix-linux-x86_64.AppImage" ;;
+            Linux-qt) pattern="$prefix-linux-x86_64.zip" ;;
+            macOS-*) pattern="$prefix-macos-arm64.dmg" ;;
+            Windows-*) pattern="$prefix-windows-x86_64.zip" ;;
+          esac
+          new="$(find dist -path '*/updater/*' -prune -o -type f -name "$pattern" ! -name '*research*' -print | sort | head -n 1)"
+          if [[ -z "$new" ]]; then
+            echo "::notice::no $APP artifact matching $pattern under dist/; this leg was not built or is not measured"
             exit 0
           fi
+          measure() {  # name, artifact, more arguments
+            local name="cost-$1" artifact="$2"
+            shift 2
+            if [[ "$RUNNER_OS" == Windows ]]; then
+              # As for the boot above: the data is in the runner's real profile.
+              rm -rf "$LOCALAPPDATA"/activitywatch* "$APPDATA"/activitywatch* 2>/dev/null || true
+            fi
+            python3 scripts/e2e/bundle_cost.py "$artifact" --app "$APP" \
+              --workdir "e2e/$name" --report "e2e/$name.json" "$@" < /dev/null
+          }
           # Without a tag, gh takes the latest stable release.
-          compare=()
+          echo "::group::last release"
           if gh release download -R "$GITHUB_REPOSITORY" -p "$pattern" -D last-release; then
-            compare=(--compare-to "$(find last-release -type f | sort | head -n 1)")
+            measure last-release "$(find last-release -type f | sort | head -n 1)" || true  # only there for comparison
           else
             echo "::warning::could not download the last release; measuring without a comparison"
           fi
+          echo "::endgroup::"
           status=0
-          while IFS= read -r a; do
-            name="cost-$(basename "$a")"
-            echo "::group::$name"
-            python3 scripts/e2e/bundle_cost.py "$a" --app "$APP" ${compare[@]+"${compare[@]}"} \
-              --workdir "e2e/$name" --report "e2e/$name.json" < /dev/null || status=1
-            echo "::endgroup::"
-          done < cost-artifacts.txt
+          measure new "$new" --compare-to e2e/cost-last-release.json || status=$?
+          if [[ "$status" == 2 && "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "::warning::could not measure memory and speed; see the log above"
+            exit 0
+          fi
           exit "$status"
 
       - name: Show macOS crash reports

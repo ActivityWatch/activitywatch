@@ -1,7 +1,6 @@
 import importlib.util
 import json
 import os
-import sys
 import threading
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -16,8 +15,6 @@ SPEC = importlib.util.spec_from_file_location("bundle_cost", SCRIPT)
 assert SPEC and SPEC.loader
 cost = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(cost)
-
-linux_only = pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
 
 
 def passes(second, third):
@@ -73,10 +70,17 @@ def test_the_server_is_told_apart_from_the_rest():
         cost.server_mb({"aw-qt": row}, "qt")
 
 
-@linux_only
 def test_usage_of_a_live_process():
-    rows = cost.usage(os.getpid())
-    assert rows[Path(os.readlink("/proc/self/exe")).name]["mb"] > 1
+    """On every system of the test matrix: this process, with 200 MB more than before."""
+    before = dict(cost.samples(os.getpid()))
+    ballast = bytearray(200 << 20)
+    ballast[::4096] = b"x" * (len(ballast) // 4096)  # touch every page, or it takes no memory
+    after = dict(cost.samples(os.getpid()))
+    name = max(after, key=lambda n: after[n].memory)
+    grown = (after[name].memory - before[name].memory) / cost.MB
+    assert 190 < grown < 230, (before, after)
+    assert after[name].peak >= after[name].memory * 0.95 and 0 < after[name].cpu < 3600
+    assert cost.usage(os.getpid())[name]["mb"] > 190 and len(ballast) == 200 << 20
 
 
 def test_an_empty_answer_is_not_measured():
@@ -104,30 +108,68 @@ def test_an_empty_answer_is_not_measured():
         server.server_close()
 
 
-def report_of(monkeypatch, tmp_path, results):
-    """main() with run_bundle replaced: (exit code, JSON report)."""
-    calls = iter(results)
+def test_processes_below_the_app_on_macos():
+    ps = "  1     0 /sbin/launchd\n 10     1 /A/My App.app/Contents/MacOS/aw-qt\n 12    11 /A/x y/aw-server\n 11    10 /bin/sh\n 13     1 /bin/zsh\n"
+    assert cost.parse_ps(ps, 10) == {10: "aw-qt", 11: "sh", 12: "aw-server"}
+    assert cost.parse_ps(ps, 99) == {}
+
+
+def test_processes_below_the_app_on_windows():
+    def row(pid, parent, name):
+        return {
+            "ProcessId": pid, "ParentProcessId": parent, "Name": name, "PrivatePageCount": 5 * cost.MB,
+            "PeakPageFileUsage": 6 * 1024, "KernelModeTime": 10_000_000, "UserModeTime": 5_000_000,
+        }
+
+    # The idle process is its own parent.
+    output = json.dumps([row(0, 0, "System Idle Process"), row(10, 4, "aw-qt.exe"), row(11, 10, "aw-server.exe"), row(12, 4, "x.exe")])
+    expected = cost.Sample(5 * cost.MB, 6 * cost.MB, 1.5)
+    assert cost.parse_windows(output, 10) == [("aw-qt", expected), ("aw-server", expected)]
+    assert [name for name, _ in cost.parse_windows(output, 0)] == ["System Idle Process"]
+
+
+def result(server, failures=()):
+    return {
+        "app": "qt", "version": "v1", "server_mb": {"pass 3": server}, "seconds_per_day": {"pass 3": {"median_s": 0.1}},
+        "idle_cpu_s": {"aw-qt": 0.25, "aw-server": 0.5}, "database_mb": 74.0, "failures": list(failures),
+    }
+
+
+def report_of(monkeypatch, tmp_path, measured, last=None):
+    """main() with run_bundle replaced: (exit code, JSON report, job summary)."""
 
     def fake(*args):
-        result = next(calls)
-        if isinstance(result, Exception):
-            raise result
-        return dict(result)
+        if isinstance(measured, Exception):
+            raise measured
+        return dict(measured)
 
+    out, summary, other = tmp_path / "report.json", tmp_path / "summary.md", tmp_path / "last.json"
+    summary.write_text("")
+    if last is not None:
+        other.write_text(json.dumps(last))
     monkeypatch.setattr(cost, "run_bundle", fake)
-    monkeypatch.setattr(cost.sys, "platform", "linux")
-    out = tmp_path / "report.json"
-    code = cost.main(["new.zip", "--compare-to", "old.zip", "--workdir", str(tmp_path), "--report", str(out)])
-    return code, json.loads(out.read_text())
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    code = cost.main(["new.zip", "--compare-to", str(other), "--workdir", str(tmp_path), "--report", str(out)])
+    return code, json.loads(out.read_text()), summary.read_text()
 
 
-def test_only_the_new_bundle_can_fail(monkeypatch, tmp_path):
-    good, bad = {"failures": []}, {"failures": ["the server takes 450 MB"]}
-    assert report_of(monkeypatch, tmp_path, [good, bad])[0] == 0
-    assert report_of(monkeypatch, tmp_path, [bad, good])[0] == 1
-    code, report = report_of(monkeypatch, tmp_path, [good, cost.e2e.SetupError("did not start")])
-    assert code == 0 and report["compared_to"] == {"error": "did not start"}
-    assert report_of(monkeypatch, tmp_path, [cost.e2e.SetupError("did not start")])[0] == 2
+def test_exit_codes(monkeypatch, tmp_path):
+    assert report_of(monkeypatch, tmp_path, result(50))[0] == 0
+    assert report_of(monkeypatch, tmp_path, result(450, ["the server takes 450 MB"]))[0] == 1
+    # The workflow lets a tag pass on 2, but not on 1.
+    code, report, _ = report_of(monkeypatch, tmp_path, cost.e2e.SetupError("did not start"))
+    assert code == 2 and report["setup_error"] == "did not start"
+
+
+def test_the_last_release_is_shown_but_cannot_fail(monkeypatch, tmp_path):
+    code, _, summary = report_of(monkeypatch, tmp_path, result(50), result(559, ["the server takes 559 MB"]))
+    assert code == 0 and "| server memory, pass 3 (MB) | 50 | 559 |" in summary
+    assert "| processor time while idle, all (s) | 0.75 | 0.75 |" in summary
+    # Not there, or not measured: the new numbers still show.
+    (tmp_path / "last.json").unlink()
+    for last in (None, {"setup_error": "did not start"}):
+        code, _, summary = report_of(monkeypatch, tmp_path, result(50), last)
+        assert code == 0 and "| server memory, pass 3 (MB) | 50 |  |" in summary
 
 
 def test_the_release_workflow_runs_it_on_nightlies_and_tags_only():
@@ -136,3 +178,5 @@ def test_the_release_workflow_runs_it_on_nightlies_and_tags_only():
     assert len(steps) == 1
     condition = steps[0]["if"]
     assert "'schedule'" in condition and "refs/tags/" in condition and "pull_request" not in condition
+    # A tag must not depend on a system no nightly has measured yet.
+    assert "refs/tags/') && runner.os == 'Linux'" in condition
