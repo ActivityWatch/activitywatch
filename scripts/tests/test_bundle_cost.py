@@ -95,6 +95,12 @@ def test_cpu_time_with_a_space_in_the_name():
     assert cost.parse_cpu(f"42 (Web Content (x)) {' '.join(fields)}", 100) == 2.0
 
 
+def test_cpu_time_of_one_step():
+    before = {"aw-server": {"cpu_s": 13.59}, "aw-watcher-afk": {"cpu_s": 0.23}}
+    after = {"aw-server": {"cpu_s": 43.7}, "aw-watcher-window": {"cpu_s": 0.3}}  # one restarted under another name
+    assert cost.cpu_between(before, after) == {"aw-server": 30.11}
+
+
 def test_the_server_is_told_apart_from_the_rest():
     row = {"mb": 50.0}
     assert cost.server_mb({"aw-server": row, "aw-qt": row}, "qt") == 50
@@ -164,7 +170,8 @@ def test_processes_below_the_app_on_windows():
 def result(server, failures=(), web_views=0):
     return {
         "app": "qt", "version": "v1", "server_mb": {"pass 3": server}, "limited_mb": {"pass 3": server + web_views},
-        "server_peak_mb": 600.0, "whole_period_s": [3.5, 0.5], "seconds_per_day": {"pass 3": {"median_s": 0.1}},
+        "server_peak_mb": 600.0, "whole_period_s": [3.5, 0.5],
+        "query_cpu_s": {"pass 3": {"aw-qt": 0.01, "aw-server": 2.4}}, "seconds_per_day": {"pass 3": {"median_s": 0.1}},
         "idle_cpu_s": {"aw-qt": 0.25, "aw-server": 0.5}, "database_mb": 74.0, "failures": list(failures),
     }
 
@@ -223,6 +230,7 @@ def test_the_last_release_is_shown_but_cannot_fail(monkeypatch, tmp_path):
     code, _, summary = report_of(monkeypatch, tmp_path, result(50), result(559, ["the server takes 559 MB"]))
     assert code == 0 and "| server memory, pass 3 (MB) | 50 | 559 |" in summary
     assert "| highest server memory (MB) | 600.0 | 600.0 |" in summary and "with web views" not in summary
+    assert "| processor time, pass 3, all (s) | 2.41 | 2.41 |" in summary
     assert "| processor time while idle, all (s) | 0.75 | 0.75 |" in summary
     summary = report_of(monkeypatch, tmp_path, result(50, web_views=20), result(60, web_views=30))[2]
     assert "| with web views, pass 3 (MB) | 70 | 90 |" in summary

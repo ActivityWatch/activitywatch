@@ -311,6 +311,11 @@ def usage(root: int) -> Dict[str, Dict[str, float]]:
     return {name: {key: round(value, 2) for key, value in row.items()} for name, row in sorted(found.items())}
 
 
+def cpu_between(before: Dict[str, Dict[str, float]], after: Dict[str, Dict[str, float]]) -> Dict[str, float]:
+    """Processor seconds per process from one step to another, for those there at both."""
+    return {name: round(row["cpu_s"] - before[name]["cpu_s"], 2) for name, row in after.items() if name in before}
+
+
 def server_mb(processes: Dict[str, Dict[str, float]], app: str, key: str = "mb") -> float:
     names = ("aw-tauri",) if app == "tauri" else faults.SERVERS
     rows = [row[key] for name, row in processes.items() if name in names]
@@ -386,11 +391,10 @@ def measure(base: str, root: int, app: str, home: Path, args: argparse.Namespace
     time.sleep(args.idle)
     record("idle")
     report["idle_s"] = args.idle
-    report["idle_cpu_s"] = {
-        name: round(row["cpu_s"] - steps[WHOLE][name]["cpu_s"], 2)
-        for name, row in steps["idle"].items()
-        if name in steps[WHOLE]
-    }
+    report["idle_cpu_s"] = cpu_between(steps[WHOLE], steps["idle"])
+    # The first pass also has the Activity page in it.
+    asked = ["loaded", *passes, WHOLE]
+    report["query_cpu_s"] = {step: cpu_between(steps[last], steps[step]) for last, step in zip(asked, asked[1:])}
     server = {step: server_mb(processes, app) for step, processes in steps.items()}
     report["server_mb"] = server
     limited = {step: limited_mb(processes, app) for step, processes in steps.items()}
@@ -436,6 +440,7 @@ def table(report: Dict[str, Any], other: Optional[Dict[str, Any]]) -> str:
             out.update({f"with web views, {step} (MB)": mb for step, mb in r["limited_mb"].items()})
         out["highest server memory (MB)"] = r["server_peak_mb"]
         out.update({f"median per day, {n} (s)": t["median_s"] for n, t in r["seconds_per_day"].items()})
+        out.update({f"processor time, {step}, all (s)": round(sum(cpu.values()), 2) for step, cpu in r["query_cpu_s"].items()})
         out["whole period, first and second time (s)"] = " / ".join(map(str, r["whole_period_s"]))
         out["processor time while idle, all (s)"] = round(sum(r["idle_cpu_s"].values()), 2)
         out["database (MB)"] = r["database_mb"]
