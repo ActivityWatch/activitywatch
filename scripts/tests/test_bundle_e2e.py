@@ -698,8 +698,13 @@ def test_apt_that_ignores_the_stop_signal_is_killed_and_retried(tmp_path, monkey
     pids = [int(pid) for pid in (tmp_path / "pids").read_text().split()]
     assert len(pids) == 2
     for pid in pids:
-        with pytest.raises(ProcessLookupError):
-            os.kill(pid, 0)
+        # `timeout` killed itself too, so init collects the process when it gets to
+        # it; until then it is a zombie (Z), which holds no lock.
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1][0]
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        assert state in "ZX"
 
 
 @linux_only
