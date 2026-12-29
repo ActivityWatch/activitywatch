@@ -18,7 +18,13 @@ config_patcher = importlib.util.module_from_spec(CONFIG_SPEC)
 CONFIG_SPEC.loader.exec_module(config_patcher)
 
 
-API_TEST_SRC = "fn csv_test() {\n" + patcher.CSV_TEST_NEEDLE + "    }\n"
+API_TEST_SRC = (
+    "fn csv_test() {\n"
+    + patcher.CSV_TEST_NEEDLE
+    + "    }\n\nfn damaged_test() {\n"
+    + patcher.DAMAGED_EXPORT_TEST_NEEDLE
+    + "    }\n"
+)
 CLIENT_TEST_SRC = "fn test_full() {\n" + patcher.CLIENT_TEST_NEEDLE + "    }\n"
 
 
@@ -92,7 +98,7 @@ def test_patch_inserts_module_and_all_anchors(tmp_path: Path):
         assert util.count(marker) == 1, marker
     # None of the original streaming export code paths survive
     assert patcher.EXPORT_INSERT_NEEDLE not in util
-    assert "spawn_export_stream(self.datastore" not in util
+    assert "ExportBody::spawn" not in util
 
 
 def test_json_export_is_sanitized_before_headers_with_409(tmp_path: Path):
@@ -111,7 +117,7 @@ def test_json_export_is_sanitized_before_headers_with_409(tmp_path: Path):
 
     # `new` runs it (before any response exists) and `?` returns its error
     new = _fn_body(util, "impl BucketsExportRocket {")
-    assert "research_sanitized_export(datastore, bucket_id)?" in new
+    assert "research_sanitized_export(datastore, bucket_id, start, end)?" in new
     assert new.index("research_sanitized_export") < new.index("Ok(Self {")
 
     # The download name comes from the sanitized export, not from
@@ -124,19 +130,13 @@ def test_json_export_is_sanitized_before_headers_with_409(tmp_path: Path):
     responder = _fn_body(util, "impl<'r> Responder<'r, 'static> for BucketsExportRocket")
     assert "from_std(self.sanitized)" in responder
     assert "export_to_file" not in responder
-    assert "spawn_export_stream" not in responder
+    assert "ExportBody::spawn" not in responder
 
 
 def test_date_range_reaches_the_sanitized_export(tmp_path: Path):
     # aw-server-rust#857: the JSON exports take start and end. If the patch
     # dropped them, "export these three days" would export everything.
-    util_src = UTIL_SRC
-    for (_, old, _, _), (_, new, _, _) in zip(
-        patcher.UTIL_EDITS, patcher.UTIL_EDITS_WITH_DATES
-    ):
-        util_src = util_src.replace(old, new)
-    assert util_src.count("start: Option<DateTime<Utc>>") == 3  # struct, new, CSV
-    root = _write_tree(tmp_path, util_src, MOD_SRC)
+    root = _write_tree(tmp_path, UTIL_SRC, MOD_SRC)
 
     patcher.patch_tree(root)
 
@@ -147,20 +147,10 @@ def test_date_range_reaches_the_sanitized_export(tmp_path: Path):
     assert "datastore.export_to_file(bucket_id, start, end, staging)?" in helper
     new = _fn_body(util, "impl BucketsExportRocket {")
     assert "research_sanitized_export(datastore, bucket_id, start, end)?" in new
-    assert "spawn_export_stream(self.datastore" not in util
+    assert "ExportBody::spawn" not in util
 
     patcher.patch_tree(root)  # idempotent
     assert _util(root) == util
-
-
-def test_patch_fails_closed_when_only_half_the_export_takes_dates(tmp_path: Path):
-    dated = patcher.UTIL_EDITS_WITH_DATES
-    for i in (0, 1):
-        util = UTIL_SRC.replace(patcher.UTIL_EDITS[i][1], dated[i][1])
-        root = _write_tree(tmp_path / str(i), util, MOD_SRC)
-        with pytest.raises(ValueError, match="insertion point, found 0"):
-            patcher.patch_tree(root)
-        assert _util(root) == util
 
 
 def test_csv_export_returns_403(tmp_path: Path):
@@ -239,6 +229,7 @@ def test_upstream_tests_are_rewritten_for_research(tmp_path: Path):
         encoding="utf-8"
     )
     assert patcher.CSV_TEST_MARKER in api
+    assert patcher.DAMAGED_EXPORT_TEST_MARKER in api
     assert "Status::Forbidden" in api and "Status::Ok" not in api
     assert patcher.CLIENT_TEST_MARKER in client
     assert "assert!(!all.buckets.contains_key(&bucketname));" in client

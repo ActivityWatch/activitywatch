@@ -48,7 +48,6 @@ from __future__ import annotations
 
 import argparse
 import pathlib
-import re
 import shutil
 import sys
 from typing import List, Optional, Sequence, Tuple
@@ -62,6 +61,8 @@ CSV_MARKER = "RESEARCH_EDITION_CSV_EXPORT_DISABLED"
 STRUCT_NEEDLE = """pub struct BucketsExportRocket {
     datastore: aw_datastore::Datastore,
     bucket_id: Option<String>,
+    start: Option<DateTime<Utc>>,
+    end: Option<DateTime<Utc>>,
     filename: String,
 }
 """
@@ -72,6 +73,8 @@ STRUCT_REPLACEMENT = f"""// {STRUCT_MARKER}: research builds serve a sanitized s
 pub struct BucketsExportRocket {{
     datastore: aw_datastore::Datastore,
     bucket_id: Option<String>,
+    start: Option<DateTime<Utc>>,
+    end: Option<DateTime<Utc>>,
     filename: String,
     sanitized: File,
 }}
@@ -84,6 +87,8 @@ pub struct BucketsExportRocket {{
 fn research_sanitized_export(
     datastore: &aw_datastore::Datastore,
     bucket_id: Option<&str>,
+    start: Option<DateTime<Utc>>,
+    end: Option<DateTime<Utc>>,
 ) -> Result<(File, String), HttpErrorJson> {{
     let io_error = |err: std::io::Error| {{
         error!("Failed to prepare sanitized export: {{err}}");
@@ -93,8 +98,8 @@ fn research_sanitized_export(
         )
     }};
     let staging = tempfile::tempfile().map_err(io_error)?;
-    let (mut staging, _) = datastore.export_to_file(bucket_id, staging)?;
-    staging.seek(SeekFrom::Start(0)).map_err(io_error)?;
+    let (mut staging, _) = datastore.export_to_file(bucket_id, start, end, staging)?;
+    staging.rewind().map_err(io_error)?;
     let export: aw_models::BucketsExport =
         serde_json::from_reader(std::io::BufReader::new(&staging)).map_err(|err| {{
             error!("Failed to parse export for sanitizing: {{err}}");
@@ -124,16 +129,18 @@ fn research_sanitized_export(
         }})?;
         std::io::Write::flush(&mut writer).map_err(io_error)?;
     }}
-    sanitized.seek(SeekFrom::Start(0)).map_err(io_error)?;
+    sanitized.rewind().map_err(io_error)?;
     Ok((sanitized, filename))
 }}
 """
 
-# A: BucketsExportRocket::new and its Responder, as of aw-server-rust#721.
+# A: BucketsExportRocket::new and its Responder, as of aw-server-rust#1015.
 EXPORT_INSERT_NEEDLE = """impl BucketsExportRocket {
     pub fn new(
         datastore: &aw_datastore::Datastore,
         bucket_id: Option<&str>,
+        start: Option<DateTime<Utc>>,
+        end: Option<DateTime<Utc>>,
     ) -> Result<Self, HttpErrorJson> {
         // Resolve the download name and 404 missing buckets before the
         // response is built. Serialization itself runs after headers so a
@@ -142,6 +149,8 @@ EXPORT_INSERT_NEEDLE = """impl BucketsExportRocket {
         Ok(Self {
             datastore: datastore.clone(),
             bucket_id: bucket_id.map(str::to_owned),
+            start,
+            end,
             filename,
         })
     }
@@ -149,18 +158,30 @@ EXPORT_INSERT_NEEDLE = """impl BucketsExportRocket {
 
 impl<'r> Responder<'r, 'static> for BucketsExportRocket {
     fn respond_to(self, _: &Request) -> response::Result<'static> {
-        let (reader, writer) = pipe().map_err(|err| {
+        let Self {
+            datastore,
+            bucket_id,
+            start,
+            end,
+            filename,
+        } = self;
+        let body = ExportBody::spawn(move || {
+            let staging = tempfile::tempfile()
+                .map_err(|err| format!("could not create the staging file: {err}"))?;
+            datastore
+                .export_to_file(bucket_id.as_deref(), start, end, staging)
+                .map(|(file, _)| file)
+                .map_err(|err| format!("{err:?}"))
+        })
+        .map_err(|err| {
             error!("Failed to open export pipe: {err}");
             Status::InternalServerError
         })?;
-        spawn_export_stream(self.datastore, self.bucket_id, writer);
         Response::build()
             .status(Status::Ok)
-            .header(Header::new("Content-Disposition", self.filename))
+            .header(Header::new("Content-Disposition", filename))
             .header(ContentType::JSON)
-            .streamed_body(rocket::tokio::fs::File::from_std(pipe_reader_to_file(
-                reader,
-            )))
+            .streamed_body(body)
             .ok()
     }
 }
@@ -170,14 +191,18 @@ EXPORT_INSERT_REPLACEMENT = f"""impl BucketsExportRocket {{
     pub fn new(
         datastore: &aw_datastore::Datastore,
         bucket_id: Option<&str>,
+        start: Option<DateTime<Utc>>,
+        end: Option<DateTime<Utc>>,
     ) -> Result<Self, HttpErrorJson> {{
         // Still the 404 for a missing bucket; its name contains the hostname.
         export_filename(datastore, bucket_id)?;
         // {MARKER}: sanitize before headers so failures stay fail-closed.
-        let (sanitized, filename) = research_sanitized_export(datastore, bucket_id)?;
+        let (sanitized, filename) = research_sanitized_export(datastore, bucket_id, start, end)?;
         Ok(Self {{
             datastore: datastore.clone(),
             bucket_id: bucket_id.map(str::to_owned),
+            start,
+            end,
             filename,
             sanitized,
         }})
@@ -235,37 +260,9 @@ UTIL_EDITS: List[Tuple[str, str, str, str]] = [
 ]
 
 
-def _with_dates(code: str) -> str:
-    """The same JSON export code, but with aw-server-rust#857's start and end."""
-    code = re.sub(
-        r"( +)(bucket_id: Option<(?:String|&str)>,\n)",
-        r"\1\2\1start: Option<DateTime<Utc>>,\n\1end: Option<DateTime<Utc>>,\n",
-        code,
-    )
-    for old, new in (
-        (
-            "bucket_id.map(str::to_owned),\n",
-            "bucket_id.map(str::to_owned),\n            start,\n            end,\n",
-        ),
-        ("self.bucket_id, writer)", "self.bucket_id, self.start, self.end, writer)"),
-        ("(bucket_id, staging)", "(bucket_id, start, end, staging)"),
-        ("_export(datastore, bucket_id)", "_export(datastore, bucket_id, start, end)"),
-    ):
-        code = code.replace(old, new)
-    return code
-
-
-# The same edits for a server with aw-server-rust#857 (JSON export of a date range).
-UTIL_EDITS_WITH_DATES: List[Tuple[str, str, str, str]] = [
-    (name, _with_dates(needle), _with_dates(replacement), marker)
-    for name, needle, replacement, marker in UTIL_EDITS[:2]
-] + UTIL_EDITS[2:]
-
-
-def util_edits(util: str) -> List[Tuple[str, str, str, str]]:
-    """The edits for this util.rs: with or without a date range for the JSON export."""
-    dated = UTIL_EDITS_WITH_DATES[0][1] in util
-    return UTIL_EDITS_WITH_DATES if dated else UTIL_EDITS
+def util_edits(_util: str = "") -> List[Tuple[str, str, str, str]]:
+    """The edits for util.rs."""
+    return UTIL_EDITS
 
 
 # Upstream tests that assert the standard export behaviour, rewritten for
@@ -362,11 +359,55 @@ CLIENT_TEST_REPLACEMENT = f"""        // {CLIENT_TEST_MARKER}: research exports 
         assert_eq!(exported.events.clone().unwrap().take_inner().len(), 1);
 """
 
+DAMAGED_EXPORT_TEST_MARKER = "RESEARCH_EDITION_DAMAGED_EXPORT_TEST"
+DAMAGED_EXPORT_TEST_NEEDLE = r"""        for path in [
+            "export",
+            "buckets/damaged/export",
+            "buckets/damaged/export/csv",
+        ] {
+            let response = get(path).unwrap();
+            assert_eq!(response.status().as_u16(), 200, "{path}");
+            let body = response.bytes();
+            // A timeout is an error too, but then the client was left waiting.
+            assert!(
+                matches!(&body, Err(err) if !err.is_timeout()),
+                "{path} ended normally or hung: {body:?}"
+            );
+        }
+        for path in ["buckets/whole/export", "buckets/whole/export/csv"] {
+            let body = get(path).unwrap().text().unwrap();
+            assert_eq!(body.matches(&"x".repeat(200)).count(), 200, "{path}");
+        }
+"""
+
+DAMAGED_EXPORT_TEST_REPLACEMENT = f"""        // {DAMAGED_EXPORT_TEST_MARKER}: research builds spool and sanitize
+        // before headers, so a damaged DB returns 500 instead of streaming a
+        // broken 200; CSV export is disabled (403).
+        for path in ["export", "buckets/damaged/export"] {{
+            let response = get(path).unwrap();
+            assert_eq!(response.status().as_u16(), 500, "{{path}}");
+        }}
+        for path in ["buckets/damaged/export/csv", "buckets/whole/export/csv"] {{
+            let response = get(path).unwrap();
+            assert_eq!(response.status().as_u16(), 403, "{{path}}");
+        }}
+        let body = get("buckets/whole/export").unwrap().text().unwrap();
+        assert_eq!(body.matches(&"x".repeat(200)).count(), 200, "buckets/whole/export");
+"""
+
 # (relative path, [(name, needle, replacement, marker)])
 TEST_EDITS: List[Tuple[str, List[Tuple[str, str, str, str]]]] = [
     (
         "aw-server/tests/api.rs",
-        [("csv-export test", CSV_TEST_NEEDLE, CSV_TEST_REPLACEMENT, CSV_TEST_MARKER)],
+        [
+            ("csv-export test", CSV_TEST_NEEDLE, CSV_TEST_REPLACEMENT, CSV_TEST_MARKER),
+            (
+                "damaged-export test",
+                DAMAGED_EXPORT_TEST_NEEDLE,
+                DAMAGED_EXPORT_TEST_REPLACEMENT,
+                DAMAGED_EXPORT_TEST_MARKER,
+            ),
+        ],
     ),
     (
         "aw-client-rust/tests/test.rs",
