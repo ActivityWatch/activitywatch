@@ -20,7 +20,8 @@ A. JSON export (``/api/0/export``, ``/api/0/buckets/<id>/export``). Since
    into an error response. In research builds ``BucketsExportRocket::new``
    instead spools the export, sanitizes it and spools the result again, all
    before any headers, so a failure is still a fail-closed 409 (500 for I/O
-   errors), and ``respond_to`` only streams the sanitized tempfile. The
+   errors), and ``respond_to`` only streams the sanitized tempfile, under a file
+   name without the hostname. The
    sanitizer needs the whole export (fail closed on unfiltered events, identity
    collisions across buckets); research exports are category-only, so this
    gives up stream-after-headers only where the data is already small.
@@ -78,10 +79,12 @@ pub struct BucketsExportRocket {{
 /// Export, sanitize and re-spool, before any headers are sent, so a failure is
 /// an error response (409 when the sanitizer refuses) instead of a 200 with a
 /// truncated body. Both tempfiles are unnamed and removed when dropped.
+/// Also returns the download name, which uses the sanitized bucket id because the
+/// real one contains the hostname.
 fn research_sanitized_export(
     datastore: &aw_datastore::Datastore,
     bucket_id: Option<&str>,
-) -> Result<File, HttpErrorJson> {{
+) -> Result<(File, String), HttpErrorJson> {{
     let io_error = |err: std::io::Error| {{
         error!("Failed to prepare sanitized export: {{err}}");
         HttpErrorJson::new(
@@ -103,6 +106,12 @@ fn research_sanitized_export(
     drop(staging);
     let export = super::export_sanitize::sanitize_buckets_export(export)
         .map_err(|err| HttpErrorJson::new(Status::Conflict, err))?;
+    let filename = match export.buckets.keys().next() {{
+        Some(id) if export.buckets.len() == 1 => {{
+            content_disposition(&format!("aw-bucket-export_{{id}}.json"))
+        }}
+        _ => content_disposition("aw-buckets-export.json"),
+    }};
     let mut sanitized = tempfile::tempfile().map_err(io_error)?;
     {{
         let mut writer = std::io::BufWriter::new(&mut sanitized);
@@ -116,7 +125,7 @@ fn research_sanitized_export(
         std::io::Write::flush(&mut writer).map_err(io_error)?;
     }}
     sanitized.seek(SeekFrom::Start(0)).map_err(io_error)?;
-    Ok(sanitized)
+    Ok((sanitized, filename))
 }}
 """
 
@@ -162,9 +171,10 @@ EXPORT_INSERT_REPLACEMENT = f"""impl BucketsExportRocket {{
         datastore: &aw_datastore::Datastore,
         bucket_id: Option<&str>,
     ) -> Result<Self, HttpErrorJson> {{
-        let filename = export_filename(datastore, bucket_id)?;
+        // Still the 404 for a missing bucket; its name contains the hostname.
+        export_filename(datastore, bucket_id)?;
         // {MARKER}: sanitize before headers so failures stay fail-closed.
-        let sanitized = research_sanitized_export(datastore, bucket_id)?;
+        let (sanitized, filename) = research_sanitized_export(datastore, bucket_id)?;
         Ok(Self {{
             datastore: datastore.clone(),
             bucket_id: bucket_id.map(str::to_owned),
