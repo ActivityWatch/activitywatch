@@ -1960,7 +1960,8 @@ for b in ("aw-watcher-afk_h", "aw-watcher-window_h", "aw-watcher-web-chrome_h"):
 if os.environ.get("FAKE_AW_WRITE_STANDARD_FOR") == Path(sys.argv[0]).name:
     std = home / ".local" / "share" / "activitywatch"
     std.mkdir(parents=True, exist_ok=True)
-    (std / ("written-by-" + Path(sys.argv[0]).name)).write_text("x")
+    # One file per start, so that each leg's write can be told apart.
+    (std / f"written-by-{Path(sys.argv[0]).name}-{n}").write_text("x")
 no_logs = os.environ.get("FAKE_AW_NO_WATCHER_LOGS_FOR") == Path(sys.argv[0]).name
 if not no_logs and not (n > 1 and os.environ.get("FAKE_AW_NO_RESUME")):
     for w in ("aw-watcher-afk", "aw-watcher-window"):
@@ -2624,12 +2625,65 @@ def test_distribution_switch_attributes_standard_install_writes(tmp_path, monkey
         ]
     )
     report = e2e.run(args)
-    marker = f"written-by-{writer}"
+    # Starts: 1 = first run (qt), 2 = switch to tauri, 3 = back to qt.
+    markers = {"aw-qt": ["written-by-aw-qt-1", "written-by-aw-qt-3"], "aw-tauri": ["written-by-aw-tauri-2"]}[writer]
     failed = [f for f in report["failures"] if "changed the standard install" in f]
     warned = [w for w in report.get("warnings", []) if "changed the standard install" in w]
-    assert any(marker in c for c in report["standard_install_changes"]), report
-    if expect_failure:
-        assert any(marker in f for f in failed), report
+    reported, other = (failed, warned) if expect_failure else (warned, failed)
+    assert not other, report
+    assert len(reported) == len(markers), report
+    for marker, message in zip(markers, reported):
+        assert marker in message, report
+        assert any(marker in c for c in report["standard_install_changes"]), report
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="only Linux knows aw-qt's watchers beforehand")
+@pytest.mark.parametrize("silent", [None, "aw-qt", "aw-tauri"])
+def test_switch_from_tauri_waits_for_qt_watchers_it_has_not_seen(tmp_path, monkeypatch, silent):
+    # A Tauri first run may leave no aw-watcher-* logs. The Qt leg must still
+    # fail when its own watchers never reach the server.
+    for bundle, name in (("qt-bundle", "aw-qt"), ("tauri-bundle", "aw-tauri")):
+        entry = tmp_path / bundle / "activitywatch" / name
+        entry.parent.mkdir(parents=True)
+        entry.write_text(f"#!{sys.executable}\n{FAKE_SERVER}")
+        entry.chmod(0o755)
+    port = _free_port()
+    monkeypatch.setenv("FAKE_AW_PORT", str(port))
+    if silent:
+        monkeypatch.setenv("FAKE_AW_NO_WATCHER_LOGS_FOR", silent)
+    report = e2e.run(
+        e2e.parse_args(
+            [
+                str(tmp_path / "tauri-bundle"),
+                "--app", "tauri",
+                "--switch-to", str(tmp_path / "qt-bundle"),
+                "--switch-app", "qt",
+                "--port", str(port),
+                "--duration", "1",
+                "--interval", "0.5",
+                "--restart-settle", "0",
+                "--restart-module-wait", "1",
+                "--startup-timeout", "10",
+                "--shutdown-timeout", "5",
+                "--workdir", str(tmp_path / "work"),
+            ]
+        )
+    )
+    sw = report["distribution_switch"]
+    missing = [f for f in sw["failures"] if "did not connect to the server" in f]
+    if silent == "aw-qt":
+        assert len(missing) == 2 and all(f.startswith("[tauri->qt]") for f in missing), report
+        assert report["passed"] is False
     else:
-        assert not failed, report
-        assert any(marker in w for w in warned), report
+        assert sw["failures"] == [], report
+
+
+def test_switch_leg_watchers_per_distribution(monkeypatch):
+    prefixes = ("aw-watcher-afk_", "aw-watcher-window_", "aw-watcher-web-")
+    qt = {"aw-watcher-afk", "aw-watcher-window"}
+    monkeypatch.setattr(e2e.sys, "platform", "linux")
+    assert e2e.switch_leg_watchers("qt", (), prefixes) == qt
+    assert e2e.switch_leg_watchers("tauri", (), prefixes) == set()
+    assert e2e.switch_leg_watchers("tauri", qt, prefixes) == qt
+    monkeypatch.setattr(e2e.sys, "platform", "darwin")
+    assert e2e.switch_leg_watchers("qt", (), prefixes) == set()

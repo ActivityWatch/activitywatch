@@ -1821,11 +1821,11 @@ def wait_for_watchers(
     new log file with the connection line also checks the modules really run
     again. Only watchers with a first-run log are waited for: the browser has
     none, and Windows' known-folder logs can sit outside the isolated home.
-    `names` restricts the wait to those watchers: a distribution switch shares
-    one HOME, so logs of the other distribution's watchers are not evidence the
-    destination should write new ones.
+    `names` waits for exactly those watchers instead, with or without an earlier
+    log: a distribution switch shares one HOME, so the logs in it don't say
+    which watchers the destination runs.
     """
-    pending = {name for name, logs in before.items() if logs and (names is None or name in names)}
+    pending = {name for name, logs in before.items() if (logs if names is None else name in names)}
     deadline = time.monotonic() + timeout
     while pending:
         now = watcher_logs(root, sorted(pending))
@@ -1966,6 +1966,21 @@ def port_listener_pids(port: int) -> Optional[List[int]]:
     return None
 
 
+def switch_leg_watchers(app: str, seen: Iterable[str], prefixes: Sequence[str]) -> Set[str]:
+    """Watchers that must connect when `app` starts after a switch.
+
+    `seen` are those it connected in an earlier run in this HOME. On Linux,
+    aw-qt always starts aw-watcher-afk and aw-watcher-window, so they are
+    expected even on its first run here. aw-tauri may start aw-awatcher
+    instead, which writes no aw-watcher-* log, so only `seen` counts for it.
+    On other platforms the logs can sit outside the isolated home.
+    """
+    expected = set(seen)
+    if app == "qt" and sys.platform.startswith("linux"):
+        expected |= {p.rstrip("_") for p in prefixes if p in DEFAULT_BUCKET_PREFIXES}
+    return expected
+
+
 def _run_switch_leg(
     entry: Path,
     app: str,
@@ -1981,10 +1996,8 @@ def _run_switch_leg(
 ) -> Dict[str, object]:
     """Launch `entry` in the same isolated HOME and verify switch invariants.
 
-    `expect_watchers` names the watchers this distribution is known to run in
-    this HOME (those it connected in an earlier run). Linux Tauri runs
-    aw-awatcher instead of aw-watcher-afk/window, so a destination that has
-    never run here has none.
+    `expect_watchers` names the watchers this leg has to connect (see
+    `switch_leg_watchers`).
     """
     result: Dict[str, object] = {
         "label": label,
@@ -2094,8 +2107,7 @@ def distribution_switch_check(
     home = Path(env.get("HOME") or workdir)
     prefixes = getattr(args, "bucket_prefix", None) or DEFAULT_BUCKET_PREFIXES
     # Watchers the first distribution connected before the switch: the way back
-    # must see them connect again. The destination has no run in this HOME yet,
-    # so the forward leg cannot know which watchers it runs.
+    # must see them connect again.
     first_watchers = {
         name for name, logs in watcher_logs(home, sorted({p.rstrip("_") for p in prefixes})).items() if logs
     }
@@ -2112,6 +2124,7 @@ def distribution_switch_check(
         args=args,
         previous=previous,
         label=f"{first_app}->{switch_app}",
+        expect_watchers=switch_leg_watchers(switch_app, (), prefixes),
     )
     standard_changes: Dict[str, List[str]] = {}
     standard_mid: Optional[Dict[str, str]] = None
@@ -2129,7 +2142,7 @@ def distribution_switch_check(
         args=args,
         previous=forward.get("shutdown"),  # type: ignore[arg-type]
         label=f"{switch_app}->{first_app}",
-        expect_watchers=first_watchers,
+        expect_watchers=switch_leg_watchers(first_app, first_watchers, prefixes),
     )
     if standard_mid is not None:
         standard_changes["back"] = snapshot_changes(standard_mid, snapshot_standard_dirs(home))
