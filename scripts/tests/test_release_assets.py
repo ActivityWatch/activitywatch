@@ -192,6 +192,8 @@ def test_linux_qt_bundle_legs_require_a_tray():
         "DISPLAY=:99 stalonetray"
     )
     assert 'kill -0 "$tray_pid"' in display
+    # Without it the Tauri .deb needs 25s to start, more than the harness allows.
+    assert "DISPLAY=:99 dbus-update-activation-environment --systemd DISPLAY" in display
     boot = next(s["run"] for s in steps if s.get("name") == "Boot each bundle")
     # Execute the caller's actual Bash array setup for PR and Tier 1 legs.
     # Tray validation is separate from Tier 1: even Tier 0 installer legs

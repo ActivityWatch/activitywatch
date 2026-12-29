@@ -6,7 +6,8 @@ server from the source tree. This takes one downloaded release artifact,
 unpacks it the way a user would, launches the user entry point (aw-qt or
 aw-tauri, never the server directly), and asserts for a while that:
 
-- the server answers /api/0/info within --startup-timeout and never goes down;
+- the server answers /api/0/info within --startup-limit at every start and never
+  goes down (it is waited for until --startup-timeout, so the report has the time);
 - it reports the expected identity (version, testing=false) on the edition's port;
 - the entry point stays alive and the watchers create their buckets;
 - no crash/restart lines appear in the logs;
@@ -1751,6 +1752,13 @@ def wait_for_server(proc: subprocess.Popen, base: str, timeout: float) -> Option
     return None
 
 
+def slow_start(seconds: float, limit: float) -> List[str]:
+    """A start that works, but keeps the user waiting."""
+    if seconds <= limit:
+        return []
+    return [f"server needed {seconds:.1f}s to answer, more than {limit:.0f}s"]
+
+
 PersistedEvent = Tuple[float, str, float]
 
 
@@ -1915,6 +1923,7 @@ def restart_check(
             )
             return result
         result["server_up_after_s"] = round(time.monotonic() - start, 1)
+        failures.extend(f"after a restart: {f}" for f in slow_start(result["server_up_after_s"], args.startup_limit))  # type: ignore[arg-type]
         present = set(get_json(f"{base}/buckets/"))
         if args.edition == "research" and os.name != "nt" and SENTINEL_BUCKET in present:
             failures.append("research server imported the standard install's history after a restart")
@@ -2063,6 +2072,7 @@ def _run_switch_leg(
             )
             return result
         result["server_up_after_s"] = round(time.monotonic() - start, 1)
+        failures.extend(f"[{label}] {f}" for f in slow_start(result["server_up_after_s"], args.startup_limit))  # type: ignore[arg-type]
         result["info"] = info
         if info.get("testing") is not False:
             failures.append(f"[{label}] server reports testing={info.get('testing')!r}, expected false")
@@ -2387,6 +2397,7 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
             )
         else:
             report["server_up_after_s"] = round(time.monotonic() - start, 1)
+            failures.extend(slow_start(report["server_up_after_s"], args.startup_limit))  # type: ignore[arg-type]
             report["info"] = info
             if info.get("testing") is not False:
                 failures.append(f"server reports testing={info.get('testing')!r}, expected false")
@@ -2622,7 +2633,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--port", type=int, help="default: 5600 standard, 5667 research")
     p.add_argument("--expect-version", help="assert /api/0/info version, e.g. v0.14.3")
     p.add_argument("--duration", type=float, default=120, help="seconds to observe after startup")
-    p.add_argument("--startup-timeout", type=float, default=60)
+    p.add_argument("--startup-timeout", type=float, default=60, help="seconds to wait for the server")
+    # The slowest healthy start in 25 release builds (December 2026) took 11.1s.
+    # A 35s name lookup on macOS and a 25s wait for a desktop service passed
+    # unnoticed for as long as only the timeout counted.
+    p.add_argument("--startup-limit", type=float, default=20, help="fail when the server needs longer than this to answer")
     p.add_argument("--interval", type=float, default=10, help="seconds between polls")
     p.add_argument("--shutdown-timeout", type=float, default=30)
     p.add_argument(
