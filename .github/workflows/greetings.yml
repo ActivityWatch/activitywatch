@@ -3,27 +3,19 @@ name: Greetings
 on:
   issues:
     types: [opened]
-  # Not `pull_request`: its token is read-only for PRs from forks, so the comment
-  # fails with a 403 for the first-time contributors it is meant for.
-  # This token can write, so never check out or run PR code in this workflow.
-  pull_request_target:
-    types: [opened]
+  # No greeting on pull requests: `pull_request` can't comment on PRs from forks,
+  # and GitHub blocks `pull_request_target` on public repos by default.
 
 permissions:
   issues: write
-  pull-requests: write
+  pull-requests: read  # the action looks for earlier PRs by the author
 
 jobs:
   greeting:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # Don't run on forks. For PRs, only greet authors without a merged commit here:
-    # the action itself only checks whether they have opened an issue before.
-    if: >-
-      github.repository_owner == 'ActivityWatch' &&
-      (github.event_name == 'issues' ||
-       contains(fromJSON('["FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "NONE"]'),
-                github.event.pull_request.author_association))
+    # Don't run on forks
+    if: github.repository_owner == 'ActivityWatch'
     steps:
     - uses: actions/first-interaction@v3
       with:
@@ -35,9 +27,5 @@ jobs:
           We'd also like to suggest that you read our [contribution guidelines](https://github.com/ActivityWatch/activitywatch/blob/master/CONTRIBUTING.md) and our [code of conduct](https://github.com/ActivityWatch/activitywatch/blob/master/CODE_OF_CONDUCT.md).
 
           Thanks a bunch for opening your first issue! 🙏
-        pr_message: >
-          Congratulations on opening your first pull request to this repo!
-
-          We'll get back to you as soon as possible. In the meantime, please make sure you've read our [contribution guidelines](https://github.com/ActivityWatch/activitywatch/blob/master/CONTRIBUTING.md).
-
-          Thanks for contributing!
+        # Never posted, but the action fails without it
+        pr_message: unused
