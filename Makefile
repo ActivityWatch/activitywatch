@@ -355,10 +355,14 @@ ifeq ($(shell uname),Linux)
 #   - libgio/libglib/libgobject: a bundled libgio cannot read the host's
 #     GSettings schemas. See:
 #     https://github.com/ActivityWatch/activitywatch/issues/710
+#   - libstdc++: the graphics drivers of a newer distro (Mesa, LLVM) need a
+#     newer one than the build host's and fail to load next to it. See:
+#     https://github.com/ActivityWatch/activitywatch/issues/764
 	find dist/activitywatch -maxdepth 1 \
 		\( -name 'libwayland-client.so*' -o -name 'libwayland-cursor.so*' \
 		-o -name 'libwayland-egl.so*' -o -name 'libgio-2.0.so*' \
-		-o -name 'libglib-2.0.so*' -o -name 'libgobject-2.0.so*' \) -delete
+		-o -name 'libglib-2.0.so*' -o -name 'libgobject-2.0.so*' \
+		-o -name 'libstdc++.so*' \) -delete
 endif
 # These should be provided by the distro itself
 # Had to be removed due to otherwise causing the error:
