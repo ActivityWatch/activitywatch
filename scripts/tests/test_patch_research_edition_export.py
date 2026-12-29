@@ -163,6 +163,56 @@ def test_patch_fails_closed_when_only_half_the_export_takes_dates(tmp_path: Path
         assert _util(root) == util
 
 
+def _export_body_tree(tmp_path: Path, **kwargs) -> Path:
+    """A server with aw-server-rust#1015."""
+    struct, export, _ = patcher.UTIL_EDITS_WITH_BODY
+    util = (
+        UTIL_SRC.replace(patcher.STRUCT_NEEDLE, struct[1])
+        .replace(patcher.EXPORT_INSERT_NEEDLE, export[1])
+        .replace("fn export_filename() {}", patcher.EXPORT_BODY + "}")
+    )
+    kwargs.setdefault("api_test", API_TEST_SRC + patcher.DAMAGED_TEST_NEEDLE)
+    return _write_tree(tmp_path, util, MOD_SRC, **kwargs)
+
+
+def test_export_body_server_gets_the_sanitized_export(tmp_path: Path):
+    root = _export_body_tree(tmp_path)
+    assert "ExportBody::spawn(" in _util(root)
+
+    patcher.patch_tree(root)
+
+    util = _util(root)
+    for marker in (patcher.MARKER, patcher.STRUCT_MARKER, patcher.CSV_MARKER):
+        assert util.count(marker) == 1, marker
+    assert "research_sanitized_export(datastore, bucket_id, start, end)?" in util
+    assert "from_std(self.sanitized)" in util
+    assert "ExportBody::spawn(" not in util  # nothing streams the raw export
+    assert "SeekFrom" not in util  # that server doesn't import it
+    api = (root / "aw-server-rust/aw-server/tests/api.rs").read_text(encoding="utf-8")
+    assert api.count(patcher.DAMAGED_TEST_MARKER) == 1
+    assert patcher.DAMAGED_TEST_NEEDLE not in api
+
+    patcher.patch_tree(root)  # idempotent
+    assert _util(root) == util
+
+
+def test_export_body_server_fails_closed(tmp_path: Path):
+    # Its test for a damaged database asserts the standard behaviour
+    root = _export_body_tree(tmp_path / "a", api_test=API_TEST_SRC)
+    before = _util(root)
+    with pytest.raises(ValueError, match="damaged-export test insertion point, found 0"):
+        patcher.patch_tree(root)
+    assert _util(root) == before
+
+    root = _export_body_tree(tmp_path / "b")
+    util = root / ENDPOINTS / "util.rs"
+    changed = _util(root).replace("ExportBody::spawn(", "ExportBody::other(")
+    util.write_text(changed, encoding="utf-8")
+    with pytest.raises(ValueError, match="export-sanitizer insertion point, found 0"):
+        patcher.patch_tree(root)
+    assert _util(root) == changed
+
+
 def test_csv_export_returns_403(tmp_path: Path):
     root = _write_tree(tmp_path, UTIL_SRC, MOD_SRC)
     patcher.patch_tree(root)
@@ -326,9 +376,10 @@ def test_live_tree_is_patchable_or_already_patched():
     util = root / ENDPOINTS / "util.rs"
     if not util.is_file():
         pytest.skip("aw-server-rust not checked out")
-    checks = [(util, patcher.util_edits(util.read_text(encoding="utf-8")))] + [
+    util_text = util.read_text(encoding="utf-8")
+    checks = [(util, patcher.util_edits(util_text))] + [
         (root / "aw-server-rust" / relative, edits)
-        for relative, edits in patcher.TEST_EDITS
+        for relative, edits in patcher.test_edits(util_text)
     ]
     for path, edits in checks:
         text = path.read_text(encoding="utf-8")

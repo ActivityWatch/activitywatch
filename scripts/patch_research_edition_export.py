@@ -29,10 +29,11 @@ B. CSV export (``/api/0/buckets/<id>/export/csv``, aw-server-rust#722) streams
    raw events and has no sanitizer, so research builds disable it:
    ``BucketEventsCsvRocket::new`` returns 403.
 
-The research legs run the full aw-server-rust test suite, so two upstream tests
-that assert the standard behaviour (the CSV export test in aw-server, and the
-export round trip in aw-client-rust) are rewritten to assert the research
-behaviour: CSV export is 403, and exports contain no real hostname or bucket id.
+The research legs run the full aw-server-rust test suite, so the upstream tests
+that assert the standard behaviour (the CSV export and the export of a damaged
+database in aw-server, and the export round trip in aw-client-rust) are rewritten
+to assert the research behaviour: CSV export is 403, a damaged database is a 500,
+and exports contain no real hostname or bucket id.
 
 C. ``--tauri``: aw-tauri compiles aw-server-rust from the Git revision in its own
    Cargo.lock, so patching the submodule alone never reached the Tauri bundle.
@@ -94,7 +95,7 @@ fn research_sanitized_export(
     }};
     let staging = tempfile::tempfile().map_err(io_error)?;
     let (mut staging, _) = datastore.export_to_file(bucket_id, staging)?;
-    staging.seek(SeekFrom::Start(0)).map_err(io_error)?;
+    staging.rewind().map_err(io_error)?;
     let export: aw_models::BucketsExport =
         serde_json::from_reader(std::io::BufReader::new(&staging)).map_err(|err| {{
             error!("Failed to parse export for sanitizing: {{err}}");
@@ -124,7 +125,7 @@ fn research_sanitized_export(
         }})?;
         std::io::Write::flush(&mut writer).map_err(io_error)?;
     }}
-    sanitized.seek(SeekFrom::Start(0)).map_err(io_error)?;
+    sanitized.rewind().map_err(io_error)?;
     Ok((sanitized, filename))
 }}
 """
@@ -262,8 +263,56 @@ UTIL_EDITS_WITH_DATES: List[Tuple[str, str, str, str]] = [
 ] + UTIL_EDITS[2:]
 
 
+# aw-server-rust#1015: the body of an export is an ``ExportBody``, which breaks the
+# connection off when the export fails. Only the Responder changed; research builds
+# replace it with the same one as before.
+EXPORT_BODY = "struct ExportBody {"
+RESPONDER = "impl<'r> Responder<'r, 'static> for BucketsExportRocket {\n"
+EXPORT_BODY_RESPONDER = RESPONDER + """    fn respond_to(self, _: &Request) -> response::Result<'static> {
+        let Self {
+            datastore,
+            bucket_id,
+            start,
+            end,
+            filename,
+        } = self;
+        let body = ExportBody::spawn(move || {
+            let staging = tempfile::tempfile()
+                .map_err(|err| format!("could not create the staging file: {err}"))?;
+            datastore
+                .export_to_file(bucket_id.as_deref(), start, end, staging)
+                .map(|(file, _)| file)
+                .map_err(|err| format!("{err:?}"))
+        })
+        .map_err(|err| {
+            error!("Failed to open export pipe: {err}");
+            Status::InternalServerError
+        })?;
+        Response::build()
+            .status(Status::Ok)
+            .header(Header::new("Content-Disposition", filename))
+            .header(ContentType::JSON)
+            .streamed_body(body)
+            .ok()
+    }
+}
+"""
+
+UTIL_EDITS_WITH_BODY: List[Tuple[str, str, str, str]] = [
+    (
+        name,
+        needle.split(RESPONDER)[0] + EXPORT_BODY_RESPONDER if marker == MARKER else needle,
+        replacement,
+        marker,
+    )
+    for name, needle, replacement, marker in UTIL_EDITS_WITH_DATES
+]
+
+
 def util_edits(util: str) -> List[Tuple[str, str, str, str]]:
-    """The edits for this util.rs: with or without a date range for the JSON export."""
+    """The edits for this util.rs, whichever of the three versions it is."""
+    if EXPORT_BODY in util:
+        return UTIL_EDITS_WITH_BODY
     dated = UTIL_EDITS_WITH_DATES[0][1] in util
     return UTIL_EDITS_WITH_DATES if dated else UTIL_EDITS
 
@@ -327,6 +376,45 @@ CSV_TEST_REPLACEMENT = f"""        let _ = inserted;
         }}
 """
 
+# aw-server-rust#1015's test, so only in a server with ``ExportBody``.
+DAMAGED_TEST_MARKER = "RESEARCH_EDITION_DAMAGED_EXPORT_TEST"
+DAMAGED_TEST_NEEDLE = r"""        for path in [
+            "export",
+            "buckets/damaged/export",
+            "buckets/damaged/export/csv",
+        ] {
+            let response = get(path).unwrap();
+            assert_eq!(response.status().as_u16(), 200, "{path}");
+            let body = response.bytes();
+            // A timeout is an error too, but then the client was left waiting.
+            assert!(
+                matches!(&body, Err(err) if !err.is_timeout()),
+                "{path} ended normally or hung: {body:?}"
+            );
+        }
+        for path in ["buckets/whole/export", "buckets/whole/export/csv"] {
+            let body = get(path).unwrap().text().unwrap();
+            assert_eq!(body.matches(&"x".repeat(200)).count(), 200, "{path}");
+        }
+"""
+
+DAMAGED_TEST_REPLACEMENT = f"""        // {DAMAGED_TEST_MARKER}: research builds prepare the whole export before
+        // the headers, so a damaged database is an error response. CSV export is
+        // disabled.
+        for (path, status) in [
+            ("export", 500),
+            ("buckets/damaged/export", 500),
+            ("buckets/damaged/export/csv", 403),
+            ("buckets/whole/export/csv", 403),
+        ] {{
+            assert_eq!(get(path).unwrap().status().as_u16(), status, "{{path}}");
+        }}
+        let response = get("buckets/whole/export").unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let body = response.text().unwrap();
+        assert_eq!(body.matches(&"x".repeat(200)).count(), 200);
+"""
+
 CLIENT_TEST_MARKER = "RESEARCH_EDITION_CLIENT_EXPORT_TEST"
 CLIENT_TEST_NEEDLE = r"""        let all = client.export_all().unwrap();
         assert!(all.buckets.contains_key(&bucketname));
@@ -373,6 +461,20 @@ TEST_EDITS: List[Tuple[str, List[Tuple[str, str, str, str]]]] = [
         [("client export test", CLIENT_TEST_NEEDLE, CLIENT_TEST_REPLACEMENT, CLIENT_TEST_MARKER)],
     ),
 ]
+DAMAGED_TEST_EDIT = (
+    "damaged-export test",
+    DAMAGED_TEST_NEEDLE,
+    DAMAGED_TEST_REPLACEMENT,
+    DAMAGED_TEST_MARKER,
+)
+
+
+def test_edits(util: str) -> List[Tuple[str, List[Tuple[str, str, str, str]]]]:
+    """The edits of the upstream tests that belong to this util.rs."""
+    if EXPORT_BODY not in util:
+        return TEST_EDITS
+    (api, edits), *others = TEST_EDITS
+    return [(api, edits + [DAMAGED_TEST_EDIT]), *others]
 
 
 # C: aw-tauri's dependencies on aw-server-rust crates.
@@ -445,14 +547,15 @@ def patch_tree(repo_root: pathlib.Path, tauri: bool = False) -> None:
 
     # Check every anchor before writing anything, so a missing one leaves the
     # tree untouched and the build fails.
-    util_text = _edited_text(util_rs, util_edits(util_rs.read_text(encoding="utf-8")))
+    util = util_rs.read_text(encoding="utf-8")
+    util_text = _edited_text(util_rs, util_edits(util))
     mod_text = _edited_text(
         mod_rs,
         [("export-sanitize module", MOD_NEEDLE, MOD_REPLACEMENT, "mod export_sanitize;")],
     )
     server_rust = repo_root / "aw-server-rust"
     patched = []
-    for relative, edits in TEST_EDITS:
+    for relative, edits in test_edits(util):
         path = server_rust / relative
         if not path.is_file():
             raise FileNotFoundError(f"expected Rust test source at {path}")
