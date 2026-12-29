@@ -620,7 +620,8 @@ def test_deb_installs_then_links_the_entry_point(tmp_path, monkeypatch):
     monkeypatch.setenv("AW_E2E_ALLOW_SYSTEM_INSTALL", "1")
     monkeypatch.setattr(e2e.subprocess, "run", run)
     root = e2e.unpack(f, tmp_path / "out")
-    install = next(c for c in calls if "apt-get" in c)
+    download, install = [c for c in calls if "apt-get" in c]
+    assert "--download-only" in download and "--download-only" not in install
     assert install[-2:] == ["-y", str(f.resolve())]
     assert (root / "installed" / "aw-tauri").resolve() == exe.resolve()
     assert e2e.find_entrypoint(root, "tauri").name == "aw-tauri"
@@ -634,52 +635,77 @@ def test_deb_install_failure_reports_apt_output(tmp_path, monkeypatch):
 
     def run(cmd, **kw):
         if "apt-get" in cmd:
-            return subprocess.CompletedProcess(cmd, 100, "", "E: Unable to locate package\n")
+            return subprocess.CompletedProcess(cmd, 100, "E: Unable to locate package\n")
         return subprocess.CompletedProcess(cmd, 0, "activitywatch\n", "")
 
     monkeypatch.setattr(e2e.sys, "platform", "linux")
     monkeypatch.setattr(e2e.shutil, "which", lambda name: "/usr/bin/" + name)
     monkeypatch.setenv("AW_E2E_ALLOW_SYSTEM_INSTALL", "1")
     monkeypatch.setattr(e2e.subprocess, "run", run)
-    with pytest.raises(e2e.SetupError, match="apt-get exited 100.*Unable to locate"):
+    with pytest.raises(e2e.SetupError, match="apt-get install --download-only exited 100.*Unable to locate"):
         e2e.unpack(f, tmp_path / "out")
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX geteuid")
-@pytest.mark.parametrize(
-    "stderr,expected_tail",
-    [
-        (b"W: lock held\nE: dpkg was interrupted\n", "W: lock held | E: dpkg was interrupted"),
-        (b"W: lock held\nE: dpkg was interrupted\n\n\n\n\n", "W: lock held | E: dpkg was interrupted"),
-        ("E: Waiting for cache lock\n", "E: Waiting for cache lock"),
-        (b"\n  \n\n", "no stderr"),
-        (None, "no stderr"),
-    ],
-)
-def test_deb_install_timeout_reports_apt_stderr_in_json_report(tmp_path, monkeypatch, stderr, expected_tail):
+def _fake_apt(tmp_path, monkeypatch, script):
+    """Put an `apt-get` on PATH that logs its arguments, then runs `script`; return package and log."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "apt.log"
+    for name, body in {
+        "apt-get": f'echo "$@" >> "{log}"\n{script}',
+        "sudo": 'shift\nexec "$@"',  # drops -n
+        "dpkg-deb": "echo activitywatch",
+    }.items():
+        exe = bin_dir / name
+        exe.write_text(f"#!/bin/sh\n{body}\n")
+        exe.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    package = tmp_path / "activitywatch-v0.14.3-linux-x86_64.deb"
+    package.write_bytes(b"")
+    return package, log
+
+
+linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs coreutils timeout")
+
+
+@linux_only
+def test_stalled_apt_is_stopped_and_retried(tmp_path, monkeypatch):
+    # The first call hangs, the second works.
+    package, log = _fake_apt(
+        tmp_path, monkeypatch, f'echo $$ >> "{tmp_path}/pids"\n[ $(wc -l < "{tmp_path}/pids") -gt 1 ] || exec sleep 60'
+    )
+    e2e._apt_install(package, "--download-only", limit=1, attempts=3)
+    assert len(log.read_text().splitlines()) == 2
+    stalled_pid = int((tmp_path / "pids").read_text().split()[0])
+    with pytest.raises(ProcessLookupError):  # still running, it would hold the package lock
+        os.kill(stalled_pid, 0)
+
+
+@linux_only
+def test_apt_that_keeps_stalling_reports_where_it_stopped(tmp_path, monkeypatch):
+    package, log = _fake_apt(tmp_path, monkeypatch, 'echo "Get:7 http://mirror libfoo"\necho "W: slow" >&2\nexec sleep 60')
+    with pytest.raises(e2e.SetupError, match=r"timed out after 1s \(attempt 2 of 2\); Get:7 http://mirror libfoo \| W: slow"):
+        e2e._apt_install(package, limit=1, attempts=2)
+    assert len(log.read_text().splitlines()) == 2
+
+
+@linux_only
+def test_failed_deb_install_is_not_retried_and_lands_in_the_json_report(tmp_path, monkeypatch):
     import json
 
-    f = tmp_path / "activitywatch-v0.14.3-linux-x86_64.deb"
-    f.write_bytes(b"")
-    workdir = tmp_path / "work"
+    # The download works, the install breaks.
+    package, log = _fake_apt(
+        tmp_path, monkeypatch, 'case "$*" in *--download-only*) exit 0;; esac\necho "E: dpkg was interrupted" >&2\nexit 100'
+    )
     report = tmp_path / "report.json"
-
-    def run(cmd, **kw):
-        if "apt-get" in cmd:
-            raise subprocess.TimeoutExpired(cmd, 600, stderr=stderr)
-        return subprocess.CompletedProcess(cmd, 0, "activitywatch\n", "")
-
     monkeypatch.setattr(e2e, "port_in_use", lambda p: False)
-    monkeypatch.setattr(e2e.sys, "platform", "linux")
-    monkeypatch.setattr(e2e.shutil, "which", lambda name: "/usr/bin/" + name)
     monkeypatch.setenv("AW_E2E_ALLOW_SYSTEM_INSTALL", "1")
-    monkeypatch.setattr(e2e.subprocess, "run", run)
-    code = e2e.main([str(f), "--workdir", str(workdir), "--report", str(report), "--port", "5999"])
+    code = e2e.main([str(package), "--workdir", str(tmp_path / "work"), "--report", str(report), "--port", "5999"])
     assert code == 2
     data = json.loads(report.read_text(encoding="utf-8"))
     assert data["passed"] is False
-    assert "apt-get timed out after 600s" in data["setup_error"]
-    assert expected_tail in data["setup_error"]
+    assert "apt-get install exited 100; E: dpkg was interrupted" in data["setup_error"]
+    assert len(log.read_text().splitlines()) == 2
 
 
 @pytest.mark.parametrize(
