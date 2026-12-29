@@ -3,14 +3,14 @@ name: Release
 # Unified release/build pipeline for ActivityWatch.
 #
 # Triggers:
-#   - schedule / workflow_dispatch: decide whether to create a new dev prerelease tag
+#   - workflow_dispatch: decide whether to create a new dev prerelease tag. Only by
+#     hand: a prerelease reaches the people on the beta channel, so someone decides it.
+#   - schedule: nightly integration build, publishes nothing
 #   - push / pull_request: run the normal build matrices
 #   - tag push: run both build matrices, generate release notes, and publish one draft release
 
 on:
   schedule:
-    # Weekly dev prerelease (goes through preflight/create-tag).
-    - cron: '0 12 * * 4'
     # Nightly integration build: every submodule moved to its upstream
     # master, build + test, nothing committed or published. Skipped when
     # no submodule moved since the pinned tree. Identified below via
@@ -69,8 +69,7 @@ jobs:
     # Never mint a dev release from the nightly cron or from a dispatch that
     # moved submodules off their pinned pointers.
     if: >-
-      (github.event_name == 'schedule' && github.event.schedule != '0 3 * * *')
-      || (github.event_name == 'workflow_dispatch' && inputs.submodules != 'latest')
+      github.event_name == 'workflow_dispatch' && inputs.submodules != 'latest'
     runs-on: ubuntu-latest
     concurrency:
       group: dev-release
@@ -95,17 +94,6 @@ jobs:
           EDITION: ${{ github.event.inputs.edition || 'standard' }}
         run: |
           set -euo pipefail
-
-          if [ "${GITHUB_EVENT_NAME}" = "schedule" ]; then
-            ref_epoch=$(date -d "2024-01-04" +%s)
-            now_epoch=$(date -u +%s)
-            weeks_since=$(( (now_epoch - ref_epoch) / 604800 ))
-            if [ $((weeks_since % 2)) -eq 1 ]; then
-              echo "Skipping this week to keep the cadence biweekly."
-              echo "should_release=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          fi
 
           bump_version() {
             local version="$1" release_line="$2"
