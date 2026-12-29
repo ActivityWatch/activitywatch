@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""Measure what a packaged Linux bundle costs to run, and fail when memory grows.
+
+bundle_e2e.py checks that ActivityWatch records and shows the right thing. This
+checks memory, processor time and speed. aw-server v0.14.4 reached 926 MB on a
+Mac after 11 days, while its unit tests were green: they checked the counter of
+a cache, not the memory it took (ActivityWatch/aw-server#304).
+
+The bundle starts in a fresh home and is used like by a person with months of
+data:
+
+1. load --days days of made-up window events through the API;
+2. ask for every day once, open the Activity page for one of them, then ask for
+   the same days twice more;
+3. leave it alone for --idle seconds with the watchers running.
+
+Two things fail:
+
+- growth: the server takes more than 10% more memory after the third pass than
+  after the second. The third pass asks nothing new, so nothing should be kept;
+- limit: the server takes more than --limit-mb after the third pass.
+
+Everything else is only reported. With --compare-to, the same is measured for
+another bundle (the last release) on the same machine; that never fails.
+
+Memory is PSS from /proc/PID/smaps_rollup: shared pages count once, split
+between the processes that share them. In the Tauri app the server is part of
+aw-tauri, so there "server" is that process, without its web views.
+
+Exit codes: 0 pass, 1 memory grew or is over the limit, 2 setup error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bundle_e2e as e2e  # noqa: E402
+import bundle_faults as faults  # noqa: E402
+
+GROWTH = 1.10
+PASSES = 3
+HOST = "cost-e2e"
+WINDOW_BUCKET, AFK_BUCKET = f"aw-watcher-window_{HOST}", f"aw-watcher-afk_{HOST}"
+APPS = ("Editor", "Browser", "Terminal", "Mail", "Chat", "Music", "Files", "Calendar")
+MB = 1024 * 1024
+
+# What the Activity page asks for, in short: the active events of a day, and
+# their sums per app and per title.
+DAY_QUERY = f"""
+events = flood(query_bucket("{WINDOW_BUCKET}"));
+not_afk = flood(query_bucket("{AFK_BUCKET}"));
+not_afk = filter_keyvals(not_afk, "status", ["not-afk"]);
+events = filter_period_intersect(events, not_afk);
+title_events = sort_by_duration(merge_events_by_keys(events, ["app", "title"]));
+app_events = sort_by_duration(merge_events_by_keys(title_events, ["app"]));
+RETURN = {{"events": events, "title_events": title_events, "app_events": app_events, "duration": sum_durations(events)}};
+""".strip()
+
+
+# --- data --------------------------------------------------------------------
+
+
+def request(url: str, payload: object, timeout: float = 60) -> bytes:
+    req = urllib.request.Request(url, json.dumps(payload).encode(), {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        return response.read()
+
+
+def past_days(count: int, today: Optional[datetime] = None) -> List[datetime]:
+    """Whole UTC days that ended at least a day ago, so the server may cache them."""
+    midnight = (today or datetime.now(timezone.utc)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return [midnight - timedelta(days=n) for n in range(count + 1, 1, -1)]
+
+
+def window_events(day: datetime, count: int) -> List[dict]:
+    """`count` events in the 16 hours from 06:00, every third title seen before."""
+    step = 16 * 3600 / count
+    events = []
+    for i in range(count):
+        page = i // 3 if i % 3 == 0 else i
+        title = f"{day:%Y-%m-%d} document {page:05d} - a window title of about the usual length"
+        start = day + timedelta(hours=6, seconds=i * step)
+        data = {"app": APPS[i % len(APPS)], "title": title}
+        events.append({"timestamp": start.isoformat(), "duration": round(step * 0.9, 3), "data": data})
+    return events
+
+
+def load(base: str, days: Sequence[datetime], per_day: int) -> float:
+    """Seconds it took to store the made-up history."""
+    start = time.monotonic()
+    for bucket, client, kind in (
+        (WINDOW_BUCKET, "aw-watcher-window", "currentwindow"), (AFK_BUCKET, "aw-watcher-afk", "afkstatus")
+    ):
+        request(f"{base}/buckets/{bucket}", {"client": client, "type": kind, "hostname": HOST})
+    for day in days:
+        active = {"timestamp": (day + timedelta(hours=6)).isoformat(), "duration": 16 * 3600, "data": {"status": "not-afk"}}
+        request(f"{base}/buckets/{AFK_BUCKET}/events", [active])
+        request(f"{base}/buckets/{WINDOW_BUCKET}/events", window_events(day, per_day))
+    return time.monotonic() - start
+
+
+def ask_for_days(base: str, days: Sequence[datetime]) -> Dict[str, float]:
+    """One pass over all days, one request each. Every day must have its events."""
+    seconds = []
+    for day in days:
+        period = f"{day.isoformat()}/{(day + timedelta(days=1)).isoformat()}"
+        start = time.monotonic()
+        body = request(f"{base}/query/", {"query": DAY_QUERY.splitlines(), "timeperiods": [period]})
+        seconds.append(time.monotonic() - start)
+        if not json.loads(body)[0]["events"]:
+            raise e2e.SetupError(f"no events for {day:%Y-%m-%d}; the measurement would mean nothing")
+    return {"median_s": round(statistics.median(seconds), 3), "slowest_s": round(max(seconds), 3)}
+
+
+def open_activity_page(base: str, day: datetime, profile: Path) -> str:
+    """Let the web UI ask its own questions once. What it shows is bundle_e2e.py's job."""
+    browser = e2e.find_browser()
+    if browser is None:
+        return "skipped: no browser found"
+    url = f"{base.removesuffix('/api/0')}/#/activity/{HOST}/day/{day:%Y-%m-%d}"
+    cmd = [
+        browser, "--headless=new", "--no-sandbox", "--disable-gpu", f"--user-data-dir={profile}",
+        "--virtual-time-budget=20000", "--dump-dom", url,
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return "the browser did not finish in 120s"
+    return "opened" if result.returncode == 0 else f"the browser exited {result.returncode}"
+
+
+# --- processes ---------------------------------------------------------------
+
+
+def parse_pss(rollup: str) -> int:
+    """Bytes from smaps_rollup's `Pss:` line (not Pss_Anon and the like)."""
+    for line in rollup.splitlines():
+        if line.startswith("Pss:"):
+            return int(line.split()[1]) * 1024
+    raise ValueError("no Pss line")
+
+
+def parse_cpu(stat: str, ticks: int) -> float:
+    """User and system seconds from /proc/PID/stat."""
+    fields = stat.rpartition(")")[2].split()
+    return (int(fields[11]) + int(fields[12])) / ticks
+
+
+def usage(root: int) -> Dict[str, Dict[str, float]]:
+    """{module: memory, highest memory so far and processor time} below `root`."""
+    ticks = os.sysconf("SC_CLK_TCK")
+    found: Dict[str, Dict[str, float]] = {}
+    for pid, name in faults.descendants(root).items():
+        proc = Path(f"/proc/{pid}")
+        try:
+            pss = parse_pss((proc / "smaps_rollup").read_text())
+            status = (proc / "status").read_text()
+            cpu = parse_cpu((proc / "stat").read_text(errors="replace"), ticks)
+        except (OSError, ValueError, IndexError):
+            continue  # exited while we were reading
+        peak = next((int(line.split()[1]) * 1024 for line in status.splitlines() if line.startswith("VmHWM:")), 0)
+        row = found.setdefault(name, {"mb": 0.0, "peak_rss_mb": 0.0, "cpu_s": 0.0})
+        row["mb"] += pss / MB
+        row["peak_rss_mb"] += peak / MB
+        row["cpu_s"] += cpu
+    return {name: {key: round(value, 2) for key, value in row.items()} for name, row in sorted(found.items())}
+
+
+def server_mb(processes: Dict[str, Dict[str, float]], app: str) -> float:
+    names = ("aw-tauri",) if app == "tauri" else faults.SERVERS
+    rows = [row["mb"] for name, row in processes.items() if name in names]
+    if not rows:
+        raise e2e.SetupError(f"no server among the processes: {sorted(processes)}")
+    return round(sum(rows), 1)
+
+
+def database_mb(home: Path) -> float:
+    """All SQLite files, with what still sits in the write-ahead log."""
+    return round(sum(f.stat().st_size for f in home.rglob("*.db*") if f.is_file()) / MB, 1)
+
+
+# --- measuring ---------------------------------------------------------------
+
+
+def check(server: Dict[str, float], limit_mb: float) -> List[str]:
+    before, last = server[f"pass {PASSES - 1}"], server[f"pass {PASSES}"]
+    failures = []
+    if last > before * GROWTH:
+        failures.append(
+            f"the server keeps growing: {before:.0f} MB after pass {PASSES - 1}, {last:.0f} MB after pass {PASSES}, "
+            "which asked for nothing new"
+        )
+    if last > limit_mb:
+        failures.append(f"the server takes {last:.0f} MB after pass {PASSES}, more than {limit_mb:.0f} MB")
+    return failures
+
+
+def measure(base: str, root: int, app: str, home: Path, args: argparse.Namespace) -> Dict[str, object]:
+    """Load, ask and wait on a running app. `root` is its first process."""
+    days = past_days(args.days)
+    steps: Dict[str, Dict[str, Dict[str, float]]] = {}
+    passes: Dict[str, Dict[str, float]] = {}
+    report: Dict[str, object] = {"processes": steps, "seconds_per_day": passes}
+
+    def record(step: str) -> None:
+        steps[step] = usage(root)
+        print(f"{step}: server {server_mb(steps[step], app)} MB", file=sys.stderr, flush=True)
+
+    record("start")
+    report["load_s"] = round(load(base, days, args.events), 1)
+    report["database_mb"] = database_mb(home)
+    record("loaded")
+    for n in range(1, PASSES + 1):
+        passes[f"pass {n}"] = ask_for_days(base, days)
+        if n == 1:
+            # Before the second pass, so that its memory is not taken for growth.
+            report["activity_page"] = open_activity_page(base, days[-1], home / "browser")
+        record(f"pass {n}")
+    time.sleep(args.idle)
+    record("idle")
+    report["idle_s"] = args.idle
+    report["idle_cpu_s"] = {
+        name: round(row["cpu_s"] - steps[f"pass {PASSES}"][name]["cpu_s"], 2)
+        for name, row in steps["idle"].items()
+        if name in steps[f"pass {PASSES}"]
+    }
+    server = {step: server_mb(processes, app) for step, processes in steps.items()}
+    report["server_mb"] = server
+    report["failures"] = check(server, args.limit_mb)
+    return report
+
+
+def run_bundle(artifact: Path, workdir: Path, args: argparse.Namespace) -> Dict[str, object]:
+    if not artifact.exists():
+        raise e2e.SetupError(f"artifact not found: {artifact}")
+    if e2e.port_in_use(args.port):
+        raise e2e.SetupError(f"port {args.port} is already in use; a result would measure the wrong server")
+    if workdir.exists():
+        raise e2e.SetupError(f"{workdir} already exists; use a fresh workdir")
+    workdir.mkdir(parents=True)
+    app = args.app or e2e.detect_app(artifact.name)
+    entry = e2e.find_entrypoint(e2e.unpack(artifact, workdir / "unpacked"), app)
+    home = workdir / "home"
+    env = e2e.isolated_env(home)
+    faults.write_login_config(home, app, args.port)
+    base = f"http://127.0.0.1:{args.port}/api/0"
+    proc = e2e.launch(entry, app, env, workdir / "entrypoint-output.log", gui=True)
+    try:
+        info = e2e.wait_for_server(proc, base, args.startup_timeout)
+        if info is None:
+            raise e2e.SetupError(f"server did not answer within {args.startup_timeout:.0f}s")
+        time.sleep(args.settle)  # the watchers start after the server
+        report = measure(base, proc.pid, app, home, args)
+    finally:
+        e2e.shutdown(proc, args.shutdown_timeout, appimage=entry.name.endswith(".AppImage"))
+    return {"artifact": artifact.name, "app": app, "version": info.get("version"), **report}
+
+
+def run(args: argparse.Namespace) -> Dict[str, object]:
+    if sys.platform != "linux":
+        raise e2e.SetupError("Linux only so far: memory comes from /proc")
+    workdir = Path(args.workdir or tempfile.mkdtemp(prefix="aw-bundle-cost-")).resolve()
+    report = run_bundle(Path(args.artifact).resolve(), workdir / "bundle", args)
+    if args.compare_to:
+        try:
+            report["compared_to"] = run_bundle(Path(args.compare_to).resolve(), workdir / "compared-to", args)
+        except (e2e.SetupError, *faults.READ_ERRORS, subprocess.SubprocessError) as e:
+            report["compared_to"] = {"error": str(e)}  # only there for comparison
+    report["passed"] = not report["failures"]
+    return report
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("artifact", help="Linux release zip or .AppImage, or an unpacked bundle directory")
+    p.add_argument("--app", choices=sorted(e2e.ENTRYPOINTS), help="default: from the file name")
+    p.add_argument("--compare-to", help="another bundle of the same app to measure and report next to it")
+    p.add_argument("--days", type=int, default=150)
+    p.add_argument("--events", type=int, default=2500, help="window events per day")
+    p.add_argument("--idle", type=float, default=120, help="seconds to leave it alone at the end")
+    p.add_argument("--limit-mb", type=float, default=300, help="most the server may take after the last pass")
+    p.add_argument("--port", type=int, default=e2e.STANDARD_PORT)
+    p.add_argument("--settle", type=float, default=10, help="seconds for the watchers to start")
+    p.add_argument("--startup-timeout", type=float, default=60)
+    p.add_argument("--shutdown-timeout", type=float, default=30)
+    p.add_argument("--workdir", help="where to unpack and keep logs (default: a temp dir)")
+    p.add_argument("--report", help="write the JSON report here")
+    return p.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+    try:
+        report = run(args)
+        code = 0 if report["passed"] else 1
+    except (e2e.SetupError, *faults.READ_ERRORS, subprocess.SubprocessError) as e:
+        report = {"artifact": args.artifact, "passed": False, "setup_error": str(e)}
+        code = 2
+    text = json.dumps(report, indent=2)
+    if args.report:
+        Path(args.report).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.report).write_text(text + "\n", encoding="utf-8")
+    print(text)
+    print(f"{('PASS', 'FAIL', 'SETUP ERROR')[code]}: {args.artifact}", file=sys.stderr)
+    for failure in [*report.get("failures", []), *filter(None, [report.get("setup_error")])]:  # type: ignore[misc]
+        print(f"  - {failure}", file=sys.stderr)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

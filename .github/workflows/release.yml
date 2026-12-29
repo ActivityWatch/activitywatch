@@ -605,6 +605,7 @@ jobs:
           --ignore=scripts/tests/query_parity
           --ignore=scripts/tests/test_build_changelog.py
           --ignore=scripts/tests/test_bundle_e2e.py
+          --ignore=scripts/tests/test_bundle_cost.py
           --ignore=scripts/tests/test_bundle_faults.py
           --ignore=scripts/tests/test_publish_research_feed.py
 
@@ -2058,7 +2059,7 @@ jobs:
       !cancelled()
       && (needs.build-qt.result == 'success' || needs.build-tauri.result == 'success')
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash
@@ -2330,6 +2331,46 @@ jobs:
           done < fault-artifacts.txt
           exit "$status"
 
+      - name: Measure memory and speed (nightly and tags)
+        # 150 days of made-up data, asked for three times. Fails when the
+        # server keeps growing or takes more than 300 MB; the rest is only
+        # reported, next to the same numbers of the last release.
+        if: >-
+          ${{ !cancelled() && runner.os == 'Linux'
+          && (github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/')) }}
+        env:
+          APP: ${{ matrix.app }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Standard edition only, one format per app, as for the faults above.
+          if [[ "$APP" == tauri ]]; then
+            pattern='activitywatch-tauri-v*-linux-x86_64.AppImage'
+          else
+            pattern='activitywatch-v*-linux-x86_64.zip'
+          fi
+          find dist -path '*/updater/*' -prune -o -type f -name "$pattern" ! -name '*research*' -print | sort > cost-artifacts.txt
+          if [[ ! -s cost-artifacts.txt ]]; then
+            echo "::notice::no $APP artifact matching $pattern under dist/; this leg was not built on this run"
+            exit 0
+          fi
+          # Without a tag, gh takes the latest stable release.
+          compare=()
+          if gh release download -R "$GITHUB_REPOSITORY" -p "$pattern" -D last-release; then
+            compare=(--compare-to "$(find last-release -type f | sort | head -n 1)")
+          else
+            echo "::warning::could not download the last release; measuring without a comparison"
+          fi
+          status=0
+          while IFS= read -r a; do
+            name="cost-$(basename "$a")"
+            echo "::group::$name"
+            python3 scripts/e2e/bundle_cost.py "$a" --app "$APP" ${compare[@]+"${compare[@]}"} \
+              --workdir "e2e/$name" --report "e2e/$name.json" < /dev/null || status=1
+            echo "::endgroup::"
+          done < cost-artifacts.txt
+          exit "$status"
+
       - name: Show macOS crash reports
         if: failure() && runner.os == 'macOS'
         run: |
@@ -2357,10 +2398,12 @@ jobs:
             e2e/*.json
             e2e/*/entrypoint-output.log
             e2e/faults-*/*/entrypoint-output.log
+            e2e/cost-*/*/entrypoint-output.log
             e2e/*/entrypoint-restart-output.log
             e2e/*/browser-output.log
             e2e/*/home/**/*.log
             e2e/faults-*/*/home/**/*.log
+            e2e/cost-*/*/home/**/*.log
             e2e/crash-reports/*
           if-no-files-found: warn
           # The harness points XDG_CACHE_HOME/XDG_DATA_HOME into home/.cache and
