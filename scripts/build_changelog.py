@@ -475,6 +475,26 @@ def _sync_notes(repo: Repo, unresolved: List[Pointer]) -> str:
     return notes
 
 
+def _github_repo(path: str, org: str, name: str) -> Tuple[str, str]:
+    """
+    The (org, repo) a submodule lives at on GitHub, read from its remote.
+
+    Not every submodule is `<our org>/<its path>`: awatcher is 2e3s/awatcher, and
+    aw-notify is ActivityWatch/aw-notify-rs. Falls back to `org` and `name` when the
+    remote isn't on GitHub.
+    """
+    key = "remote.origin.url"
+    if not run_ok(f"git config --get {key}", cwd=path):
+        return org, name
+    url = run(f"git config --get {key}", cwd=path).strip()
+    match = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$", url)
+    if not match:
+        return org, name
+    owner, name = match.groups()
+    # keep our spelling of the org, .gitmodules has it as "activitywatch" too
+    return (org if owner.lower() == org.lower() else owner), name
+
+
 def summary_repo(org: str, repo: Repo, filter_types: List[str]) -> str:
     """Renders a single changelog section for a repo, covering every pointer to it."""
     live = [p for p in repo.pointers if p.commit_range[1] != "0000000"]
@@ -517,6 +537,11 @@ def summary_repo(org: str, repo: Repo, filter_types: List[str]) -> str:
 
     out = f"\n## 📦 {repo.name}" + notes
 
+    # where the links go; the root repo is the one named on the command line
+    gh_org, gh_repo = org, repo.name
+    if all(p.parent for p in live):
+        gh_org, gh_repo = _github_repo(ranges[0][0], org, repo.name)
+
     feats = ""
     fixes = ""
     misc = ""
@@ -528,7 +553,7 @@ def summary_repo(org: str, repo: Repo, filter_types: List[str]) -> str:
         # will add author email to contributor list
         # the `contributor_emails` is global and collected later
         contributor_emails.add(email)
-        commit = Commit(id=_id, msg=msg, org=org, repo=repo.name)
+        commit = Commit(id=_id, msg=msg, org=gh_org, repo=gh_repo)
 
         entry = f"\n - {commit.format()}"
         if commit.type == "feat":
@@ -566,12 +591,12 @@ def summary_repo(org: str, repo: Repo, filter_types: List[str]) -> str:
             tip = _pick_by_ancestry(path, [p.commit for p in repo.pins], newest=True)
         if base:
             full_history_url = (
-                f"https://github.com/{org}/{repo.name}/compare/{base}...{tip}"
+                f"https://github.com/{gh_org}/{gh_repo}/compare/{base}...{tip}"
             )
         else:
             # submodule was added during this release — no base to compare from
             full_history_url = (
-                f"https://github.com/{org}/{repo.name}/commits/{tip}"
+                f"https://github.com/{gh_org}/{gh_repo}/commits/{tip}"
             )
         out += f"\n\n*(excluded {hidden} less relevant [commits]({full_history_url}))*"
         has_content = True

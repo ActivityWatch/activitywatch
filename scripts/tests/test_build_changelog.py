@@ -399,6 +399,52 @@ def test_new_submodule_hidden_commits_url_uses_commits_not_compare(tmp_path):
     assert f"/commits/{tip}" in out
 
 
+@pytest.mark.parametrize(
+    "url, slug",
+    [
+        # another owner, like awatcher
+        ("https://github.com/someone/child", "someone/child"),
+        # another repo name than the path, like aw-notify
+        ("https://github.com/Test/child-rs.git", "Test/child-rs"),
+        ("git@github.com:someone/child.git", "someone/child"),
+        # the org spelled differently, like aw-tauri
+        ("https://github.com/test/child", "Test/child"),
+        # not on GitHub
+        ("https://example.com/someone/child.git", "Test/child"),
+    ],
+)
+def test_submodule_links_go_to_the_repo_it_is_cloned_from(tmp_path, url, slug):
+    child = init(tmp_path, "child")
+    bundle = init(tmp_path, "bundle")
+    add_submodule(bundle, "child")
+    since = short(bundle)
+    base = short(child)
+
+    fix = commit(child, "fix: stop crashing")
+    commit(child, "feat: add a button (#7)")
+    commit(child, "ci: add workflow")
+    tip = commit(child, "ci: speed up workflow")
+    bump_submodule(bundle, "child")
+    git(bundle / "child", "remote", "set-url", "origin", url)
+
+    out = render(bundle, since, short(bundle))
+
+    assert sections(out) == ["child"]
+    assert f"https://github.com/{slug}/commit/{fix})" in out
+    assert f"https://github.com/{slug}/issues/7)" in out
+    assert f"https://github.com/{slug}/compare/{base}...{tip})" in out
+
+
+def test_root_repo_links_ignore_the_remote(tmp_path):
+    # a release built from a fork still links to the repo given with --org and --repo
+    bundle = init(tmp_path, "bundle")
+    git(bundle, "remote", "add", "origin", "https://github.com/someone/fork.git")
+    since = short(bundle)
+    fix = commit(bundle, "fix: stop crashing")
+
+    assert f"https://github.com/Test/bundle/commit/{fix})" in render(bundle, since, fix)
+
+
 def test_uninitialized_submodule_does_not_derail_pin_collection(tmp_path):
     # a deinitialized submodule leaves an empty directory whose git commands answer for
     # the superproject: `git ls-files --stage` there reports the gitlink itself as "./"
