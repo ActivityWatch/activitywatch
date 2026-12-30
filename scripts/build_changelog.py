@@ -511,6 +511,11 @@ def summary_repo(org: str, repo: Repo, filter_types: List[str]) -> str:
             return f"\n## 📦 {repo.name}" + notes
         return ""
 
+    # where the links go; the root repo is the one named on the command line
+    gh_org, gh_repo = org, repo.name
+    if all(p.parent for p in live):
+        gh_org, gh_repo = _github_repo(ranges[0][0], org, repo.name)
+
     bounded = [r for r in ranges if any(r[1])]
     if len(bounded) < len(ranges):
         # A parent that newly vendors this repo has no range of its own, and logging it
@@ -536,11 +541,6 @@ def summary_repo(org: str, repo: Repo, filter_types: List[str]) -> str:
             ranges = bounded
 
     out = f"\n## 📦 {repo.name}" + notes
-
-    # where the links go; the root repo is the one named on the command line
-    gh_org, gh_repo = org, repo.name
-    if all(p.parent for p in live):
-        gh_org, gh_repo = _github_repo(ranges[0][0], org, repo.name)
 
     feats = ""
     fixes = ""

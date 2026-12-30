@@ -300,6 +300,23 @@ def test_unresolvable_pointers_are_reported_not_silently_dropped(tmp_path):
     assert "Could not resolve" in out
 
 
+def test_newly_vendored_repo_without_a_checkout_of_its_base(tmp_path):
+    # server-rust adopts webui, and no checkout has the commit server still pins, so
+    # there is no range left to log once the history is bounded by it
+    webui = init(tmp_path, "webui")
+    tip = short(webui)
+    repo = changelog.Repo(name="webui")
+    repo.pointers.append(
+        changelog.Pointer(parent="server-rust", path=str(webui), commit_range=("", ""))
+    )
+    for parent, pin in (("server", "1111111"), ("server-rust", tip)):
+        repo.pins.append(changelog.Pin(parent=parent, path=str(webui), commit=pin))
+
+    assert "chore: initial commit" not in changelog.summary_repo(
+        "Test", repo, FILTER_TYPES
+    )
+
+
 def test_newly_vendored_pin_keeps_the_commits_only_it_has(tmp_path):
     # server bumps webui partway; server-rust adopts webui at a *later* commit, which
     # is the only place that commit ships from — it still belongs in the changelog
