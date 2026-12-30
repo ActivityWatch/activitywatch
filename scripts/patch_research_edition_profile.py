@@ -276,6 +276,28 @@ PROFILE_PATCHES_TAURI: List[Patch] = [
 
 # --- port -------------------------------------------------------------------
 
+# The watchers find the local server's API key in its config file, but only if
+# that server's port is the one they talk to. Without a port in the file, that
+# is this default.
+_AW_CLIENT_API_KEY_PORT_PATCHES = (
+    Patch(
+        "aw-client/aw_client/config.py",
+        '                _rust_config_dir(f"{_DEFAULT_APPNAME}-{profile}"), "config.toml"\n'
+        "            ),\n"
+        "            5600,\n",
+        '                _rust_config_dir(f"{_DEFAULT_APPNAME}-{profile}"), "config.toml"\n'
+        "            ),\n"
+        f"            {RESEARCH_PORT},\n",
+        "aw-client api-key lookup default port for a named profile (aw-server-rust)",
+    ),
+    Patch(
+        "aw-client/aw_client/config.py",
+        '    return [(path(f"{_DEFAULT_APPNAME}-{profile}"), "server", 5600)]\n',
+        f'    return [(path(f"{{_DEFAULT_APPNAME}}-{{profile}}"), "server", {RESEARCH_PORT})]\n',
+        "aw-client api-key lookup default port for a named profile (aw-server)",
+    ),
+)
+
 # Both bundles ship the aw-sync binary. It reads the port from the research
 # aw-server-rust config.toml, where the port line is commented out by default,
 # so its own fallback decides. With 5600, a participant who starts aw-sync
@@ -313,32 +335,18 @@ PORT_PATCHES_QT: List[Patch] = [
         f'port = "{RESEARCH_PORT}"\n',
         "aw-client default_config [server] port",
     ),
-    Patch(
-        "aw-client/aw_client/config.py",
-        '                _user_config_dir(f"{_DEFAULT_APPNAME}-{profile}"),\n'
-        '                "aw-server-rust",\n'
-        '                "config.toml",\n'
-        "            ),\n"
-        "            5600,\n",
-        '                _user_config_dir(f"{_DEFAULT_APPNAME}-{profile}"),\n'
-        '                "aw-server-rust",\n'
-        '                "config.toml",\n'
-        "            ),\n"
-        f"            {RESEARCH_PORT},\n",
-        "aw-client api-key lookup default port for a named profile",
-    ),
+    *_AW_CLIENT_API_KEY_PORT_PATCHES,
     Patch(
         "aw-qt/aw_qt/config.py",
-        # aw-qt reads this fallback in two places: `_read_server_port` (the
-        # tray/manager probe) and, since aw-qt#144, `dashboard_auth` (which
-        # compares a config file's port against the live one). Both must be
-        # the research port or the tray opens an unauthenticated dashboard
-        # against a server on 5667. The pinned aw-qt predates `dashboard_auth`
-        # and has one copy; the upstream tip has two, hence ``counts=(1, 2)``.
+        # aw-qt reads this fallback in three places: `_read_server_port` (the
+        # tray/manager probe), `dashboard_auth` and `server_api_key` (which
+        # compare a config file's port against the live one). All must be the
+        # research port, or the tray opens an unauthenticated dashboard and
+        # aw-awatcher gets no API key against a server on 5667.
         "default_port = 5666 if is_testing(profile) else 5600",
         f"default_port = 5666 if is_testing(profile) else {RESEARCH_PORT}",
-        "aw-qt port fallbacks (server-port read and dashboard auth)",
-        counts=(1, 2),
+        "aw-qt port fallbacks (server-port read, dashboard auth and awatcher's key)",
+        counts=(3,),
     ),
     Patch(
         "aw-qt/aw_qt/manager.py",
@@ -376,20 +384,7 @@ PORT_PATCHES_TAURI: List[Patch] = [
         f'port = "{RESEARCH_PORT}"\n',
         "aw-client default_config [server] port",
     ),
-    Patch(
-        "aw-client/aw_client/config.py",
-        '                _user_config_dir(f"{_DEFAULT_APPNAME}-{profile}"),\n'
-        '                "aw-server-rust",\n'
-        '                "config.toml",\n'
-        "            ),\n"
-        "            5600,\n",
-        '                _user_config_dir(f"{_DEFAULT_APPNAME}-{profile}"),\n'
-        '                "aw-server-rust",\n'
-        '                "config.toml",\n'
-        "            ),\n"
-        f"            {RESEARCH_PORT},\n",
-        "aw-client api-key lookup default port for a named profile",
-    ),
+    *_AW_CLIENT_API_KEY_PORT_PATCHES,
 ]
 
 # --- macOS bundle identity ----------------------------------------------------
