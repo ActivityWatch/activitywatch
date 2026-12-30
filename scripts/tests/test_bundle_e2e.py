@@ -2238,11 +2238,15 @@ def test_a_slow_start_fails_but_the_other_checks_still_run(tmp_path, monkeypatch
     args = e2e.parse_args(
         [str(tmp_path / "bundle"), "--app", "qt", "--port", str(port), "--duration", "1", "--interval", "0.5",
          "--restart-check", "--restart-settle", "0", "--restart-module-wait", "1", "--startup-limit", "-1",
+         "--check-activity-day",
          "--startup-timeout", "10", "--shutdown-timeout", "5", "--workdir", str(tmp_path / "work")]
     )
+    monkeypatch.setattr(e2e, "seed_activity_day", lambda base: None)
+    monkeypatch.setattr(e2e, "activity_day_check", lambda base, workdir: {"failures": []})
     report = e2e.run(args)
     assert report["passed"] is False
     assert [f for f in report["failures"] if f.startswith("server needed")], report
+    assert "activity_day" in report and "activity_day" in report["restart"], report
     assert report["restart"]["events_before"] == 3, report
     (slow,) = report["restart"]["failures"]
     assert slow.startswith("after a restart: server needed "), report

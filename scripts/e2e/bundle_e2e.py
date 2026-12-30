@@ -2397,7 +2397,8 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
             )
         else:
             report["server_up_after_s"] = round(time.monotonic() - start, 1)
-            failures.extend(slow_start(report["server_up_after_s"], args.startup_limit))  # type: ignore[arg-type]
+            slow = slow_start(report["server_up_after_s"], args.startup_limit)  # type: ignore[arg-type]
+            failures.extend(slow)
             report["info"] = info
             if info.get("testing") is not False:
                 failures.append(f"server reports testing={info.get('testing')!r}, expected false")
@@ -2450,7 +2451,7 @@ def _run(args: argparse.Namespace, backup: FileBackup) -> Dict[str, object]:
                     # after the initial AFK/window observation loop.
                     snapshot = persisted_events(base, sorted(get_json(f"{base}/buckets/")))
                     # Only real watcher events can satisfy the nonempty restart snapshot.
-                    if args.check_activity_day and not failures:
+                    if args.check_activity_day and failures == slow:
                         try:
                             seed_activity_day(base)
                         except (urllib.error.URLError, OSError, ValueError) as exc:
