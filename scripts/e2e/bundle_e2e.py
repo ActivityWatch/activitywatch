@@ -235,6 +235,35 @@ def _install_inno(installer: Path, dest: Path) -> None:
         raise SetupError(f"{installer.name}: installer exited {proc.returncode}; {tail or 'no install log'}")
 
 
+APT_KILL_AFTER_S = 10  # an apt that ignores TERM for this long gets KILL
+
+
+def _apt_install(package: Path, *options: str, limit: int, attempts: int = 1) -> None:
+    """Run `apt-get install` on `package`; start over after a stall until `attempts` are used up."""
+    sudo = [] if os.geteuid() == 0 else ["sudo", "-n"]
+    # `timeout` runs under sudo: a timeout here could only kill sudo, and apt
+    # would live on and keep the package lock.
+    cmd = [*sudo, "timeout", f"--kill-after={APT_KILL_AFTER_S}", str(limit), "apt-get", "install", *options, "-y", str(package.resolve())]
+    for attempt in range(1, attempts + 1):
+        started = time.monotonic()
+        # One stream, in order: on a stall, stdout has the line apt stopped at.
+        proc = subprocess.run(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"
+        )
+        if proc.returncode == 0:
+            return
+        step = " ".join(["apt-get install", *options])
+        tail = " | ".join([line for line in proc.stdout.splitlines() if line.strip()][-6:]) or "no output"
+        # 124: stopped with TERM. Killed (-9, or 137 through a shell or sudo): either
+        # `timeout` did it, whose KILL also hits itself, or the OOM killer did, sooner.
+        killed = proc.returncode in (137, -9)
+        if proc.returncode != 124 and not (killed and time.monotonic() - started >= limit):
+            raise SetupError(f"{package.name}: {step} exited {proc.returncode}; {tail}")
+        stalled = f"{package.name}: {step} timed out after {limit}s (attempt {attempt} of {attempts}); {tail}"
+        print(stalled, file=sys.stderr, flush=True)
+    raise SetupError(stalled)
+
+
 def _install_deb(package: Path, dest: Path) -> None:
     """`apt-get install` a .deb system-wide, then link its entry point under `dest`.
 
@@ -246,27 +275,13 @@ def _install_deb(package: Path, dest: Path) -> None:
         raise SetupError(f"{package.name}: .deb packages can only be installed on Debian/Ubuntu")
     if os.environ.get("AW_E2E_ALLOW_SYSTEM_INSTALL") != "1":
         raise SetupError(f"{package.name}: installing a .deb changes the host; set AW_E2E_ALLOW_SYSTEM_INSTALL=1 on a throwaway machine")
-    sudo = [] if os.geteuid() == 0 else ["sudo", "-n"]
     name = subprocess.run(
         ["dpkg-deb", "-f", str(package), "Package"], capture_output=True, text=True, check=True
     ).stdout.strip()
-    try:
-        proc = subprocess.run(
-            [*sudo, "apt-get", "install", "-y", str(package.resolve())],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=600,
-        )
-    except subprocess.TimeoutExpired as exc:
-        err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-        lines = [line for line in err.splitlines() if line.strip()]
-        tail = " | ".join(lines[-4:])
-        raise SetupError(
-            f"{package.name}: apt-get timed out after {exc.timeout:g}s; {tail or 'no stderr'}"
-        ) from exc
-    if proc.returncode != 0:
-        raise SetupError(f"{package.name}: apt-get exited {proc.returncode}; {' | '.join(proc.stderr.splitlines()[-4:])}")
+    # Mirrors stall now and then, so the download gets more than one try. The
+    # install itself gets one: a package that hangs there would hang for users.
+    _apt_install(package, "--download-only", limit=90, attempts=3)
+    _apt_install(package, limit=300)
     # Keep a payload copy for static checks (notably the research web UI
     # preset). Launch still uses the installed entry point and system modules.
     subprocess.run(["dpkg-deb", "--extract", str(package), str(dest / "payload")], check=True)
