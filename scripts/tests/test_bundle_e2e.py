@@ -2221,6 +2221,37 @@ def test_restart_check_reads_back_the_first_runs_events(tmp_path, monkeypatch, l
         assert report["passed"] is True, report
 
 
+def test_slow_start_names_the_time():
+    assert e2e.slow_start(20.0, 20) == []
+    assert e2e.slow_start(38.5, 20) == ["server needed 38.5s to answer, more than 20s"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="activity day requires a standard Linux profile")
+def test_a_slow_start_fails_but_the_other_checks_still_run(tmp_path, monkeypatch):
+    # The classic app on a Mac started in 3s the first time and in 38s after that.
+    entry = tmp_path / "bundle" / "activitywatch" / "aw-qt"
+    entry.parent.mkdir(parents=True)
+    entry.write_text(f"#!{sys.executable}\n{FAKE_SERVER}")
+    entry.chmod(0o755)
+    port = _free_port()
+    monkeypatch.setenv("FAKE_AW_PORT", str(port))
+    args = e2e.parse_args(
+        [str(tmp_path / "bundle"), "--app", "qt", "--port", str(port), "--duration", "1", "--interval", "0.5",
+         "--restart-check", "--restart-settle", "0", "--restart-module-wait", "1", "--startup-limit", "-1",
+         "--check-activity-day",
+         "--startup-timeout", "10", "--shutdown-timeout", "5", "--workdir", str(tmp_path / "work")]
+    )
+    monkeypatch.setattr(e2e, "seed_activity_day", lambda base: None)
+    monkeypatch.setattr(e2e, "activity_day_check", lambda base, workdir: {"failures": []})
+    report = e2e.run(args)
+    assert report["passed"] is False
+    assert [f for f in report["failures"] if f.startswith("server needed")], report
+    assert "activity_day" in report and "activity_day" in report["restart"], report
+    assert report["restart"]["events_before"] == 3, report
+    (slow,) = report["restart"]["failures"]
+    assert slow.startswith("after a restart: server needed "), report
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="script entry point")
 def test_restart_with_surviving_children_reports_one_failure(tmp_path, monkeypatch):
     entry = tmp_path / "bundle" / "activitywatch" / "aw-qt"

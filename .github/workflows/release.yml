@@ -2108,6 +2108,12 @@ jobs:
           Xvfb :99 -screen 0 1280x800x24 +extension MIT-SCREEN-SAVER > /tmp/xvfb.log 2>&1 &
           sleep 2
           DISPLAY=:99 openbox > /tmp/openbox.log 2>&1 &
+          # Desktops tell their service manager which display they are on. Without
+          # it xdg-desktop-portal, which the Tauri .deb brings along, can't start
+          # its GTK part, and the app waits 25s for its settings.
+          # If that fails, the app is only slow, which the start limit reports.
+          DISPLAY=:99 dbus-update-activation-environment --systemd DISPLAY ||
+            echo "::warning::could not tell systemd the display"
           # aw-qt needs an XEmbed tray host, not just a window manager. Without
           # one it opens a modal Systray error instead of initializing the tray.
           sudo apt-get install -y stalonetray
