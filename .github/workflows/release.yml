@@ -1163,9 +1163,6 @@ jobs:
       # AppImage tools (linuxdeploy/appimagetool) are themselves AppImages;
       # FUSE is unavailable inside Docker containers, so use extract-and-run.
       APPIMAGE_EXTRACT_AND_RUN: 1
-      # aw-sync enables openssl/vendored on Linux and tries to build OpenSSL
-      # from source; use the container's system openssl-devel instead.
-      OPENSSL_NO_VENDOR: 1
     defaults:
       run:
         shell: bash
@@ -1342,7 +1339,6 @@ jobs:
             libxcb-devel \
             libxkbcommon-devel \
             xcb-util-cursor \
-            openssl-devel \
             kernel-headers \
             gcc \
             gcc-c++ \
