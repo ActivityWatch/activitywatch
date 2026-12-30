@@ -170,7 +170,8 @@ def test_recovery_survives_a_server_that_is_still_coming_back(monkeypatch):
     assert faults.check_recovery("http://x", "title", 5)["failures"] == []
 
 
-def test_tauri_starts_as_a_later_login(tmp_path):
+def test_tauri_starts_as_a_later_login(tmp_path, monkeypatch):
+    monkeypatch.setattr(faults.sys, "platform", "linux")
     faults.write_login_config(tmp_path, "qt", 5600)
     assert list(tmp_path.iterdir()) == []
     faults.write_login_config(tmp_path, "tauri", 5600)

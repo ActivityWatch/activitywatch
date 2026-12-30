@@ -18,6 +18,27 @@ cost = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(cost)
 
 
+@pytest.mark.parametrize(
+    "platform,relative",
+    [
+        ("linux", "home/.config/activitywatch/aw-tauri/config.toml"),
+        ("darwin", "home/Library/Application Support/activitywatch/aw-tauri/config.toml"),
+        ("win32", "real-local/activitywatch/aw-tauri/config.toml"),
+    ],
+)
+def test_login_config_uses_the_bundled_tauri_platform_root(tmp_path, monkeypatch, platform, relative):
+    monkeypatch.setattr(cost.faults.sys, "platform", platform)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "real-local"))
+    home = tmp_path / "home"
+    home.mkdir()
+    cost.faults.write_login_config(home, "qt", 5678)
+    assert list(home.iterdir()) == []
+    assert not (tmp_path / "real-local").exists()
+    cost.faults.write_login_config(home, "tauri", 5678)
+    assert (tmp_path / relative).read_text() == "port = 5678\ndiscovery_paths = []\n"
+    assert list(tmp_path.rglob("config.toml")) == [tmp_path / relative]
+
+
 def check(second, third, whole=0, limit=100, web_views=0):
     server = {"pass 2": second, "pass 3": third, cost.WHOLE: whole}
     return cost.check(server, {step: mb + web_views for step, mb in server.items()}, limit)

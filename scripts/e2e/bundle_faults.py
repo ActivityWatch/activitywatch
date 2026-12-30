@@ -319,7 +319,14 @@ def write_login_config(home: Path, app: str, port: int) -> None:
     the desktop is not empty. Afterwards it starts hidden in the tray.
     """
     if app == "tauri":
-        config = home / ".config" / "activitywatch" / "aw-tauri" / "config.toml"
+        if sys.platform == "win32":
+            # The bundle uses the real known folder, not isolated_env's redirected one.
+            root = Path(os.environ["LOCALAPPDATA"])
+        elif sys.platform == "darwin":
+            root = home / "Library" / "Application Support"
+        else:
+            root = home / ".config"
+        config = root / "activitywatch" / "aw-tauri" / "config.toml"
         config.parent.mkdir(parents=True, exist_ok=True)
         config.write_text(f"port = {port}\ndiscovery_paths = []\n", encoding="utf-8")
 
