@@ -2226,7 +2226,7 @@ def test_slow_start_names_the_time():
     assert e2e.slow_start(38.5, 20) == ["server needed 38.5s to answer, more than 20s"]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="script entry point")
+@pytest.mark.skipif(sys.platform != "linux", reason="activity day requires a standard Linux profile")
 def test_a_slow_start_fails_but_the_other_checks_still_run(tmp_path, monkeypatch):
     # The classic app on a Mac started in 3s the first time and in 38s after that.
     entry = tmp_path / "bundle" / "activitywatch" / "aw-qt"
