@@ -140,6 +140,55 @@ pointer_to_commit() {
     if in_skip "$1" || held "$1"; then git rev-parse "HEAD:$1"; else target_sha "$1"; fi
 }
 
+# webui_unknown: 0 if a --dry-run can't tell which aw-webui the bundle would get,
+# because step 1 would first commit a new pointer in one of the three.
+webui_unknown() {
+    local m
+    for m in aw-server aw-server-rust aw-tauri; do
+        case " $DRY_NESTED " in *" $m "*) return 0 ;; esac
+    done
+    return 1
+}
+
+# same_webui: 0 if aw-server, aw-server-rust and aw-tauri have the same aw-webui
+# at the pointers the bundle commit will contain. Each builds its own copy, and a
+# skipped, held or declined one stays behind while the others move.
+# One that is skipped in a fresh clone has no checkout to read. Its pointer stays, so
+# the others then have to keep the aw-webui they have in the bundle now.
+same_webui() {
+    local m at webui now first="" same=0 unread=""
+    for m in aw-server aw-server-rust aw-tauri; do
+        [ -e "$m/.git" ] || unread="$unread $m"
+    done
+    for m in aw-server aw-server-rust aw-tauri; do
+        case " $unread " in *" $m "*) echo "  $m: no checkout, keeps its aw-webui"; continue ;; esac
+        # Without an aligned lock step 4 leaves the server and Tauri pointers alone.
+        if [ "$LOCK_ALIGNED" != 1 ] && [ "$m" != aw-server ]; then at=$(git rev-parse "HEAD:$m")
+        else at=$(pointer_to_commit "$m"); fi
+        webui=$(git -C "$m" rev-parse -q --verify "$at:aw-webui") || webui=none
+        echo "  $m: aw-webui @ ${webui:0:7}"
+        [ -n "$first" ] || first=$webui
+        if [ "$webui" = none ] || [ "$webui" != "$first" ]; then same=1; fi
+        if [ -n "$unread" ]; then
+            now=$(git -C "$m" rev-parse -q --verify "$(git rev-parse "HEAD:$m"):aw-webui") || now=none
+            [ "$webui" = "$now" ] || same=1
+        fi
+    done
+    return "$same"
+}
+
+# webui_elsewhere: 0 if the aw-webui checkout in one of the three is not at the
+# pointer its parent has: --skip aw-tauri/aw-webui, or local changes in it, leave
+# it behind when the parent moves.
+webui_elsewhere() {
+    local m
+    for m in aw-server aw-server-rust aw-tauri; do
+        [ -e "$m/aw-webui/.git" ] || continue
+        [ "$(git -C "$m/aw-webui" rev-parse HEAD)" = "$(git -C "$m" rev-parse HEAD:aw-webui)" ] || return 0
+    done
+    return 1
+}
+
 # Repos that would have received a pointer commit earlier in a --dry-run.
 # origin/master has not moved for them, but the preview must carry the
 # hypothetical commit upwards (media -> aw-webui -> aw-server -> bundle).
@@ -383,6 +432,9 @@ for parent in $DIRECT; do
     bump_nested "$parent"
 done
 [ -n "$NESTED_PARENTS" ] || echo "  (no direct submodule carries nested submodules)"
+# Under --dry-run: the repos whose nested pointers would move. Step 3 adds aw-tauri
+# to DRY_BUMPED for a new lock too, which leaves its aw-webui alone.
+DRY_NESTED=$DRY_BUMPED
 
 # ---------------------------------------------------------------- 2. direct submodules
 
@@ -496,14 +548,25 @@ fi
 # ---------------------------------------------------------------- 4. bundle
 
 step "4/4 bundle: align, validate, commit"
+WEBUI_ALIGNED=1
+if webui_unknown; then
+    echo "  [dry-run] would compare aw-webui in aw-server, aw-server-rust and aw-tauri after the nested bumps, and leave all three out of the commit if they differ"
+elif ! same_webui; then
+    WEBUI_ALIGNED=0
+    warn "aw-server, aw-server-rust and aw-tauri would not have the same aw-webui; leaving all three pointers out of this commit"
+fi
 VERSION=""
 if [ "$SERVER_SHA" != none ]; then
     VERSION=$(git -C aw-server-rust show "$SERVER_SHA:aw-server/Cargo.toml" | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
 fi
-if [ "$LOCK_ALIGNED" = 1 ] && [ "$PAIR_FIXED" = 1 ]; then
+if [ "$LOCK_ALIGNED" = 1 ] && [ "$WEBUI_ALIGNED" != 1 ]; then
+    echo "  check_tauri_server.py skipped: it would fail on the different aw-webui commits"
+elif [ "$LOCK_ALIGNED" = 1 ] && { [ "$PAIR_FIXED" = 1 ] || in_skip aw-server || held aw-server; }; then
     # The checker reads (and --sync moves) the checkouts, which are not the
-    # pointers being committed here; the lock was verified at those above.
+    # pointers being committed here; the lock and aw-webui were compared at those above.
     echo "  check_tauri_server.py skipped: verified at the gitlinks instead (aw-server-rust $VERSION @ ${SERVER_SHA:0:7})"
+elif [ "$LOCK_ALIGNED" = 1 ] && [ "$DRY" != 1 ] && webui_elsewhere; then
+    echo "  check_tauri_server.py skipped: an aw-webui checkout is not at its parent's pointer, and the pointers were compared above"
 elif [ "$LOCK_ALIGNED" = 1 ]; then
     if [ "$DRY" = 1 ]; then
         echo "  [dry-run] would run: check_tauri_server.py --sync && check_tauri_server.py $VERSION"
@@ -525,6 +588,8 @@ for m in $DIRECT; do
     # Unaligned: neither pointer may move alone — a new aw-tauri whose lock
     # pins a different server revision fails check_tauri_server.py in CI.
     if [ "$LOCK_ALIGNED" != 1 ]; then case "$m" in aw-server-rust|aw-tauri) continue ;; esac; fi
+    # Likewise for the web interface: the three move together or not at all.
+    if [ "$WEBUI_ALIGNED" != 1 ]; then case "$m" in aw-server|aw-server-rust|aw-tauri) continue ;; esac; fi
     pointer_changed . "$m" && CHANGED="$CHANGED $m"
 done
 if [ -z "$CHANGED" ]; then
