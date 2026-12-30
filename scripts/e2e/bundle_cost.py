@@ -183,7 +183,7 @@ def ask_for_all(base: str, days: Sequence[datetime], deadline: float = math.inf)
         body = request(f"{base}/query/", {"query": DAY_QUERY.splitlines(), "timeperiods": [period]}, WHOLE_TIMEOUT)
     except ServerFailed as e:
         cause = getattr(e.__cause__, "reason", e.__cause__)
-        if isinstance(cause, TimeoutError):  # a slow machine, not too much memory
+        if isinstance(cause, TimeoutError):  # measure() checks memory before treating this as unmeasured
             raise e2e.SetupError(f"the whole period took more than {WHOLE_TIMEOUT} s") from e
         raise
     seconds = time.monotonic() - start
@@ -402,6 +402,16 @@ def measure(base: str, root: int, app: str, home: Path, args: argparse.Namespace
         server = {step: server_mb(processes, app) for step, processes in steps.items()}
         limited = {step: limited_mb(processes, app) for step, processes in steps.items()}
         failures = check(server, limited, limit_mb)
+        if WHOLE not in steps:
+            # The query may still hold memory after the client gives up. Read
+            # the processes directly: /info could wait behind that same query.
+            try:
+                current = limited_mb(usage(root), app)
+            except Exception:
+                pass  # keep the original error and any already measured failure
+            else:
+                if current > limit_mb:
+                    failures.append(f"{current:.0f} MB in use during {WHOLE}, more than {limit_mb:.0f} MB")
         if failures:
             raise ServerFailed("; ".join(failures)) from None
         raise

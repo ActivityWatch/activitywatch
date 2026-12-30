@@ -245,6 +245,55 @@ def test_a_late_timeout_preserves_measured_memory_failures(monkeypatch, tmp_path
         cost.measure("http://unused", 1, "qt", tmp_path, args)
 
 
+@pytest.mark.parametrize("app", ["qt", "tauri"])
+@pytest.mark.parametrize("memory,expected", [(600, 1), (50, 2), (None, 2)])
+@pytest.mark.parametrize("timeout_query", [1, 2])
+def test_whole_period_timeout_checks_current_memory(monkeypatch, tmp_path, app, memory, expected, timeout_query):
+    # Use the workflow's CLI through main(), and the real HTTP timeout path in
+    # ask_for_all(): earlier passes fit, but the unanswered query holds memory.
+    with socket.socket() as silent:
+        silent.bind(("127.0.0.1", 0))
+        silent.listen()
+        base = f"http://127.0.0.1:{silent.getsockname()[1]}"
+        request = cost.request
+        queries = 0
+
+        def answer(url, *args, **kwargs):
+            nonlocal queries
+            if not url.endswith("/query/"):
+                return b"{}"
+            queries += 1
+            return request(url, *args, **kwargs) if queries == timeout_query else b'[{"events": [1]}]'
+
+        monkeypatch.setattr(cost, "WHOLE_TIMEOUT", 0.1)
+        monkeypatch.setattr(cost, "request", answer)
+        monkeypatch.setattr(cost, "load", lambda *a: 1.0)
+        monkeypatch.setattr(cost, "database_mb", lambda *a: 10.0)
+        monkeypatch.setattr(cost, "ask_for_days", lambda *a: {"median_s": 0.1})
+        monkeypatch.setattr(cost, "open_activity_page", lambda *a: "ok")
+        readings = iter([50] * 5 + [memory])  # start, loaded, passes 1-3, timeout
+        name = "aw-tauri" if app == "tauri" else "aw-server"
+
+        def usage(root):
+            mb = next(readings)
+            if mb is None:
+                raise OSError("process sampling failed")
+            return {name: {"mb": mb, "peak_mb": 600, "cpu_s": 1}}
+
+        monkeypatch.setattr(cost, "usage", usage)
+        monkeypatch.setattr(cost, "run_bundle", lambda artifact, workdir, args: cost.measure(base, 1, app, tmp_path, args))
+        out = tmp_path / "cost-new.json"
+        code = cost.main(["new.zip", "--app", app, "--compare-to", str(tmp_path / "cost-last-release.json"),
+                          "--workdir", str(tmp_path / "cost-new"), "--report", str(out)])
+        report = json.loads(out.read_text())
+        assert code == expected, report
+        assert queries == timeout_query
+        if expected == 1:
+            assert "600 MB" in report["failures"][0] and "whole period" in report["failures"][0]
+        else:
+            assert "whole period took more than" in report["setup_error"]
+
+
 def test_a_slow_run_gives_up_before_the_job_does():
     days = cost.past_days(1)
     for step in (cost.ask_for_days, cost.ask_for_all, lambda *args: cost.load(*args[:2], 1, args[2])):
