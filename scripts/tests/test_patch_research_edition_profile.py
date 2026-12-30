@@ -22,11 +22,11 @@ SPEC.loader.exec_module(patcher)
 
 
 def make_fixture_root(tmp_path: Path, target: str) -> Path:
-    """Build a synthetic tree containing exactly one occurrence of every ``old``.
+    """Build a synthetic tree containing every ``old`` as often as the patch expects.
 
     Patches for the same path are concatenated in table order, each preceded
-    by a filler line, so every target string appears exactly once per file --
-    the precondition ``apply_patches`` requires to succeed.
+    by a filler line, so every target string appears exactly once per file (or
+    ``counts`` times) -- the precondition ``apply_patches`` requires to succeed.
     """
     by_path: "dict[str, list[patcher.Patch]]" = {}
     for patch in patcher.TARGETS[target]:
@@ -35,7 +35,7 @@ def make_fixture_root(tmp_path: Path, target: str) -> Path:
     for rel_path, patches in by_path.items():
         file_path = tmp_path / rel_path
         file_path.parent.mkdir(parents=True, exist_ok=True)
-        content = "".join(f"# filler\n{p.old}" for p in patches)
+        content = "".join(f"# filler\n{p.old}\n" * p.counts[0] for p in patches)
         file_path.write_text(content, encoding="utf-8")
 
     return tmp_path
@@ -123,39 +123,38 @@ def test_patch_type_hints_resolve():
     assert get_type_hints(patcher.Patch)["counts"] == tuple[int, ...]
 
 
-@pytest.mark.parametrize("copies", [1, 2])
-def test_declared_multi_site_patch_rewrites_every_copy(tmp_path: Path, copies: int):
+def _aw_qt_port_fallbacks(tmp_path: Path, copies: int):
     rel = "aw-qt/aw_qt/config.py"
     file_path = tmp_path / rel
     file_path.parent.mkdir(parents=True)
     file_path.write_text(
         "".join(
             f"{' ' * indent}default_port = 5666 if is_testing(profile) else 5600\n"
-            for indent in (4, 12)[:copies]
+            for indent in (4, 12, 4, 4)[:copies]
         ),
         encoding="utf-8",
     )
-    patch = next(p for p in patcher.PORT_PATCHES_QT if p.path == rel)
+    return file_path, next(p for p in patcher.PORT_PATCHES_QT if p.path == rel)
+
+
+def test_declared_multi_site_patch_rewrites_every_copy(tmp_path: Path):
+    file_path, patch = _aw_qt_port_fallbacks(tmp_path, 3)
 
     applied = patcher.apply_patches(tmp_path, [patch], check=False)
 
-    assert applied == [f"{rel}: {patch.why}"]
+    assert applied == [f"{patch.path}: {patch.why}"]
     text = file_path.read_text(encoding="utf-8")
     assert "else 5600" not in text
-    assert text.count("else 5667") == copies
+    assert text.count("else 5667") == 3
 
 
-def test_declared_multi_site_patch_fails_closed_on_a_third_copy(tmp_path: Path):
-    rel = "aw-qt/aw_qt/config.py"
-    file_path = tmp_path / rel
-    file_path.parent.mkdir(parents=True)
-    file_path.write_text(
-        "default_port = 5666 if is_testing(profile) else 5600\n" * 3,
-        encoding="utf-8",
-    )
-    patch = next(p for p in patcher.PORT_PATCHES_QT if p.path == rel)
+@pytest.mark.parametrize("copies", [2, 4])
+def test_declared_multi_site_patch_fails_closed_on_another_count(
+    tmp_path: Path, copies: int
+):
+    _, patch = _aw_qt_port_fallbacks(tmp_path, copies)
 
-    with pytest.raises(patcher.PatchError, match="found 3"):
+    with pytest.raises(patcher.PatchError, match=f"found {copies}"):
         patcher.apply_patches(tmp_path, [patch], check=False)
 
 
