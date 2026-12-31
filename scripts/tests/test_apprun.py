@@ -251,16 +251,20 @@ def test_copy_cleanup_uses_a_writable_file_lock(app, change):
         (old_root / "data").unlink()
     bin_dir = app.tmp / "bin"
     bin_dir.mkdir()
-    # Model NFS flock's fcntl emulation: exclusive locks need a writable fd.
+    # Model NFS flock's fcntl emulation: shared locks need read access,
+    # and exclusive locks need write access.
     # The real launcher still takes real flock locks on the accepted path.
     app.program(bin_dir / "flock", f'''#!{sys.executable}
 import fcntl
 import os
 import stat
 import sys
+fd = int(sys.argv[-1])
+mode = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
+if "-s" in sys.argv and mode == os.O_WRONLY:
+    sys.exit(1)
 if "-n" in sys.argv:
-    fd = int(sys.argv[-1])
-    if stat.S_ISDIR(os.fstat(fd).st_mode) or fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY:
+    if stat.S_ISDIR(os.fstat(fd).st_mode) or mode == os.O_RDONLY:
         sys.exit(1)
 os.execv({shutil.which("flock")!r}, ["flock", *sys.argv[1:]])
 ''')

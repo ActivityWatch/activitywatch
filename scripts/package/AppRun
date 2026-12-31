@@ -106,7 +106,7 @@ find_copy() {
     fi
     # Reject an image whose program was not packaged as executable.
     [ -x "$copy/squashfs-root/aw-qt" ] || return 1
-    exec 8>"$copy/.lock"
+    exec 8<>"$copy/.lock"
     flock -s 8
 }
 
