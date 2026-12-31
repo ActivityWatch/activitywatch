@@ -1,0 +1,84 @@
+#!/bin/sh
+# Starts aw-qt from a copy of the AppImage on disk instead of its FUSE mount.
+#
+# An AppImage's files are served by a normal process, its runtime. To suspend, the
+# kernel freezes all processes. If it freezes the runtime first, one of ours that
+# needs a page from the mount waits for an answer that can't come, in a state that
+# can't be frozen. After 20 seconds the kernel gives up and the computer stays awake
+# (ActivityWatch/activitywatch#1207). aw-tauri does the same in appimage_copy.rs.
+
+here="$(dirname "$(readlink -f "$0")")"
+
+# Number and size of the files in directory $1. A copy that a cleaner went through differs.
+size_of() {
+    (cd "$1" 2>/dev/null && find . -type f -exec wc -c {} +) |
+        awk '$2 != "total" { files++; bytes += $1 } END { printf "%d %.0f\n", files, bytes }'
+}
+
+is_complete() {
+    [ -s "$1/complete" ] && [ "$(cat "$1/complete")" = "$(size_of "$1/squashfs-root")" ]
+}
+
+# Removes copy $1 unless a program runs from it.
+remove_if_unused() {
+    # shellcheck disable=SC2094 # locks the directory, reads nothing
+    (flock -n 8 && rm -rf "$1") 8<"$1"
+}
+
+unpack() {
+    rm -rf "$copies/unfinished"
+    mkdir "$copies/unfinished" &&
+        (cd "$copies/unfinished" && "$APPIMAGE" --appimage-extract) >/dev/null </dev/null &&
+        [ -e "$copies/unfinished/squashfs-root/aw-qt" ] &&
+        size_of "$copies/unfinished/squashfs-root" >"$copies/unfinished/complete" &&
+        # After a power cut, a file can have its length but not its content.
+        { sync -f "$copies/unfinished" 2>/dev/null || sync; } &&
+        mv "$copies/unfinished" "$1" && return
+    rm -rf "$copies/unfinished"
+    return 1
+}
+
+# Sets $copy to the unpacked image, which is created if it isn't there.
+# Descriptor 8 then holds a lock on it, which aw-qt keeps for as long as it runs.
+find_copy() {
+    command -v flock >/dev/null || { echo "flock is not installed" >&2; return 1; }
+    [ -n "${XDG_CACHE_HOME:-$HOME}" ] || return 1
+    copies="${XDG_CACHE_HOME:-$HOME/.cache}/activitywatch/aw-qt/appimage"
+    # Another name for every version of the file, also when it is replaced in place.
+    name="$(stat -L -c %s-%Y "$APPIMAGE")" && mkdir -p "$copies" || return 1
+    copy="$copies/$name"
+    # Two login entries can start us twice at the same moment. The second one waits.
+    { true 9>"$copies/lock"; } 2>/dev/null || return 1
+    exec 9>"$copies/lock"
+    flock 9 || return 1
+    for old in "$copies"/*/; do
+        old="${old%/}"
+        [ ! -d "$old" ] || [ "$old" = "$copy" ] || remove_if_unused "$old"
+    done
+    if ! is_complete "$copy"; then
+        if [ -d "$copy" ]; then
+            remove_if_unused "$copy" || { echo "the copy on disk is damaged and in use" >&2; return 1; }
+        fi
+        unpack "$copy" || return 1
+    fi
+    # False if the cache directory is on a file system that forbids programs.
+    [ -x "$copy/squashfs-root/aw-qt" ] || return 1
+    exec 8<"$copy"
+    flock -s 8
+}
+
+case "$here" in
+*/.mount_*)
+    if [ -n "$APPIMAGE" ]; then
+        if find_copy; then
+            here="$copy/squashfs-root"
+            export APPDIR="$here"
+        else
+            echo "ActivityWatch keeps running from the AppImage's mount, which can prevent the computer from suspending." >&2
+        fi
+        exec 9>&-
+    fi
+    ;;
+esac
+
+exec "$here/aw-qt" "$@"

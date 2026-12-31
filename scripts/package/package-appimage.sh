@@ -43,9 +43,7 @@ fetch_verified "$LINUXDEPLOY_URL" "linuxdeploy-x86_64.AppImage" "$LINUXDEPLOY_SH
 fetch_verified "$APPIMAGETOOL_URL" "appimagetool-x86_64.AppImage" "$APPIMAGETOOL_SHA256"
 
 # create AppRun
-echo '#!/bin/sh
-DIR="$(dirname "$(readlink -f "${0}")")"
-exec "${DIR}"/aw-qt "$@"' > activitywatch/AppRun
+cp "$(dirname "$0")/AppRun" activitywatch/AppRun
 chmod a+x ./activitywatch/AppRun
 
 # build appimage

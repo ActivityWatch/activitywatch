@@ -1,0 +1,178 @@
+"""Tests for scripts/package/AppRun, which starts aw-qt from a copy of the AppImage on disk (#1207).
+
+A shell script stands in for the AppImage, so no FUSE is needed.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+APPRUN = Path(__file__).resolve().parents[1] / "package" / "AppRun"
+
+pytestmark = pytest.mark.skipif(
+    not sys.platform.startswith("linux") or shutil.which("flock") is None, reason="needs Linux and flock"
+)
+
+# Prints where it runs from. With WAIT set it then stays, as the real program does.
+AW_QT = """#!/bin/sh
+echo "$0|$APPDIR|$PWD|$*"
+[ -z "$WAIT" ] || exec sleep "$WAIT"
+"""
+IMAGE = f"""#!/bin/sh
+[ "$1" = --appimage-extract ] || exit 9
+echo run >> "$0.runs"
+mkdir squashfs-root
+echo data > squashfs-root/data
+cat > squashfs-root/aw-qt <<'EOF'
+{AW_QT}EOF
+chmod +x squashfs-root/aw-qt
+"""
+
+
+@pytest.fixture(params=["dash", "bash", "busybox"])
+def app(request, tmp_path):
+    if shutil.which(request.param) is None:
+        pytest.skip(f"{request.param} is not installed")
+    return App(tmp_path, [request.param, "sh"] if request.param == "busybox" else [request.param])
+
+
+class App:
+    def __init__(self, tmp: Path, shell: list[str]):
+        self.tmp, self.shell = tmp, shell
+        self.mount = tmp / ".mount_actiAB"
+        self.mount.mkdir()
+        shutil.copy(APPRUN, self.mount / "AppRun")
+        self.program(self.mount / "aw-qt", AW_QT)
+        self.image = tmp / "aw 1.AppImage"
+        self.program(self.image, IMAGE)
+        self.copies = tmp / "cache" / "activitywatch" / "aw-qt" / "appimage"
+
+    @staticmethod
+    def program(path: Path, text: str) -> None:
+        path.write_text(text)
+        path.chmod(0o755)
+
+    def start(self, *args: str, **env: str) -> subprocess.Popen[str]:
+        env = {**os.environ, "APPIMAGE": str(self.image), "XDG_CACHE_HOME": str(self.tmp / "cache"), **env}
+        return subprocess.Popen(
+            [*self.shell, str(self.mount / "AppRun"), *args],
+            env=env, cwd=self.tmp, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+
+    def run(self, *args: str, **env: str) -> tuple[list[str], str]:
+        out, err = self.start(*args, **env).communicate(timeout=20)
+        return out.strip().split("|"), err
+
+    def names(self) -> list[str]:
+        return sorted(p.name for p in self.copies.iterdir() if p.name != "lock")
+
+    def unpacked(self) -> int:
+        return len(Path(f"{self.image}.runs").read_text().splitlines())
+
+
+def root(app: App) -> Path:
+    [name] = app.names()
+    return app.copies / name / "squashfs-root"
+
+
+def test_runs_from_the_copy_and_unpacks_once(app):
+    first, err = app.run("--flag", "two words")
+    assert first == [f"{root(app)}/aw-qt", str(root(app)), str(app.tmp), "--flag two words"]
+    assert err == ""
+    assert app.run()[0][0] == first[0]
+    assert app.unpacked() == 1
+
+
+def test_starts_at_the_same_moment_share_one_copy(app):
+    starts = [app.start() for _ in range(4)]
+    outputs = [p.communicate(timeout=20)[0] for p in starts]
+    assert {o.split("|")[0] for o in outputs} == {f"{root(app)}/aw-qt"}
+    assert app.unpacked() == 1
+
+
+@pytest.mark.parametrize("damage", [Path.unlink, lambda p: p.write_text("")])
+def test_a_damaged_copy_is_replaced(app, damage):
+    app.run()
+    data = root(app) / "data"
+    damage(data)
+    assert app.run()[1] == ""
+    assert data.read_text() == "data\n"
+    assert app.unpacked() == 2
+
+
+def test_an_update_keeps_the_old_copy_while_it_is_in_use(app):
+    old = app.start(WAIT="60")
+    assert old.stdout.readline()
+    old_root = root(app)
+    app.program(app.image, IMAGE + "# 2\n")
+    app.run()
+    try:
+        assert old_root.exists(), "removed the copy of a running program"
+        assert len(app.names()) == 2
+    finally:
+        old.kill()
+        old.wait()
+    app.run()
+    assert not old_root.exists()
+    assert len(app.names()) == 1
+
+
+def test_a_damaged_copy_in_use_is_left_alone(app):
+    running = app.start(WAIT="60")
+    assert running.stdout.readline()
+    (root(app) / "data").unlink()
+    try:
+        out, err = app.run()
+    finally:
+        running.kill()
+        running.wait()
+    assert out[0] == f"{app.mount}/aw-qt"
+    assert "damaged and in use" in err
+
+
+def test_an_interrupted_unpack_does_not_stop_the_next_one(app):
+    (app.copies / "unfinished" / "squashfs-root").mkdir(parents=True)
+    app.run()
+    assert root(app).exists()
+
+
+@pytest.mark.parametrize("image", ["#!/bin/sh\nmkdir squashfs-root; exit 1\n", "#!/bin/sh\nmkdir squashfs-root\n"])
+def test_a_failed_unpack_runs_from_the_mount(app, image):
+    app.program(app.image, image)
+    out, err = app.run("--flag")
+    assert (out[0], out[3]) == (f"{app.mount}/aw-qt", "--flag")
+    assert "keeps running from the AppImage's mount" in err
+    assert app.names() == []
+
+
+def test_an_unusable_cache_directory_runs_from_the_mount(app):
+    (app.tmp / "cache").write_text("a file")
+    out, err = app.run()
+    assert out[0] == f"{app.mount}/aw-qt"
+    assert "keeps running from the AppImage's mount" in err
+
+
+def test_outside_a_mount_nothing_is_unpacked(app):
+    """--appimage-extract, APPIMAGE_EXTRACT_AND_RUN=1: the files are on disk already."""
+    app.mount = app.mount.rename(app.tmp / "squashfs-root")
+    assert app.run()[0][0] == f"{app.mount}/aw-qt"
+    assert not app.copies.exists()
+
+
+def test_a_running_program_does_not_block_the_next_start(app):
+    running = app.start(WAIT="60")
+    assert running.stdout.readline()
+    began = time.monotonic()
+    try:
+        assert app.run()[1] == ""
+    finally:
+        running.kill()
+        running.wait()
+    assert time.monotonic() - began < 10

@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shutil
 import stat
 import subprocess
 import zipfile
@@ -19,6 +20,7 @@ import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 PACKAGE_APPIMAGE = SCRIPTS / "package" / "package-appimage.sh"
+APPRUN = SCRIPTS / "package" / "AppRun"
 
 FAKE_LINUXDEPLOY = (
     "#!/bin/bash\n"
@@ -172,6 +174,7 @@ def _script_with_fixture_hashes(tmp_path: Path) -> Path:
     )
     copy = tmp_path / "package-appimage.sh"
     _write_lf(copy, patched, executable=True)
+    shutil.copy(APPRUN, tmp_path)
     return copy
 
 
@@ -253,6 +256,7 @@ def test_appimagetool_checksum_mismatch_aborts_before_execution(tmp_path: Path) 
     ld_sha = hashlib.sha256(FAKE_LINUXDEPLOY.encode("utf-8")).hexdigest()
     copy = tmp_path / "package-appimage.sh"
     _write_lf(copy, text.replace(hashes["LINUXDEPLOY_SHA256"], ld_sha), executable=True)
+    shutil.copy(APPRUN, tmp_path)
 
     res, work, log_dir = _run_script(tmp_path, script=copy)
     assert res.returncode != 0
@@ -285,7 +289,8 @@ def test_verified_downloads_build_appimage(
 
     apprun = work / "activitywatch" / "AppRun"
     assert apprun.is_file()
-    assert 'exec "${DIR}"/aw-qt "$@"' in apprun.read_text(encoding="utf-8")
+    assert apprun.read_bytes() == APPRUN.read_bytes()
+    assert os.access(apprun, os.X_OK)
 
     out = work / "dist" / expected_name
     assert out.is_file()
