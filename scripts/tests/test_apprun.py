@@ -179,11 +179,11 @@ time.sleep(60)
     parent = app.start()
     child_pid = int(parent.stdout.readline())
     try:
-        assert Path(f"/proc/{parent.pid}/fd/8").resolve() == old_root.parent.resolve()
+        assert Path(f"/proc/{parent.pid}/fd/8").resolve() == (old_root.parent / ".lock").resolve()
         assert not Path(f"/proc/{child_pid}/fd/8").exists()
         parent.kill()
         parent.wait()
-        fd = os.open(old_root.parent, os.O_RDONLY)
+        fd = os.open(old_root.parent / ".lock", os.O_WRONLY)
         try:
             # The old lock really is free: only the process scan can retain it.
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -237,6 +237,41 @@ exec "{shutil.which("flock")}" "$@"
             if running.poll() is None:
                 running.kill()
                 running.wait()
+
+
+@pytest.mark.parametrize("change", ["update", "damage"])
+def test_copy_cleanup_uses_a_writable_file_lock(app, change):
+    if app.shell[0] == "busybox":
+        pytest.skip("busybox runs its own flock")
+    app.run()
+    old_root = root(app)
+    if change == "update":
+        app.program(app.image, IMAGE + "# new version\n")
+    else:
+        (old_root / "data").unlink()
+    bin_dir = app.tmp / "bin"
+    bin_dir.mkdir()
+    # Model NFS flock's fcntl emulation: exclusive locks need a writable fd.
+    # The real launcher still takes real flock locks on the accepted path.
+    app.program(bin_dir / "flock", f'''#!{sys.executable}
+import fcntl
+import os
+import stat
+import sys
+if "-n" in sys.argv:
+    fd = int(sys.argv[-1])
+    if stat.S_ISDIR(os.fstat(fd).st_mode) or fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY:
+        sys.exit(1)
+os.execv({shutil.which("flock")!r}, ["flock", *sys.argv[1:]])
+''')
+    out, err = app.run(PATH=f"{bin_dir}:{os.environ['PATH']}")
+    assert err == ""
+    assert out[0].startswith(f"{app.copies}/")
+    assert app.unpacked() == 2
+    if change == "update":
+        assert not old_root.exists()
+    else:
+        assert (old_root / "data").read_text() == "data\n"
 
 
 def test_a_damaged_copy_in_use_is_left_alone(app):

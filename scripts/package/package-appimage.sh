@@ -44,6 +44,9 @@ fetch_verified "$APPIMAGETOOL_URL" "appimagetool-x86_64.AppImage" "$APPIMAGETOOL
 
 # create AppRun
 cp "$(dirname "$0")/AppRun" activitywatch/AppRun
+if [[ "${AW_RESEARCH_EDITION:-}" == "true" ]]; then
+    sed -i 's/^app_name=activitywatch$/app_name=activitywatch-research/' activitywatch/AppRun
+fi
 chmod a+x ./activitywatch/AppRun
 
 # build appimage

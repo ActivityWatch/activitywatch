@@ -13,6 +13,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import zipfile
 from pathlib import Path
 
@@ -289,9 +290,47 @@ def test_verified_downloads_build_appimage(
 
     apprun = work / "activitywatch" / "AppRun"
     assert apprun.is_file()
-    assert apprun.read_bytes() == APPRUN.read_bytes()
+    expected = APPRUN.read_bytes()
+    if extra_env.get("AW_RESEARCH_EDITION") == "true":
+        expected = expected.replace(b"app_name=activitywatch\n", b"app_name=activitywatch-research\n")
+    assert apprun.read_bytes() == expected
     assert os.access(apprun, os.X_OK)
 
     out = work / "dist" / expected_name
     assert out.is_file()
     assert out.read_text(encoding="utf-8") == "fake appimage\n"
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux") or shutil.which("dash") is None or shutil.which("flock") is None,
+    reason="needs Linux, dash and flock",
+)
+@pytest.mark.parametrize("research", [False, True])
+@pytest.mark.parametrize("xdg", [False, True])
+def test_packaged_launcher_keeps_edition_data_separate(tmp_path: Path, research: bool, xdg: bool) -> None:
+    from test_apprun import App
+
+    script = _script_with_fixture_hashes(tmp_path)
+    res, work, _ = _run_script(
+        tmp_path, script=script, extra_env={"AW_RESEARCH_EDITION": str(research).lower()}
+    )
+    assert res.returncode == 0, res.stderr
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    app = App(runtime, ["dash"])
+    shutil.copy(work / "activitywatch" / "AppRun", app.mount / "AppRun")
+    home = runtime / "home"
+    home.mkdir()
+    data = runtime / "data" if xdg else home / ".local" / "share"
+    edition = "activitywatch-research" if research else "activitywatch"
+    app.copies = data / edition / "aw-qt" / "appimage"
+    # Runtime variables must not override the edition chosen at build time.
+    env = {"HOME": str(home), "XDG_DATA_HOME": str(data) if xdg else "",
+           "AW_RESEARCH_EDITION": str(not research).lower(), "AW_PROFILE": "default"}
+    first, err = app.run(**env)
+    assert err == ""
+    assert first[0].startswith(f"{app.copies}/")
+    assert app.run(**env)[0][0] == first[0]
+    assert app.unpacked() == 1
+    other = "activitywatch" if research else "activitywatch-research"
+    assert not (data / other).exists()
