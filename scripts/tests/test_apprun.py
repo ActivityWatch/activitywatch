@@ -129,6 +129,8 @@ def test_an_update_keeps_the_old_copy_while_it_is_in_use(app):
 
 @pytest.mark.parametrize("symlink_cache", [False, True])
 def test_an_orphaned_module_keeps_its_copy_without_inheriting_the_lock(app, symlink_cache):
+    import fcntl
+
     # aw_qt.manager.Module.start uses Popen with default close_fds=True.
     # Use a real ELF executable: /proc/PID/exe points to it, unlike a script.
     app.program(app.image, IMAGE + f'cp "{shutil.which("sleep")}" squashfs-root/module\n')
@@ -151,9 +153,16 @@ time.sleep(60)
     parent = app.start()
     child_pid = int(parent.stdout.readline())
     try:
+        assert Path(f"/proc/{parent.pid}/fd/8").resolve() == old_root.parent.resolve()
         assert not Path(f"/proc/{child_pid}/fd/8").exists()
         parent.kill()
         parent.wait()
+        fd = os.open(old_root.parent, os.O_RDONLY)
+        try:
+            # The old lock really is free: only the process scan can retain it.
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
         app.program(app.image, IMAGE + "# new version\n")
         app.run()
         assert (old_root / "data").read_text() == "data\n"
@@ -168,6 +177,40 @@ time.sleep(60)
         time.sleep(0.01)
     app.run()
     assert not old_root.exists()
+
+
+def test_an_image_updated_while_waiting_for_the_lock_gets_a_new_copy(app):
+    import fcntl
+
+    if app.shell[0] == "busybox":
+        pytest.skip("busybox runs its own flock")
+    first = app.run()[0][0]
+    bin_dir = app.tmp / "bin"
+    bin_dir.mkdir()
+    waiting = app.tmp / "waiting"
+    app.program(bin_dir / "flock", f'''#!/bin/sh
+[ "$1" != 9 ] || : > "{waiting}"
+exec "{shutil.which("flock")}" "$@"
+''')
+    with (app.copies / "lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        running = app.start(PATH=f"{bin_dir}:{os.environ['PATH']}")
+        try:
+            for _ in range(500):
+                if waiting.exists():
+                    break
+                time.sleep(0.01)
+            assert waiting.exists(), "AppRun did not reach flock"
+            app.program(app.image, IMAGE + "# updated while waiting\n")
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            out, err = running.communicate(timeout=20)
+            assert running.returncode == 0, err
+            assert out.split("|")[0] != first
+            assert app.unpacked() == 2
+        finally:
+            if running.poll() is None:
+                running.kill()
+                running.wait()
 
 
 def test_a_damaged_copy_in_use_is_left_alone(app):

@@ -24,8 +24,9 @@ remove_if_unused() {
     # shellcheck disable=SC2094 # locks the directory, reads nothing
     (
         flock -n 8 || exit 1
-        # Modules started with subprocess.Popen close fd 8. After an aw-qt crash,
-        # their executables (or working directories) still keep this copy in use.
+        # Bundled modules are PyInstaller/Rust executables, not system-Python
+        # scripts (Makefile's package target and aw.spec). Popen closes fd 8;
+        # their executables still keep this copy in use after an aw-qt crash.
         for link in /proc/[0-9]*/exe /proc/[0-9]*/cwd; do
             case "$(readlink "$link" 2>/dev/null)" in
                 "$1"/*) exit 1 ;;
@@ -71,15 +72,16 @@ find_copy() {
     command -v flock >/dev/null || { echo "flock is not installed" >&2; return 1; }
     [ -n "${XDG_CACHE_HOME:-$HOME}" ] || return 1
     copies="${XDG_CACHE_HOME:-$HOME/.cache}/activitywatch/aw-qt/appimage"
-    # Another name for every version of the file, also when it is replaced in place.
-    name="$(stat -L -c %s-%.Y-%i "$APPIMAGE")" && mkdir -p "$copies" || return 1
+    mkdir -p "$copies" || return 1
     # /proc exposes resolved paths, also when the cache is a symlink.
     copies="$(readlink -f "$copies")" || return 1
-    copy="$copies/$name"
     # Two login entries can start us twice at the same moment. The second one waits.
     { true 9>"$copies/lock"; } 2>/dev/null || return 1
     exec 9>"$copies/lock"
     flock 9 || return 1
+    # The image may have been updated while we waited for the lock.
+    name="$(stat -L -c %s-%.Y-%i "$APPIMAGE")" || return 1
+    copy="$copies/$name"
     for old in "$copies"/*/; do
         old="${old%/}"
         [ ! -d "$old" ] || [ "$old" = "$copy" ] || remove_if_unused "$old"
