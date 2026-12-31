@@ -6,6 +6,7 @@ A shell script stands in for the AppImage, so no FUSE is needed.
 from __future__ import annotations
 
 import os
+import signal
 import shutil
 import subprocess
 import sys
@@ -67,7 +68,9 @@ class App:
         )
 
     def run(self, *args: str, **env: str) -> tuple[list[str], str]:
-        out, err = self.start(*args, **env).communicate(timeout=20)
+        process = self.start(*args, **env)
+        out, err = process.communicate(timeout=20)
+        assert process.returncode == 0, err
         return out.strip().split("|"), err
 
     def names(self) -> list[str]:
@@ -124,6 +127,49 @@ def test_an_update_keeps_the_old_copy_while_it_is_in_use(app):
     assert len(app.names()) == 1
 
 
+@pytest.mark.parametrize("symlink_cache", [False, True])
+def test_an_orphaned_module_keeps_its_copy_without_inheriting_the_lock(app, symlink_cache):
+    # aw_qt.manager.Module.start uses Popen with default close_fds=True.
+    # Use a real ELF executable: /proc/PID/exe points to it, unlike a script.
+    app.program(app.image, IMAGE + f'cp "{shutil.which("sleep")}" squashfs-root/module\n')
+    if symlink_cache:
+        target = app.tmp / "real cache"
+        target.mkdir()
+        (app.tmp / "cache").symlink_to(target, target_is_directory=True)
+    app.run()
+    old_root = root(app)
+    app.program(old_root / "aw-qt", f'''#!{sys.executable}
+import subprocess
+import time
+p = subprocess.Popen([{str(old_root / "module")!r}, "60"], start_new_session=True)
+print(p.pid, flush=True)
+time.sleep(60)
+''')
+    # Restore the stamp after replacing our stand-in aw-qt.
+    files = [p for p in old_root.rglob("*") if p.is_file()]
+    (old_root.parent / "complete").write_text(f"{len(files)} {sum(p.stat().st_size for p in files)}\n")
+    parent = app.start()
+    child_pid = int(parent.stdout.readline())
+    try:
+        assert not Path(f"/proc/{child_pid}/fd/8").exists()
+        parent.kill()
+        parent.wait()
+        app.program(app.image, IMAGE + "# new version\n")
+        app.run()
+        assert (old_root / "data").read_text() == "data\n"
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait()
+        os.kill(child_pid, signal.SIGKILL)
+    for _ in range(100):
+        if not Path(f"/proc/{child_pid}/exe").exists():
+            break
+        time.sleep(0.01)
+    app.run()
+    assert not old_root.exists()
+
+
 def test_a_damaged_copy_in_use_is_left_alone(app):
     running = app.start(WAIT="60")
     assert running.stdout.readline()
@@ -173,6 +219,30 @@ def test_builds_with_the_same_size_and_second_have_their_own_copies(app):
     os.utime(app.image, ns=(10**18, 10**18 + 10**6))
     assert app.run()[0][0] != first
     assert app.unpacked() == 2
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_a_noexec_cache_is_not_unpacked_or_scanned(app, warm):
+    if app.shell[0] == "busybox":
+        pytest.skip("busybox runs its own chmod")
+    if warm:
+        app.run()
+    # Simulate the kernel's noexec permission check by withholding execute bits.
+    # chmod itself must succeed, as it does on a noexec filesystem.
+    bin_dir = app.tmp / "bin"
+    bin_dir.mkdir()
+    app.program(bin_dir / "chmod", "#!/bin/sh\nexit 0\n")
+    app.program(bin_dir / "find", f'#!/bin/sh\necho scan >> "{app.tmp}/scans"\nexit 1\n')
+    for _ in range(2):
+        out, err = app.run(PATH=f"{bin_dir}:{os.environ['PATH']}")
+        assert out[0] == f"{app.mount}/aw-qt"
+        assert "keeps running from the AppImage's mount" in err
+        assert app.names() == []
+    assert not (app.tmp / "scans").exists()
+    if warm:
+        assert app.unpacked() == 1
+    else:
+        assert not Path(f"{app.image}.runs").exists()
 
 
 def test_an_unusable_cache_directory_runs_from_the_mount(app):

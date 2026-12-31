@@ -22,8 +22,27 @@ is_complete() {
 # Removes copy $1 unless a program runs from it.
 remove_if_unused() {
     # shellcheck disable=SC2094 # locks the directory, reads nothing
-    (flock -n 8 && rm -rf "$1") 8<"$1"
+    (
+        flock -n 8 || exit 1
+        # Modules started with subprocess.Popen close fd 8. After an aw-qt crash,
+        # their executables (or working directories) still keep this copy in use.
+        for link in /proc/[0-9]*/exe /proc/[0-9]*/cwd; do
+            case "$(readlink "$link" 2>/dev/null)" in
+                "$1"/*) exit 1 ;;
+            esac
+        done
+        rm -rf "$1"
+    ) 8<"$1"
 }
+
+# Test actual execution: chmod can succeed on a noexec filesystem.
+can_execute() (
+    probe="$(mktemp "$copies/exec.XXXXXX")" || exit 1
+    printf '#!/bin/sh\nexit 0\n' >"$probe" && chmod +x "$probe" && "$probe" 2>/dev/null
+    status=$?
+    rm -f "$probe"
+    exit "$status"
+)
 
 # Whether there is room for the unpacked image, about 4.5 times its file. Without this,
 # every start on a full disk would write until the disk has no space left.
@@ -54,6 +73,8 @@ find_copy() {
     copies="${XDG_CACHE_HOME:-$HOME/.cache}/activitywatch/aw-qt/appimage"
     # Another name for every version of the file, also when it is replaced in place.
     name="$(stat -L -c %s-%.Y-%i "$APPIMAGE")" && mkdir -p "$copies" || return 1
+    # /proc exposes resolved paths, also when the cache is a symlink.
+    copies="$(readlink -f "$copies")" || return 1
     copy="$copies/$name"
     # Two login entries can start us twice at the same moment. The second one waits.
     { true 9>"$copies/lock"; } 2>/dev/null || return 1
@@ -63,13 +84,17 @@ find_copy() {
         old="${old%/}"
         [ ! -d "$old" ] || [ "$old" = "$copy" ] || remove_if_unused "$old"
     done
+    if ! can_execute; then
+        [ ! -d "$copy" ] || remove_if_unused "$copy"
+        return 1
+    fi
     if ! is_complete "$copy"; then
         if [ -d "$copy" ]; then
             remove_if_unused "$copy" || { echo "the copy on disk is damaged and in use" >&2; return 1; }
         fi
         unpack "$copy" || return 1
     fi
-    # False if the cache directory is on a file system that forbids programs.
+    # Reject an image whose program was not packaged as executable.
     [ -x "$copy/squashfs-root/aw-qt" ] || return 1
     exec 8<"$copy"
     flock -s 8
