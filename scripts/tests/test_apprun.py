@@ -136,6 +136,76 @@ def test_a_damaged_copy_is_replaced(app, damage):
     assert app.unpacked() == 2
 
 
+@pytest.mark.parametrize("link", ["aw-qt", "libsample.so"])
+def test_a_missing_symlink_is_replaced(app, link):
+    app.program(app.image, IMAGE + '''mv squashfs-root/aw-qt squashfs-root/program
+ln -s program squashfs-root/aw-qt
+ln -s data squashfs-root/libsample.so
+''')
+    app.run()
+    bundled_link = root(app) / link
+    bundled_link.unlink()
+    out, err = app.run()
+    assert err == ""
+    assert out[0].startswith(f"{app.copies}/")
+    assert bundled_link.is_symlink()
+    assert app.unpacked() == 2
+
+
+def test_another_machine_cannot_remove_this_machines_copy(app):
+    if app.shell[0] == "busybox":
+        pytest.skip("busybox runs its own cat")
+    bin_dir = app.tmp / "bin"
+    bin_dir.mkdir()
+    app.program(bin_dir / "cat", f'''#!/bin/sh
+case "$1" in
+    /etc/machine-id|/var/lib/dbus/machine-id) printf '%s\\n' "$TEST_MACHINE_ID" ;;
+    *) exec "{shutil.which("cat")}" "$@" ;;
+esac
+''')
+    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}"}
+    # A remote orphan is invisible in this host's /proc and holds no lock.
+    # Even an unlocked copy must survive another host's startup and repair.
+    host_a = "a" * 32
+    host_b = "b" * 32
+    first = Path(app.run(TEST_MACHINE_ID=host_a, **env)[0][0]).parent
+    app.program(app.image, IMAGE + "# new version\n")
+    second = Path(app.run(TEST_MACHINE_ID=host_b, **env)[0][0]).parent
+    assert (first / "data").read_text() == "data\n"
+    (second / "data").unlink()
+    app.run(TEST_MACHINE_ID=host_b, **env)
+    assert (first / "data").read_text() == "data\n"
+    assert (second / "data").read_text() == "data\n"
+    # Cleanup still removes unused old versions belonging to the current host.
+    app.run(TEST_MACHINE_ID=host_a, **env)
+    assert not first.exists()
+    assert second.exists()
+    assert len(app.names()) == 2
+
+
+@pytest.mark.parametrize("dbus_id", ["c" * 32, ""])
+def test_without_etc_machine_id_uses_dbus_or_the_mount(app, dbus_id):
+    if app.shell[0] == "busybox":
+        pytest.skip("busybox runs its own cat")
+    bin_dir = app.tmp / "bin"
+    bin_dir.mkdir()
+    app.program(bin_dir / "cat", f'''#!/bin/sh
+case "$1" in
+    /etc/machine-id) exit 1 ;;
+    /var/lib/dbus/machine-id) printf '%s\\n' "$TEST_MACHINE_ID" ;;
+    *) exec "{shutil.which("cat")}" "$@" ;;
+esac
+''')
+    out, err = app.run(TEST_MACHINE_ID=dbus_id, PATH=f"{bin_dir}:{os.environ['PATH']}")
+    if dbus_id:
+        assert out[0].startswith(f"{app.copies}/{dbus_id}-")
+        assert err == ""
+    else:
+        assert out[0] == f"{app.mount}/aw-qt"
+        assert "no stable machine ID" in err
+        assert not Path(f"{app.image}.runs").exists()
+
+
 def test_an_update_keeps_the_old_copy_while_it_is_in_use(app):
     old = app.start(WAIT="60")
     assert old.stdout.readline()
