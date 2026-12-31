@@ -152,6 +152,29 @@ def test_a_failed_unpack_runs_from_the_mount(app, image):
     assert app.names() == []
 
 
+def test_a_full_disk_is_not_written_to(app):
+    if app.shell[0] == "busybox":
+        pytest.skip("busybox runs its own df")
+    bin_dir = app.tmp / "bin"
+    bin_dir.mkdir()
+    app.program(bin_dir / "df", "#!/bin/sh\necho Filesystem\necho /dev/x 100 100 0 100% /\n")
+    out, err = app.run(PATH=f"{bin_dir}:{os.environ['PATH']}")
+    assert out[0] == f"{app.mount}/aw-qt"
+    assert "not enough free disk space" in err
+    assert not Path(f"{app.image}.runs").exists()
+
+
+def test_builds_with_the_same_size_and_second_have_their_own_copies(app):
+    if app.shell[0] == "busybox":
+        pytest.skip("busybox's stat has whole seconds only")
+    os.utime(app.image, ns=(10**18, 10**18))
+    first = app.run()[0][0]
+    app.program(app.image, IMAGE)
+    os.utime(app.image, ns=(10**18, 10**18 + 10**6))
+    assert app.run()[0][0] != first
+    assert app.unpacked() == 2
+
+
 def test_an_unusable_cache_directory_runs_from_the_mount(app):
     (app.tmp / "cache").write_text("a file")
     out, err = app.run()
