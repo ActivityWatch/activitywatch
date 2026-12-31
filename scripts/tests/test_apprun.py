@@ -53,7 +53,7 @@ class App:
         self.program(self.mount / "aw-qt", AW_QT)
         self.image = tmp / "aw 1.AppImage"
         self.program(self.image, IMAGE)
-        self.copies = tmp / "cache" / "activitywatch" / "aw-qt" / "appimage"
+        self.copies = tmp / "data" / "activitywatch" / "aw-qt" / "appimage"
 
     @staticmethod
     def program(path: Path, text: str) -> None:
@@ -61,7 +61,7 @@ class App:
         path.chmod(0o755)
 
     def start(self, *args: str, **env: str) -> subprocess.Popen[str]:
-        env = {**os.environ, "APPIMAGE": str(self.image), "XDG_CACHE_HOME": str(self.tmp / "cache"), **env}
+        env = {**os.environ, "APPIMAGE": str(self.image), "XDG_DATA_HOME": str(self.tmp / "data"), **env}
         return subprocess.Popen(
             [*self.shell, str(self.mount / "AppRun"), *args],
             env=env, cwd=self.tmp, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -90,6 +90,32 @@ def test_runs_from_the_copy_and_unpacks_once(app):
     assert first == [f"{root(app)}/aw-qt", str(root(app)), str(app.tmp), "--flag two words"]
     assert err == ""
     assert app.run()[0][0] == first[0]
+    assert app.unpacked() == 1
+
+
+def test_the_copy_is_not_in_the_cache_directory(app):
+    """Cleaning programs empty ~/.cache while we run; the dashboard and the watchers are in the copy."""
+    home = app.tmp / "home"
+    home.mkdir()
+    out, err = app.run(HOME=str(home), XDG_DATA_HOME="", XDG_CACHE_HOME="")
+    assert out[0].startswith(f"{home}/.local/share/activitywatch/aw-qt/appimage/"), err
+    assert not (home / ".cache").exists()
+
+
+def test_a_start_in_another_language_uses_the_same_copy(app):
+    if app.shell[0] == "busybox":
+        pytest.skip("busybox runs its own stat and wc")
+    bin_dir = app.tmp / "bin"
+    bin_dir.mkdir()
+    # What GNU stat and wc print in German: 1,5 for 1.5 and "insgesamt" for "total".
+    for name, change in (("stat", "s/[.]/,/"), ("wc", "s/ total$/ insgesamt/")):
+        real = shutil.which(name)
+        app.program(bin_dir / name, f'''#!/bin/sh
+[ "$LC_ALL" != C ] || exec {real} "$@"
+{real} "$@" | sed "{change}"
+''')
+    german = app.run(LC_ALL="de_DE.UTF-8", PATH=f"{bin_dir}:{os.environ['PATH']}")[0][0]
+    assert app.run(LC_ALL="C")[0][0] == german
     assert app.unpacked() == 1
 
 
@@ -127,17 +153,17 @@ def test_an_update_keeps_the_old_copy_while_it_is_in_use(app):
     assert len(app.names()) == 1
 
 
-@pytest.mark.parametrize("symlink_cache", [False, True])
-def test_an_orphaned_module_keeps_its_copy_without_inheriting_the_lock(app, symlink_cache):
+@pytest.mark.parametrize("symlink", [False, True])
+def test_an_orphaned_module_keeps_its_copy_without_inheriting_the_lock(app, symlink):
     import fcntl
 
     # aw_qt.manager.Module.start uses Popen with default close_fds=True.
     # Use a real ELF executable: /proc/PID/exe points to it, unlike a script.
     app.program(app.image, IMAGE + f'cp "{shutil.which("sleep")}" squashfs-root/module\n')
-    if symlink_cache:
-        target = app.tmp / "real cache"
+    if symlink:
+        target = app.tmp / "real data"
         target.mkdir()
-        (app.tmp / "cache").symlink_to(target, target_is_directory=True)
+        (app.tmp / "data").symlink_to(target, target_is_directory=True)
     app.run()
     old_root = root(app)
     app.program(old_root / "aw-qt", f'''#!{sys.executable}
@@ -265,7 +291,7 @@ def test_builds_with_the_same_size_and_second_have_their_own_copies(app):
 
 
 @pytest.mark.parametrize("warm", [False, True])
-def test_a_noexec_cache_is_not_unpacked_or_scanned(app, warm):
+def test_a_noexec_directory_is_not_unpacked_or_scanned(app, warm):
     if app.shell[0] == "busybox":
         pytest.skip("busybox runs its own chmod")
     if warm:
@@ -288,8 +314,8 @@ def test_a_noexec_cache_is_not_unpacked_or_scanned(app, warm):
         assert not Path(f"{app.image}.runs").exists()
 
 
-def test_an_unusable_cache_directory_runs_from_the_mount(app):
-    (app.tmp / "cache").write_text("a file")
+def test_an_unusable_directory_runs_from_the_mount(app):
+    (app.tmp / "data").write_text("a file")
     out, err = app.run()
     assert out[0] == f"{app.mount}/aw-qt"
     assert "keeps running from the AppImage's mount" in err

@@ -10,8 +10,9 @@
 here="$(dirname "$(readlink -f "$0")")"
 
 # Number and size of the files in directory $1. A copy that a cleaner went through differs.
+# LC_ALL=C: in German, wc's last line says "insgesamt", not "total".
 size_of() {
-    (cd "$1" 2>/dev/null && find . -type f -exec wc -c {} +) |
+    (cd "$1" 2>/dev/null && LC_ALL=C find . -type f -exec wc -c {} +) |
         awk '$2 != "total" { files++; bytes += $1 } END { printf "%d %.0f\n", files, bytes }'
 }
 
@@ -70,17 +71,20 @@ unpack() {
 # Descriptor 8 then holds a lock on it, which aw-qt keeps for as long as it runs.
 find_copy() {
     command -v flock >/dev/null || { echo "flock is not installed" >&2; return 1; }
-    [ -n "${XDG_CACHE_HOME:-$HOME}" ] || return 1
-    copies="${XDG_CACHE_HOME:-$HOME/.cache}/activitywatch/aw-qt/appimage"
+    [ -n "${XDG_DATA_HOME:-$HOME}" ] || return 1
+    # Not in ~/.cache: people and cleaning programs empty that while we run. The dashboard
+    # is then gone, and a watcher that crashes can't be started again.
+    copies="${XDG_DATA_HOME:-$HOME/.local/share}/activitywatch/aw-qt/appimage"
     mkdir -p "$copies" || return 1
-    # /proc exposes resolved paths, also when the cache is a symlink.
+    # /proc exposes resolved paths, also when the directory is a symlink.
     copies="$(readlink -f "$copies")" || return 1
     # Two login entries can start us twice at the same moment. The second one waits.
     { true 9>"$copies/lock"; } 2>/dev/null || return 1
     exec 9>"$copies/lock"
     flock 9 || return 1
     # The image may have been updated while we waited for the lock.
-    name="$(stat -L -c %s-%.Y-%i "$APPIMAGE")" || return 1
+    # LC_ALL=C: other languages write the seconds with a comma, which would be another copy.
+    name="$(LC_ALL=C stat -L -c %s-%.Y-%i "$APPIMAGE")" || return 1
     copy="$copies/$name"
     for old in "$copies"/*/; do
         old="${old%/}"
