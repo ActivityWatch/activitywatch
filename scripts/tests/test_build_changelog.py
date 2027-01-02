@@ -300,6 +300,23 @@ def test_unresolvable_pointers_are_reported_not_silently_dropped(tmp_path):
     assert "Could not resolve" in out
 
 
+def test_newly_vendored_repo_without_a_checkout_of_its_base(tmp_path):
+    # server-rust adopts webui, and no checkout has the commit server still pins, so
+    # there is no range left to log once the history is bounded by it
+    webui = init(tmp_path, "webui")
+    tip = short(webui)
+    repo = changelog.Repo(name="webui")
+    repo.pointers.append(
+        changelog.Pointer(parent="server-rust", path=str(webui), commit_range=("", ""))
+    )
+    for parent, pin in (("server", "1111111"), ("server-rust", tip)):
+        repo.pins.append(changelog.Pin(parent=parent, path=str(webui), commit=pin))
+
+    assert "chore: initial commit" not in changelog.summary_repo(
+        "Test", repo, FILTER_TYPES
+    )
+
+
 def test_newly_vendored_pin_keeps_the_commits_only_it_has(tmp_path):
     # server bumps webui partway; server-rust adopts webui at a *later* commit, which
     # is the only place that commit ships from — it still belongs in the changelog
@@ -397,6 +414,52 @@ def test_new_submodule_hidden_commits_url_uses_commits_not_compare(tmp_path):
     assert "/compare/..." not in out
     # must link to the commit list instead
     assert f"/commits/{tip}" in out
+
+
+@pytest.mark.parametrize(
+    "url, slug",
+    [
+        # another owner, like awatcher
+        ("https://github.com/someone/child", "someone/child"),
+        # another repo name than the path, like aw-notify
+        ("https://github.com/Test/child-rs.git", "Test/child-rs"),
+        ("git@github.com:someone/child.git", "someone/child"),
+        # the org spelled differently, like aw-tauri
+        ("https://github.com/test/child", "Test/child"),
+        # not on GitHub
+        ("https://example.com/someone/child.git", "Test/child"),
+    ],
+)
+def test_submodule_links_go_to_the_repo_it_is_cloned_from(tmp_path, url, slug):
+    child = init(tmp_path, "child")
+    bundle = init(tmp_path, "bundle")
+    add_submodule(bundle, "child")
+    since = short(bundle)
+    base = short(child)
+
+    fix = commit(child, "fix: stop crashing")
+    commit(child, "feat: add a button (#7)")
+    commit(child, "ci: add workflow")
+    tip = commit(child, "ci: speed up workflow")
+    bump_submodule(bundle, "child")
+    git(bundle / "child", "remote", "set-url", "origin", url)
+
+    out = render(bundle, since, short(bundle))
+
+    assert sections(out) == ["child"]
+    assert f"https://github.com/{slug}/commit/{fix})" in out
+    assert f"https://github.com/{slug}/issues/7)" in out
+    assert f"https://github.com/{slug}/compare/{base}...{tip})" in out
+
+
+def test_root_repo_links_ignore_the_remote(tmp_path):
+    # a release built from a fork still links to the repo given with --org and --repo
+    bundle = init(tmp_path, "bundle")
+    git(bundle, "remote", "add", "origin", "https://github.com/someone/fork.git")
+    since = short(bundle)
+    fix = commit(bundle, "fix: stop crashing")
+
+    assert f"https://github.com/Test/bundle/commit/{fix})" in render(bundle, since, fix)
 
 
 def test_uninitialized_submodule_does_not_derail_pin_collection(tmp_path):
