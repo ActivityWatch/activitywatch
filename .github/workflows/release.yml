@@ -1985,12 +1985,25 @@ jobs:
 
           # Windows: Tauri's NSIS .exe is likewise the bare aw-tauri.exe, and it
           # installs under a different AppId and directory than the Inno Setup
-          # installer users have. No Windows updater artifact until the Inno
-          # installer is wired up (silent /UPDATE run, relaunch) and tested;
-          # the manifest then has no windows entry and Windows installs don't
-          # auto-update.
+          # installer users have. Ship that installer instead: with the updater's
+          # /UPDATE switch it starts the app again (scripts/package/app-update.iss).
           if [ "$RUNNER_OS" = Windows ]; then
-            echo "Skipping Windows updater artifact (see comment above)"
+            if [ "$PLATFORM_KEY" != windows-x86_64 ]; then
+              # The feed publishers refuse a manifest with a platform they don't know.
+              echo "No updater artifact for $PLATFORM_KEY"
+              exit 0
+            fi
+            setup=(dist/activitywatch-tauri*-windows-*-setup.exe)
+            test "${#setup[@]}" -eq 1
+            test -f "${setup[0]}"
+            if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+              out="dist/updater/activitywatch-tauri${EDITION}-${VERSION}-${PLATFORM_KEY}.exe"
+              cp "${setup[0]}" "$out"
+              aw-tauri/node_modules/.bin/tauri signer sign "$out"
+              found=1
+            fi
+            echo "Found $found Tauri updater artifact(s) for $PLATFORM_KEY"
+            ls -la dist/updater/
             exit 0
           fi
 
@@ -2297,6 +2310,19 @@ jobs:
             echo "::endgroup::"
           done < e2e-artifacts.txt
           exit "$status"
+
+      - name: Update an installed app (Windows)
+        # The app's updater starts the installer and exits. Nobody is there to
+        # click, and ActivityWatch has to come back by itself.
+        if: ${{ runner.os == 'Windows' && matrix.app == 'tauri' }}
+        run: |
+          set -euo pipefail
+          setup="$(find dist -path '*/updater/*' -prune -o -type f -name 'activitywatch-tauri-v*-setup.exe' -print | sort | head -1)"
+          if [[ -z "$setup" ]]; then
+            echo "::notice::only the standard edition is checked, and this run has none"
+            exit 0
+          fi
+          python3 scripts/e2e/windows_update.py "$setup" --workdir "e2e/windows-update"
 
       - name: Inject faults (nightly)
         # The same bundle with an empty desktop, late modules and frozen
