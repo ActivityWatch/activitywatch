@@ -13,6 +13,7 @@ on:
       - 'aw-server'
       - 'aw-server-rust'
       - 'scripts/tests/query_parity/**'
+      - 'scripts/tests/test_default_categories.py'
       - '.github/workflows/query-parity.yml'
   workflow_dispatch:
 
@@ -32,7 +33,9 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Check out server submodules
-        run: git submodule update --init --depth 1 aw-core aw-client aw-server aw-server-rust
+        run: |
+          git submodule update --init --depth 1 aw-core aw-client aw-server aw-server-rust
+          git -C aw-server submodule update --init --depth 1 aw-webui
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -66,6 +69,11 @@ jobs:
           pip install ./aw-client ./aw-server pytest requests
           pip install ./aw-core
           pip check
+
+      # Before the slow part: other defaults mean other hours in aw-client
+      # than on the Activity page.
+      - name: Compare the default categories with the web UI's
+        run: python -m pytest scripts/tests/test_default_categories.py -q -p no:cacheprovider
 
       - name: Run query parity tests
         env:
