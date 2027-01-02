@@ -12,6 +12,10 @@ updates:
     directory: "/"
     schedule:
       interval: "monthly"
+    ignore:
+      # Pinned to 2e3s/awatcher#94, which has fixes that no awatcher release has.
+      # Dependabot offers the newest tag, which is older (#1717).
+      - dependency-name: "awatcher"
 
   # Maintain dependencies for pip/poetry
   # NOTE: too noisy, easier to update by hand
