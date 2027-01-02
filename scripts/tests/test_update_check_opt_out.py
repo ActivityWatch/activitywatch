@@ -183,11 +183,10 @@ def test_privacy_text_names_github_and_opt_out(page: Path):
     assert "SignPath" not in text  # no certificate claim before acceptance
 
 
-def test_tauri_privacy_text_says_the_web_interface_check_stays():
-    # An installer cannot write aw-server-rust's database-backed setting, so the
-    # page must not promise that the box switches off the web interface's check.
+def test_tauri_privacy_text_covers_both_checks():
+    # aw-tauri applies the marker to its config and to the web interface's setting.
     text = " ".join(PRIVACY_TAURI.read_text(encoding="utf-8").split())
-    assert "does NOT switch that one off" in text
+    assert "You can turn both checks off on the next page" in text
     assert "Settings > Check for new releases" in text
     assert "%LOCALAPPDATA%\\activitywatch\\aw-tauri" in text
 
