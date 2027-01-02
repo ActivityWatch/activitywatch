@@ -1988,6 +1988,11 @@ jobs:
           # installer users have. Ship that installer instead: with the updater's
           # /UPDATE switch it starts the app again (scripts/package/app-update.iss).
           if [ "$RUNNER_OS" = Windows ]; then
+            if [ "$PLATFORM_KEY" != windows-x86_64 ]; then
+              # The feed publishers refuse a manifest with a platform they don't know.
+              echo "No updater artifact for $PLATFORM_KEY"
+              exit 0
+            fi
             setup=(dist/activitywatch-tauri*-windows-*-setup.exe)
             test "${#setup[@]}" -eq 1
             test -f "${setup[0]}"
