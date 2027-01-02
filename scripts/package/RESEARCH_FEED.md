@@ -52,8 +52,8 @@ Validation requires:
 - All required release targets: macOS arm64/x86_64, Linux arm64/x86_64
   AppImage plus `linux-<arch>-deb` and `linux-<arch>-rpm`. A reduced platform
   rollout requires an explicit code review. Windows x86_64 is accepted but not
-  required: releases ship no Windows updater artifact yet (#1493), so Windows
-  research installs get no auto-update and need a manual install.
+  required: releases up to v0.14.6 have no Windows updater artifact (#1493), so
+  those Windows research installs need a manual install.
 - A supported updater bundle and nonempty uploaded `.sig` asset for each
   platform, under the exact selected release and research filename prefix.
 - The manifest signature must equal the publicly downloaded `.sig` contents.

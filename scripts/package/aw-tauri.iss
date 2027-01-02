@@ -107,3 +107,4 @@ end;
 
 #include "update-check-opt-out.iss"
 #include "system-account.iss"
+#include "app-update.iss"

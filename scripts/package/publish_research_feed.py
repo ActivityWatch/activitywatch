@@ -41,8 +41,8 @@ TARGETS = {
     "linux-x86_64-rpm": ("rpm",),
     "windows-x86_64": ("exe", "nsis.zip", "msi", "msi.zip"),
 }
-# release.yml ships no Windows updater artifact until the Inno installer is the
-# payload (#1493). Requiring it would refuse every real research manifest.
+# Releases up to v0.14.6 have no Windows updater artifact (#1493), and requiring
+# one would refuse their manifests. Empty this after the first release with one.
 NOT_YET_SHIPPED = {"windows-x86_64"}
 CHANNELS = {
     "research": {
