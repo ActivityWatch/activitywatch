@@ -1068,7 +1068,7 @@ def test_packaged_qt_apprun_forwards_shutdown_to_the_app(tmp_path):
     generate = package.read_text().split("# create AppRun\n", 1)[1].split("# build appimage", 1)[0]
     appdir = tmp_path / "activitywatch"
     appdir.mkdir()
-    subprocess.run(["bash", "-ec", generate], cwd=tmp_path, check=True)
+    subprocess.run(["bash", "-ec", generate, str(package)], cwd=tmp_path, check=True)
     app = appdir / "aw-qt"
     app.write_text(
         f"#!{sys.executable}\n"

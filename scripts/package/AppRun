@@ -1,0 +1,137 @@
+#!/bin/sh
+# Starts aw-qt from a copy of the AppImage on disk instead of its FUSE mount.
+#
+# An AppImage's files are served by a normal process, its runtime. To suspend, the
+# kernel freezes all processes. If it freezes the runtime first, one of ours that
+# needs a page from the mount waits for an answer that can't come, in a state that
+# can't be frozen. After 20 seconds the kernel gives up and the computer stays awake
+# (ActivityWatch/activitywatch#1207). aw-tauri does the same in appimage_copy.rs.
+
+here="$(dirname "$(readlink -f "$0")")"
+# Set by package-appimage.sh for research builds, not by the launch environment.
+app_name=activitywatch
+
+# Number of files/links and size of regular files in $1. A cleaned copy differs.
+# LC_ALL=C: in German, wc's last line says "insgesamt", not "total".
+size_of() {
+    (cd "$1" 2>/dev/null && {
+        LC_ALL=C find . -type f -exec wc -c {} +
+        find . -type l -exec printf '0 %s\n' {} +
+    }) |
+        awk '$2 != "total" { files++; bytes += $1 } END { printf "%d %.0f\n", files, bytes }'
+}
+
+is_complete() {
+    [ -s "$1/complete" ] && [ "$(cat "$1/complete")" = "$(size_of "$1/squashfs-root")" ]
+}
+
+# Removes copy $1 unless a program runs from it.
+remove_if_unused() {
+    # A writable regular file also supports NFS's fcntl emulation of flock.
+    # The global lock serializes opening this file against removing its directory.
+    # shellcheck disable=SC2094 # locks the file, reads nothing
+    (
+        flock -n 8 || exit 1
+        # Bundled modules are PyInstaller/Rust executables, not system-Python
+        # scripts (Makefile's package target and aw.spec). Popen closes fd 8;
+        # their executables still keep this copy in use after an aw-qt crash.
+        for link in /proc/[0-9]*/exe /proc/[0-9]*/cwd; do
+            case "$(readlink "$link" 2>/dev/null)" in
+                "$1"/*) exit 1 ;;
+            esac
+        done
+        rm -rf "$1"
+    ) 8>"$1/.lock"
+}
+
+# Test actual execution: chmod can succeed on a noexec filesystem.
+can_execute() (
+    probe="$(mktemp "$copies/exec.XXXXXX")" || exit 1
+    printf '#!/bin/sh\nexit 0\n' >"$probe" && chmod +x "$probe" && "$probe" 2>/dev/null
+    status=$?
+    rm -f "$probe"
+    exit "$status"
+)
+
+# Whether there is room for the unpacked image, about 4.5 times its file. Without this,
+# every start on a full disk would write until the disk has no space left.
+has_room() {
+    free="$(df -Pk "$copies" | awk 'NR == 2 { print $4 }')"
+    [ "${free:-0}" -gt $(($(stat -L -c %s "$APPIMAGE") * 5 / 1024)) ]
+}
+
+unpack() {
+    rm -rf "$copies/unfinished"
+    has_room || { echo "not enough free disk space in $copies" >&2; return 1; }
+    mkdir "$copies/unfinished" &&
+        (cd "$copies/unfinished" && "$APPIMAGE" --appimage-extract) >/dev/null </dev/null &&
+        [ -e "$copies/unfinished/squashfs-root/aw-qt" ] &&
+        size_of "$copies/unfinished/squashfs-root" >"$copies/unfinished/complete" &&
+        # After a power cut, a file can have its length but not its content.
+        { sync -f "$copies/unfinished" 2>/dev/null || sync; } &&
+        mv "$copies/unfinished" "$1" && return
+    rm -rf "$copies/unfinished"
+    return 1
+}
+
+# Sets $copy to the unpacked image, which is created if it isn't there.
+# Descriptor 8 then holds a lock on it, which aw-qt keeps for as long as it runs.
+find_copy() {
+    command -v flock >/dev/null || { echo "flock is not installed" >&2; return 1; }
+    # A shared home can have orphaned modules on another machine, invisible in
+    # our /proc. Give each machine its own copies and only clean up those.
+    machine="$(cat /etc/machine-id 2>/dev/null)"
+    [ -n "$machine" ] || machine="$(cat /var/lib/dbus/machine-id 2>/dev/null)"
+    case "$machine" in
+        ""|*[!0-9a-f]*) echo "no stable machine ID for the AppImage copy" >&2; return 1 ;;
+    esac
+    [ -n "${XDG_DATA_HOME:-$HOME}" ] || return 1
+    # Not in ~/.cache: people and cleaning programs empty that while we run. The dashboard
+    # is then gone, and a watcher that crashes can't be started again.
+    copies="${XDG_DATA_HOME:-$HOME/.local/share}/$app_name/aw-qt/appimage"
+    mkdir -p "$copies" || return 1
+    # /proc exposes resolved paths, also when the directory is a symlink.
+    copies="$(readlink -f "$copies")" || return 1
+    # Two login entries can start us twice at the same moment. The second one waits.
+    { true 9>"$copies/lock"; } 2>/dev/null || return 1
+    exec 9>"$copies/lock"
+    flock 9 || return 1
+    # The image may have been updated while we waited for the lock.
+    # LC_ALL=C: other languages write the seconds with a comma, which would be another copy.
+    name="$(LC_ALL=C stat -L -c %s-%.Y-%i "$APPIMAGE")" || return 1
+    copy="$copies/$machine-$name"
+    for old in "$copies/$machine-"*/; do
+        old="${old%/}"
+        [ ! -d "$old" ] || [ "$old" = "$copy" ] || remove_if_unused "$old"
+    done
+    if ! can_execute; then
+        [ ! -d "$copy" ] || remove_if_unused "$copy"
+        return 1
+    fi
+    if ! is_complete "$copy"; then
+        if [ -d "$copy" ]; then
+            remove_if_unused "$copy" || { echo "the copy on disk is damaged and in use" >&2; return 1; }
+        fi
+        unpack "$copy" || return 1
+    fi
+    # Reject an image whose program was not packaged as executable.
+    [ -x "$copy/squashfs-root/aw-qt" ] || return 1
+    exec 8<>"$copy/.lock"
+    flock -s 8
+}
+
+case "$here" in
+*/.mount_*)
+    if [ -n "$APPIMAGE" ]; then
+        if find_copy; then
+            here="$copy/squashfs-root"
+            export APPDIR="$here"
+        else
+            echo "ActivityWatch keeps running from the AppImage's mount, which can prevent the computer from suspending." >&2
+        fi
+        exec 9>&-
+    fi
+    ;;
+esac
+
+exec "$here/aw-qt" "$@"
