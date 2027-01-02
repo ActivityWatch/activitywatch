@@ -73,6 +73,8 @@ jobs:
       # Before the slow part: other defaults mean other hours in aw-client
       # than on the Activity page.
       - name: Compare the default categories with the web UI's
+        env:
+          AW_PARITY_REQUIRE: '1'
         run: python -m pytest scripts/tests/test_default_categories.py -q -p no:cacheprovider
 
       - name: Run query parity tests

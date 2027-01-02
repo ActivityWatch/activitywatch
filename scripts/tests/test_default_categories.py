@@ -30,7 +30,7 @@ def webui_rules(source: str) -> list:
 
 
 def test_aw_client_has_the_default_categories_of_the_webui():
-    if "CI" not in os.environ:
+    if not os.environ.get("AW_PARITY_REQUIRE"):
         pytest.importorskip("aw_client")
         if not WEBUI_LIST.exists():
             pytest.skip("aw-server/aw-webui is not checked out")
