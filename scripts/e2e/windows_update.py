@@ -3,7 +3,7 @@
 
 Installs the given setup.exe, makes the installed program differ from the one in the
 installer, and starts it. Then it does what tauri-plugin-updater does after a download:
-start the installer with NSIS switches and end the app. Passes when the program has been
+start the installer with its switches and end the app. Passes when the program has been
 replaced and ActivityWatch answers again, with nobody clicking anything.
 
 It writes to the real user profile, so run it only on a machine that is thrown away.
@@ -15,15 +15,19 @@ import argparse
 import hashlib
 import os
 import subprocess
-import tempfile
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 
-# WindowsUpdateInstallMode::Passive in tauri-plugin-updater 2.x, in this order.
-UPDATER_ARGS = ["/P", "/UPDATE", "/R", "/ARGS"]
+# What tauri-plugin-updater 2.x passes, then plugins.updater.windows.installerArgs from
+# aw-tauri's tauri.conf.json.
+UPDATER_ARGS = [
+    *("/P", "/UPDATE", "/R", "/ARGS"),
+    *("/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"),
+    *("/FORCECLOSEAPPLICATIONS", "/NORESTARTAPPLICATIONS"),
+]
 
 
 def digest(path: Path) -> str:
@@ -91,12 +95,9 @@ def main() -> None:
         print("ok: the program was replaced", flush=True)
         wait_for("ActivityWatch runs again", lambda: server_answers(url), 120)
     finally:
-        # The installer runs itself a second time, with a log in the temp folder.
-        logs = [workdir / "update.log", *Path(tempfile.gettempdir()).glob("Setup Log *.txt")]
-        for log in logs:
-            if log.exists():
-                print(f"--- {log.name}")
-                print(log.read_text(encoding="utf-8-sig", errors="replace")[-4000:])
+        log = workdir / "update.log"
+        if log.exists():
+            print(log.read_text(encoding="utf-8-sig", errors="replace")[-4000:])
         for image in (installer.name, "aw-tauri.exe"):
             subprocess.run(["taskkill", "/F", "/T", "/IM", image], check=False)
 

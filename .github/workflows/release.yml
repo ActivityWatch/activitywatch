@@ -1985,8 +1985,8 @@ jobs:
 
           # Windows: Tauri's NSIS .exe is likewise the bare aw-tauri.exe, and it
           # installs under a different AppId and directory than the Inno Setup
-          # installer users have. Ship that installer instead; it handles the
-          # updater's /UPDATE switch itself (scripts/package/app-update.iss).
+          # installer users have. Ship that installer instead: with the updater's
+          # /UPDATE switch it starts the app again (scripts/package/app-update.iss).
           if [ "$RUNNER_OS" = Windows ]; then
             setup=(dist/activitywatch-tauri*-windows-*-setup.exe)
             test "${#setup[@]}" -eq 1
