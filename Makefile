@@ -218,11 +218,15 @@ uninstall:
 		pip3 uninstall -y $$module; \
 	done
 
+# All modules share one environment. pytest-flask is there for aw-server; in
+# aw-client's tests its "app" fixture takes over parameters of that name.
 test:
 	@for module in $(TESTABLES); do \
 		echo "Running tests for $$module"; \
+		opts="$$PYTEST_ADDOPTS"; \
+		if [ "$$module" = aw-client ]; then opts="$$opts -p no:flask"; fi; \
 		if [ -f "$$module/pyproject.toml" ]; then \
-			(cd $$module && poetry run make test) || { echo "Error in $$module tests"; exit 2; }; \
+			(cd $$module && PYTEST_ADDOPTS="$$opts" poetry run make test) || { echo "Error in $$module tests"; exit 2; }; \
 		else \
 			make -C $$module test || { echo "Error in $$module tests"; exit 2; }; \
 		fi; \
