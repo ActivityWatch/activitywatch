@@ -605,6 +605,7 @@ jobs:
           --ignore=scripts/tests/query_parity
           --ignore=scripts/tests/test_build_changelog.py
           --ignore=scripts/tests/test_bundle_e2e.py
+          --ignore=scripts/tests/test_bundle_cost.py
           --ignore=scripts/tests/test_bundle_faults.py
           --ignore=scripts/tests/test_publish_research_feed.py
 
@@ -2058,7 +2059,9 @@ jobs:
       !cancelled()
       && (needs.build-qt.result == 'success' || needs.build-tauri.result == 'success')
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # At worst 18 minutes for the boots and 2 x 16 for the two measured bundles,
+    # which give up by themselves (--max-minutes) before this cancels a release.
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -2330,6 +2333,63 @@ jobs:
           done < fault-artifacts.txt
           exit "$status"
 
+      - name: Measure memory and speed (nightly and tags)
+        # 150 days of made-up data, asked for three times day by day, then all
+        # at once. Fails when the app takes more than its limit (LIMITS_MB in
+        # the script) or the server keeps growing; the rest is only reported,
+        # next to the same numbers of the last release. A tag fails on a
+        # measured result only: when the measurement itself breaks, the nightly
+        # turns red and a release gets a warning. macOS and Windows run in the
+        # nightly only, until it has shown what is normal there.
+        if: >-
+          ${{ !cancelled()
+          && (github.event_name == 'schedule' || (startsWith(github.ref, 'refs/tags/') && runner.os == 'Linux')) }}
+        env:
+          APP: ${{ matrix.app }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Standard edition only, one format per app and system, as for the
+          # faults above. ARM Linux and Intel macOS match nothing here.
+          prefix='activitywatch-v*'
+          if [[ "$APP" == tauri ]]; then prefix='activitywatch-tauri-v*'; fi
+          case "$RUNNER_OS-$APP" in
+            Linux-tauri) pattern="$prefix-linux-x86_64.AppImage" ;;
+            Linux-qt) pattern="$prefix-linux-x86_64.zip" ;;
+            macOS-*) pattern="$prefix-macos-arm64.dmg" ;;
+            Windows-*) pattern="$prefix-windows-x86_64.zip" ;;
+          esac
+          new="$(find dist -path '*/updater/*' -prune -o -type f -name "$pattern" ! -name '*research*' -print | sort | head -n 1)"
+          if [[ -z "$new" ]]; then
+            echo "::notice::no $APP artifact matching $pattern under dist/; this leg was not built or is not measured"
+            exit 0
+          fi
+          measure() {  # name, artifact, more arguments
+            local name="cost-$1" artifact="$2"
+            shift 2
+            if [[ "$RUNNER_OS" == Windows ]]; then
+              # As for the boot above: the data is in the runner's real profile.
+              rm -rf "$LOCALAPPDATA"/activitywatch* "$APPDATA"/activitywatch* 2>/dev/null || true
+            fi
+            python3 scripts/e2e/bundle_cost.py "$artifact" --app "$APP" \
+              --workdir "e2e/$name" --report "e2e/$name.json" "$@" < /dev/null
+          }
+          # Without a tag, gh takes the latest stable release.
+          echo "::group::last release"
+          if gh release download -R "$GITHUB_REPOSITORY" -p "$pattern" -D last-release; then
+            measure last-release "$(find last-release -type f | sort | head -n 1)" || true  # only there for comparison
+          else
+            echo "::warning::could not download the last release; measuring without a comparison"
+          fi
+          echo "::endgroup::"
+          status=0
+          measure new "$new" --compare-to e2e/cost-last-release.json || status=$?
+          if [[ "$status" == 2 && "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "::warning::could not measure memory and speed; see the log above"
+            exit 0
+          fi
+          exit "$status"
+
       - name: Show macOS crash reports
         if: failure() && runner.os == 'macOS'
         run: |
@@ -2357,10 +2417,12 @@ jobs:
             e2e/*.json
             e2e/*/entrypoint-output.log
             e2e/faults-*/*/entrypoint-output.log
+            e2e/cost-*/*/entrypoint-output.log
             e2e/*/entrypoint-restart-output.log
             e2e/*/browser-output.log
             e2e/*/home/**/*.log
             e2e/faults-*/*/home/**/*.log
+            e2e/cost-*/*/home/**/*.log
             e2e/crash-reports/*
           if-no-files-found: warn
           # The harness points XDG_CACHE_HOME/XDG_DATA_HOME into home/.cache and
